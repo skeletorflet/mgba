@@ -1,0 +1,43 @@
+{
+  "unit": "src/util/crc32.c",
+  "files": 1,
+  "fingerprint": "fc7f084116547830",
+  "file_sha256": {
+    "src/util/crc32.c": "e1af4a02ebfbe7d974d2e09b18f06bef855026e441e392cef56eccc4d464d75b"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null,
+    "localtime": "Etc/UTC"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": "C.UTF-8"
+  },
+  "cases": 205,
+  "cases_hash": "4d136e1d7731f28b",
+  "generated": 205,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "cc",
+    "version": "clang version 22.1.8"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "mgba/rust/crc32-rs"
+    ],
+    "cwd": "../../.."
+  }
+}

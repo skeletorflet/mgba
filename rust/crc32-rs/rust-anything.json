@@ -1,0 +1,53 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "src/util/crc32.c",
+  "language": "c",
+  "kind": "c-abi",
+  "crate_name": "crc32-rs",
+  "exports": [
+    {
+      "name": "doCrc32",
+      "file": "src/util/crc32.c",
+      "line": 99,
+      "params": [
+        {
+          "name": "buf",
+          "ts_type": "bytes",
+          "optional": false,
+          "rest": false,
+          "native_type": "const void*"
+        },
+        {
+          "name": "size",
+          "ts_type": "len:0",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "uint32_t",
+      "prototype": "uint32_t doCrc32(const void* buf, size_t size)"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "crc32",
+      "file": "src/util/crc32.c",
+      "line": 104,
+      "reason": "defined inside an `#if`/`#ifdef` block: it may not be compiled into the recorded library"
+    },
+    {
+      "name": "fileCrc32",
+      "file": "src/util/crc32.c",
+      "line": 116,
+      "reason": "passes a pointer (`struct VFile*`): ownership must be designed"
+    }
+  ]
+}

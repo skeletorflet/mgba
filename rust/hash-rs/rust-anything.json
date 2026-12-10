@@ -1,0 +1,47 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "src/util/hash.c",
+  "language": "c",
+  "kind": "c-abi",
+  "crate_name": "hash-rs",
+  "exports": [
+    {
+      "name": "hash32",
+      "file": "src/util/hash.c",
+      "line": 59,
+      "params": [
+        {
+          "name": "key",
+          "ts_type": "bytes",
+          "optional": false,
+          "rest": false,
+          "native_type": "const void*"
+        },
+        {
+          "name": "len",
+          "ts_type": "len:0",
+          "optional": false,
+          "rest": false,
+          "native_type": "size_t"
+        },
+        {
+          "name": "seed",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "uint32_t"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "uint32_t",
+      "prototype": "uint32_t hash32(const void* key, size_t len, uint32_t seed)"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}
