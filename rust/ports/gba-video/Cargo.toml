@@ -1,0 +1,16 @@
+[package]
+name = "gba-video"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GBA video unit, checked against the C original"
+
+[lib]
+name = "gba_video"
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
