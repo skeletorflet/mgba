@@ -1,0 +1,33 @@
+[package]
+name = "gb-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GB core facade (src/gb/core.c)"
+
+[lib]
+name = "gb_core"
+
+[dependencies]
+core-config = { path = "../core-config" }
+gb-audio = { path = "../gb-audio" }
+gb-io = { path = "../gb-io" }
+gb-machine = { path = "../gb-machine" }
+gb-mbc = { path = "../gb-mbc" }
+gb-memory = { path = "../gb-memory" }
+gb-overrides = { path = "../gb-overrides" }
+gb-peripherals = { path = "../gb-peripherals" }
+gb-serialize = { path = "../gb-serialize" }
+gb-video = { path = "../gb-video" }
+mgba-util = { path = "../../mgba-util" }
+patch = { path = "../patch" }
+sm83 = { path = "../sm83" }
+
+[dev-dependencies]
+gb-machine = { path = "../gb-machine" }
+gb-overrides = { path = "../gb-overrides" }
+mgba-util = { path = "../../mgba-util" }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
