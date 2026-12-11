@@ -1,9 +1,9 @@
-//! A pure-Rust Game Boy / Game Boy Color runner.
+//! A pure-Rust Game Boy / Game Boy Color / Game Boy Advance runner.
 //!
-//! The binary wires the ported mGBA crates together: [`gb_core::GbCore`] owns the machine,
-//! [`gb_machine`] provides the board and the host seams (file/VFS, platform, AV stream, sync,
-//! rumble, renderer and core callbacks), and [`sm83`] provides the CPU state type. It never
-//! touches the C core or `mgba-app`.
+//! The binary wires the ported mGBA crates together. Game Boy and Game Boy Color ROMs run
+//! through [`gb_core::GbCore`] / [`gb_machine`]; Game Boy Advance ROMs run through
+//! [`gba_core::GbaCore`] with the [`arm_isa::Cpu`]-backed executor in [`gba`]. It never touches
+//! the C core or `mgba-app`.
 //!
 //! The port's `GbCore` installs a renderer whose pixel FIFO is intentionally not modelled (see
 //! `gb_core::renderer`), so the framebuffer is composed here from the machine state the port
@@ -14,6 +14,8 @@
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
+
+mod gba;
 
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
@@ -448,6 +450,10 @@ fn main() -> ExitCode {
         }
     };
     let rom_len = rom.len();
+
+    if gba::is_gba_rom(&rom) {
+        return gba::run(&args.rom, rom, args.frames, args.hashes);
+    }
 
     let mut core = GbCore::with_platform(Box::new(MemoryPlatform));
     core.set_av_stream(Some(Box::new(NullStream)));

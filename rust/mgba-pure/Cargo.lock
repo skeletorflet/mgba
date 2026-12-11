@@ -3,6 +3,28 @@
 version = 4
 
 [[package]]
+name = "arm-core"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "arm-decoder"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "arm-isa"
+version = "0.1.0"
+dependencies = [
+ "arm-core",
+ "cc",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -125,13 +147,133 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-audio"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-bios"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-cheats"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-core"
+version = "0.1.0"
+dependencies = [
+ "arm-core",
+ "arm-decoder",
+ "cc",
+ "core-config",
+ "gba-audio",
+ "gba-cheats",
+ "gba-dma",
+ "gba-hle-bios",
+ "gba-io",
+ "gba-memory",
+ "gba-overrides",
+ "gba-savedata",
+ "gba-serialize",
+ "gba-sio",
+ "gba-timer",
+ "gba-video",
+ "mgba-util",
+]
+
+[[package]]
+name = "gba-dma"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-hle-bios"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-io"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-memory"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-overrides"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-savedata"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-serialize"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-sio"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-timer"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-video"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "mgba-pure"
 version = "0.1.0"
 dependencies = [
+ "arm-core",
+ "arm-isa",
  "gb-core",
  "gb-machine",
  "gb-serialize",
  "gb-video",
+ "gba-bios",
+ "gba-core",
+ "gba-memory",
+ "gba-video",
  "sm83",
 ]
 

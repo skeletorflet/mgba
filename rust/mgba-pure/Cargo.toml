@@ -4,16 +4,22 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MPL-2.0"
-description = "Pure-Rust Game Boy / Game Boy Color runner built from the ported mGBA crates"
+description = "Pure-Rust Game Boy / Game Boy Color / Game Boy Advance runner built from the ported mGBA crates"
 
 # Standalone: this crate is intentionally not part of any Cargo workspace.
 [workspace]
 
 [dependencies]
+arm-core = { path = "../ports/arm-core" }
+arm-isa = { path = "../ports/arm-isa" }
 gb-core = { path = "../ports/gb-core" }
 gb-machine = { path = "../ports/gb-machine" }
 gb-serialize = { path = "../ports/gb-serialize" }
 gb-video = { path = "../ports/gb-video" }
+gba-bios = { path = "../ports/gba-bios" }
+gba-core = { path = "../ports/gba-core" }
+gba-memory = { path = "../ports/gba-memory" }
+gba-video = { path = "../ports/gba-video" }
 sm83 = { path = "../ports/sm83" }
 
 [lints.clippy]
