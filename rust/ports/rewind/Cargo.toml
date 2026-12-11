@@ -1,0 +1,18 @@
+[package]
+name = "rewind"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's rewind state buffer, checked against the C original"
+
+[lib]
+name = "rewind"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
