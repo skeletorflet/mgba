@@ -1,0 +1,16 @@
+[package]
+name = "scripting"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's script bridge and core adapter, backed by Lua"
+
+[lib]
+name = "scripting"
+
+[dependencies]
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
