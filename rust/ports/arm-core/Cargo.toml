@@ -1,0 +1,16 @@
+[package]
+name = "arm-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's ARM CPU core frame (register banks, exceptions, fetch and cycle accounting)"
+
+[lib]
+name = "arm_core"
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
