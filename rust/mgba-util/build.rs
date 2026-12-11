@@ -1,4 +1,4 @@
-//! Builds the C originals (`src/util/md5.c`, `src/util/sha1.c`) into a test oracle.
+//! Builds the C originals into a test oracle.
 //!
 //! The oracle is linked only into the integration tests; the crate itself is safe Rust.
 
@@ -11,20 +11,24 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=tests/support/oracle.c");
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("src/util/md5.c").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("src/util/sha1.c").display()
-    );
 
-    cc::Build::new()
+    let sources = [
+        "src/util/md5.c",
+        "src/util/sha1.c",
+        "src/util/memory.c",
+        "src/util/ring-fifo.c",
+        "src/util/circle-buffer.c",
+        "src/util/audio-buffer.c",
+    ];
+
+    let mut build = cc::Build::new();
+    build
         .include(&include)
-        .file(root.join("src/util/md5.c"))
-        .file(root.join("src/util/sha1.c"))
         .file(manifest.join("tests/support/oracle.c"))
-        .warnings(false)
-        .compile("mgba_util_oracle");
+        .warnings(false);
+    for source in sources {
+        println!("cargo:rerun-if-changed={}", root.join(source).display());
+        build.file(root.join(source));
+    }
+    build.compile("mgba_util_oracle");
 }
