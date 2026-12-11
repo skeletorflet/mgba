@@ -64,15 +64,15 @@ impl LogFilter {
     /// `mLogFilterLevels`.
     #[must_use]
     pub fn levels(&self, category: i32) -> i32 {
-        if let Some(&value) = self.levels.get(&category) {
-            if value != 0 {
-                return value;
-            }
+        if let Some(&value) = self.levels.get(&category)
+            && value != 0
+        {
+            return value;
         }
-        if let Some(id) = category_id(category) {
-            if let Some(&value) = self.categories.get(&id) {
-                return value;
-            }
+        if let Some(id) = category_id(category)
+            && let Some(&value) = self.categories.get(&id)
+        {
+            return value;
         }
         0
     }

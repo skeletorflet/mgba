@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::config::{LogConfig, parse_bool};
 use crate::filter::LogFilter;
-use crate::{LogLevel, Logger, with_category_name};
+use crate::{LogLevel, Logger};
 
 /// `MAX_LOG_BUF` from `src/core/log.c`.
 const MAX_LOG_BUF: usize = 1024;
@@ -35,7 +35,6 @@ impl FileSink {
     /// Opens `path` for appending, creating it when missing.
     pub fn open_append(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = OpenOptions::new()
-            .write(true)
             .create(true)
             .append(true)
             .open(path)?;
@@ -94,14 +93,13 @@ impl StandardLogger {
 
     /// Formats one line exactly like `_mCoreStandardLog`.
     fn format_line(category: i32, message: fmt::Arguments<'_>) -> Vec<u8> {
-        with_category_name(category, |name| {
-            let mut text = String::new();
-            text.push_str(name.unwrap_or("(null)"));
-            text.push_str(": ");
-            // Writing to a String cannot fail.
-            let _ = write!(&mut text, "{message}");
-            line_from_text(&text)
-        })
+        let name = crate::category_name(category);
+        let mut text = String::new();
+        text.push_str(name.as_deref().unwrap_or("(null)"));
+        text.push_str(": ");
+        // Writing to a String cannot fail.
+        let _ = write!(&mut text, "{message}");
+        line_from_text(&text)
     }
 }
 

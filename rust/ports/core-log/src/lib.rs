@@ -212,11 +212,6 @@ pub(crate) fn category_count() -> i32 {
     lock_registry().count
 }
 
-/// Calls `f` with the name of `category` while holding the registry lock.
-pub(crate) fn with_category_name<T>(category: i32, f: impl FnOnce(Option<&str>) -> T) -> T {
-    f(lock_registry().name(category))
-}
-
 thread_local! {
     static THREAD_LOGGER: RefCell<Option<Box<dyn Logger>>> = const { RefCell::new(None) };
 }
@@ -250,6 +245,12 @@ pub fn default_logger_is_set() -> bool {
         .is_some()
 }
 
+/// Whether any logger would receive a message, like `mLogGetContext() != NULL`.
+#[must_use]
+pub fn context_is_set() -> bool {
+    thread_logger_is_set() || default_logger_is_set()
+}
+
 /// Emits a message through the thread logger, then the default logger, falling back to
 /// standard output, like `mLog`.
 pub fn log(category: i32, level: LogLevel, message: fmt::Arguments<'_>) {
@@ -269,11 +270,11 @@ pub fn log(category: i32, level: LogLevel, message: fmt::Arguments<'_>) {
         return;
     }
 
-    if let Ok(mut slot) = DEFAULT_LOGGER.lock() {
-        if let Some(logger) = slot.as_mut() {
-            dispatch(&mut **logger, category, level, message);
-            return;
-        }
+    if let Ok(mut slot) = DEFAULT_LOGGER.lock()
+        && let Some(logger) = slot.as_mut()
+    {
+        dispatch(&mut **logger, category, level, message);
+        return;
     }
 
     let name = category_name(category).unwrap_or_else(|| "(null)".to_owned());
