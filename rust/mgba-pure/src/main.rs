@@ -9,9 +9,11 @@
 //! as the machine's [`Renderer`]. It is driven live by the video unit: register and palette
 //! writes, VRAM/OAM mirrors, partial scanline ranges (`draw_range`), scanline ends and frame ends,
 //! exactly the callbacks `src/gb/renderers/software.c` receives. `--ppm` writes the renderer's
-//! finished 160x144 framebuffer.
+//! finished 160x144 framebuffer and `--wav` writes the stereo 16-bit PCM the audio unit produced
+//! during the run.
 
 use std::cell::RefCell;
+use std::io::Write;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -259,6 +261,54 @@ fn write_ppm(path: &str, frame: &[u32]) -> Result<(), String> {
     std::fs::write(path, &data).map_err(|error| format!("cannot write {path}: {error}"))
 }
 
+/// Writes stereo 16-bit PCM frames as a canonical RIFF/WAVE file.
+///
+/// Both ported audio units produce `StereoSample`-style frames, so every WAV written here is
+/// stereo. `samples` yields one `(left, right)` pair per frame; the header sizes are derived
+/// from `frame_count` so the samples can be streamed instead of staged in a second buffer.
+fn write_wav<I>(path: &str, sample_rate: u32, frame_count: usize, samples: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = (i16, i16)>,
+{
+    const CHANNELS: u16 = 2;
+    const BITS_PER_SAMPLE: u16 = 16;
+    const BLOCK_ALIGN: u16 = CHANNELS * (BITS_PER_SAMPLE / 8);
+
+    let data_len = frame_count
+        .checked_mul(usize::from(BLOCK_ALIGN))
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or_else(|| format!("audio is too long for a WAV file: {frame_count} frames"))?;
+    let riff_len = 36u32
+        .checked_add(data_len)
+        .ok_or_else(|| "audio is too long for a WAV file".to_owned())?;
+    let byte_rate = sample_rate * u32::from(BLOCK_ALIGN);
+
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&riff_len.to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    header.extend_from_slice(&CHANNELS.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&BLOCK_ALIGN.to_le_bytes());
+    header.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_len.to_le_bytes());
+
+    let file =
+        std::fs::File::create(path).map_err(|error| format!("cannot write {path}: {error}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let fail = |error: std::io::Error| format!("cannot write {path}: {error}");
+    writer.write_all(&header).map_err(fail)?;
+    for (left, right) in samples {
+        writer.write_all(&left.to_le_bytes()).map_err(fail)?;
+        writer.write_all(&right.to_le_bytes()).map_err(fail)?;
+    }
+    writer.flush().map_err(fail)
+}
+
 fn hash_frame(frame: &[u32]) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     for pixel in frame {
@@ -275,6 +325,7 @@ struct Args {
     frames: u32,
     hashes: bool,
     ppm: Option<String>,
+    wav: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -282,6 +333,7 @@ fn parse_args() -> Result<Args, String> {
     let mut frames = 60u32;
     let mut hashes = false;
     let mut ppm = None;
+    let mut wav = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -299,6 +351,12 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--ppm needs a path".to_owned())?;
                 ppm = Some(value);
             }
+            "--wav" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--wav needs a path".to_owned())?;
+                wav = Some(value);
+            }
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -312,11 +370,12 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(Args {
         rom: rom.ok_or_else(|| {
-            "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH]".to_owned()
+            "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH]".to_owned()
         })?,
         frames,
         hashes,
         ppm,
+        wav,
     })
 }
 
@@ -349,6 +408,7 @@ fn main() -> ExitCode {
             args.frames,
             args.hashes,
             args.ppm.as_deref(),
+            args.wav.as_deref(),
         );
     }
 
@@ -476,6 +536,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         println!("ppm: {path}");
+    }
+    if let Some(path) = args.wav.as_deref() {
+        let sample_rate = core.audio_sample_rate();
+        let samples = core.audio_buffer();
+        let sample_count = samples.len();
+        if let Err(message) = write_wav(
+            path,
+            sample_rate,
+            sample_count,
+            samples.iter().map(|sample| (sample.left, sample.right)),
+        ) {
+            eprintln!("mgba-pure: {message}");
+            return ExitCode::FAILURE;
+        }
+        println!("wav: {path} ({sample_count} samples, {sample_rate} Hz stereo)");
     }
 
     ExitCode::SUCCESS

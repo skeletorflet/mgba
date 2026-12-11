@@ -10,7 +10,8 @@
 //! [`gba_software_renderer::Renderer`] from the video unit's scanline callbacks, sampling the
 //! board's VRAM, palette RAM and OAM through [`gba_core::VideoMemory`]. The frame hash printed by
 //! `--hash` still covers the post-frame machine state, and `--ppm` writes the finished
-//! 240x160 framebuffer.
+//! 240x160 framebuffer. `--wav` writes the stereo 16-bit PCM the audio unit produced during the
+//! run.
 
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
@@ -158,8 +159,15 @@ pub fn is_gba_rom(bytes: &[u8]) -> bool {
 }
 
 /// Runs a GBA ROM, printing the same style of summary as the Game Boy path.
-pub fn run(rom_path: &str, rom: Vec<u8>, frames: u32, hashes: bool, ppm: Option<&str>) -> ExitCode {
-    match run_inner(rom_path, rom, frames, hashes, ppm) {
+pub fn run(
+    rom_path: &str,
+    rom: Vec<u8>,
+    frames: u32,
+    hashes: bool,
+    ppm: Option<&str>,
+    wav: Option<&str>,
+) -> ExitCode {
+    match run_inner(rom_path, rom, frames, hashes, ppm, wav) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("mgba-pure: {message}");
@@ -174,6 +182,7 @@ fn run_inner(
     frames: u32,
     hashes: bool,
     ppm: Option<&str>,
+    wav: Option<&str>,
 ) -> Result<(), String> {
     let rom_len = rom.len();
     let mut core = GbaCore::new();
@@ -291,6 +300,18 @@ fn run_inner(
         let (stride, pixels) = rasterizer.get_pixels();
         write_ppm(path, stride, pixels)?;
         println!("ppm: {path}");
+    }
+    if let Some(path) = wav {
+        let samples = core.audio_buffer();
+        let sample_count = samples.len();
+        let sample_rate = core.audio_sample_rate();
+        crate::write_wav(
+            path,
+            sample_rate,
+            sample_count,
+            samples.iter().map(|sample| (sample.left, sample.right)),
+        )?;
+        println!("wav: {path} ({sample_count} samples, {sample_rate} Hz stereo)");
     }
     Ok(())
 }
