@@ -1,0 +1,20 @@
+[package]
+name = "cli-debugger"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's command-line debugger and its script engine"
+
+[lib]
+name = "cli_debugger"
+
+[dependencies]
+debugger-tools = { path = "../debugger-tools" }
+gdb-stub = { path = "../gdb-stub" }
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
