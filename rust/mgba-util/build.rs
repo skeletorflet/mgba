@@ -23,12 +23,18 @@ fn main() {
         "src/util/vector.c",
         "src/util/hash.c",
         "src/util/table.c",
+        "src/util/vfs/vfs-mem.c",
+        "src/util/vfs/vfs-fifo.c",
+        "src/util/vfs/vfs-fd.c",
         "src/util/gbk-table.c",
     ];
 
     let mut build = cc::Build::new();
     build
         .include(&include)
+        .define("ENABLE_VFS_FD", None)
+        .define("ENABLE_VFS", None)
+        .define("ENABLE_DIRECTORIES", None)
         .file(manifest.join("tests/support/oracle.c"))
         .warnings(false);
     for source in sources {

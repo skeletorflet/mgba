@@ -6,6 +6,7 @@
 #include <mgba-util/string.h>
 #include <mgba-util/vector.h>
 #include <mgba-util/table.h>
+#include <mgba-util/vfs.h>
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -531,4 +532,68 @@ size_t oracle_hash_dump(void* table, uint8_t* keys, size_t keyStride, size_t* ke
 	struct HashDump dump = { keys, keyStride, keyLens, values, 0, capacity };
 	HashTableEnumerateBinary(table, _hash_dump_cb, &dump);
 	return dump.count;
+}
+
+/* VFS: memory chunk and FIFO */
+
+ssize_t VFileReadline(struct VFile* vf, char* buffer, size_t size) {
+	UNUSED(vf);
+	UNUSED(buffer);
+	UNUSED(size);
+	return -1;
+}
+
+void* oracle_vfs_mem_new(const void* data, size_t len) {
+	return VFileMemChunk(data, len);
+}
+
+void oracle_vfs_close(void* vf) {
+	((struct VFile*) vf)->close(vf);
+}
+
+int64_t oracle_vfs_seek(void* vf, int64_t offset, int whence) {
+	return ((struct VFile*) vf)->seek(vf, offset, whence);
+}
+
+int64_t oracle_vfs_read(void* vf, void* out, size_t len) {
+	return ((struct VFile*) vf)->read(vf, out, len);
+}
+
+int64_t oracle_vfs_write(void* vf, const void* data, size_t len) {
+	return ((struct VFile*) vf)->write(vf, data, len);
+}
+
+int64_t oracle_vfs_size(void* vf) {
+	return ((struct VFile*) vf)->size(vf);
+}
+
+void oracle_vfs_truncate(void* vf, size_t size) {
+	((struct VFile*) vf)->truncate(vf, size);
+}
+
+struct OracleFifo {
+	struct mCircleBuffer buffer;
+	struct VFile* vf;
+};
+
+void* oracle_vfs_fifo_new(unsigned capacity) {
+	struct OracleFifo* fifo = malloc(sizeof(*fifo));
+	mCircleBufferInit(&fifo->buffer, capacity);
+	fifo->vf = VFileFIFO(&fifo->buffer);
+	return fifo;
+}
+
+void oracle_vfs_fifo_free(void* context) {
+	struct OracleFifo* fifo = context;
+	fifo->vf->close(fifo->vf);
+	mCircleBufferDeinit(&fifo->buffer);
+	free(fifo);
+}
+
+void* oracle_vfs_fifo_file(void* context) {
+	return ((struct OracleFifo*) context)->vf;
+}
+
+void* oracle_vfs_fd_create(const char* path) {
+	return VFileOpenFD(path, O_RDWR | O_CREAT | O_TRUNC);
 }

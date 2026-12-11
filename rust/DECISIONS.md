@@ -104,3 +104,8 @@ con tests propios.
 Consecuencias: hay diferencias observables solo donde el C tenía UB o estado inconsistente. Se
 documentan aquí y en el README del crate. Cualquier consumidor que dependiera del bug recibe el
 comportamiento correcto.
+
+Actualización (2026-12-10): implementados `MemoryFile` (`VFileMemChunk`), `FifoFile` y `DiskFile`
+(`VFileOpenFD`) sobre el trait. `VFileFromMemory`/`VFileFromConstMemory` quedan para cuando un
+consumidor del core necesite una vista prestada de tamaño fijo. `vfs-dirent` no aplica a Windows:
+mGBA usa `src/platform/windows/vfs-w32.c`.

@@ -13,6 +13,7 @@ compila en `build.rs` con `cc` (MSVC en Windows) y se enlaza solo en los tests d
 | `string` | `src/util/string.c` | UTF-8/16, comparación, hex, quoted strings, wildcard | 2000+ casos por función contra C (excepto GBK) |
 | `vector` | `src/util/vector.c` | `Vector<T>` con append/resize/shift/unshift/copy | 4000 operaciones aleatorias contra `IntList` |
 | `table` | `src/util/table.c` | `Table<V>` (u32) y `HashTable<V>` (bytes) | 3000 operaciones por tabla, incluido orden de iteración |
+| `vfs` | `vfs-mem.c`, `vfs-fifo.c`, `vfs-fd.c` | `MemoryFile`, `FifoFile`, `DiskFile` con el trait `VFile` | 4000 operaciones por backend contra el C (mem, fifo, fd) |
 
 ```sh
 cargo test --manifest-path rust/mgba-util/Cargo.toml
@@ -41,6 +42,5 @@ cargo clippy --manifest-path rust/mgba-util/Cargo.toml --all-targets -- -D warni
 
 ## Pendiente
 
-`vfs` (diseño en ADR-004: traits con ownership, `io::Result`, `Path`, orden
-mem → fifo → file/fd/dirent → zip/lzma), `gbkToUtf8` (necesita la tabla de 52k entradas) y el
-resto de `src/util/`.
+`vfs-dirent` (en Windows mGBA usa `src/platform/windows/vfs-w32.c`, no `dirent.h`), `vfs-file`
+(`FILE*`), `zip`/`lzma`, `gbkToUtf8` (necesita la tabla de 52k entradas) y el resto de `src/util/`.
