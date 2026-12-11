@@ -1,0 +1,2635 @@
+//! The GBA machine: `struct GBA` and the unit integration.
+//!
+//! [`GbaSystem`] owns a [`gba_memory::Memory`] bus whose host is [`SystemHost`]. The host holds
+//! the region buffers, the ported I/O register storage, the CPU frame and the unit objects. Unit
+//! callbacks need `&mut` access to both the unit and the host, which safe Rust cannot express
+//! through two fields at once; the unit objects therefore live in an `Rc<RefCell<Units>>` and
+//! every callback takes the unit out, runs it against the host, and puts it back. That is the
+//! same aliasing the C code has through `gba->unit` pointers, without `unsafe`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use arm_core::{Arm, ExecutionMode, InterruptHandler, LsmDirection, PrivilegeMode};
+use gba_audio::{Audio, AudioEvent, AudioHost, StereoSample};
+use gba_dma::{Dma, SavedataKind};
+use gba_io::{Io, IoHost, RegisterHost};
+use gba_memory::{
+    AccessSource as MemoryAccessSource, Memory, MemoryHost, SavedataType as MemorySavedataType,
+};
+use gba_savedata::{SaveData, SaveHost, SavedataType};
+use gba_sio::{Sio, SioHost, SioRegister};
+use gba_timer::{TimerHost, TimerRegister, Timers};
+use gba_video::{Video, VideoHost};
+
+use crate::renderer::SoftwareRenderer;
+use crate::util::{crc32, popcount32, to_pow2};
+use crate::vfs::File;
+
+/// `GBA_SIZE_BIOS`.
+pub const GBA_SIZE_BIOS: usize = 0x4000;
+/// `GBA_SIZE_EWRAM`.
+pub const GBA_SIZE_EWRAM: usize = 0x4_0000;
+/// `GBA_SIZE_IWRAM`.
+pub const GBA_SIZE_IWRAM: usize = 0x8000;
+/// `GBA_SIZE_PALETTE_RAM`.
+pub const GBA_SIZE_PALETTE_RAM: usize = 0x400;
+/// `GBA_SIZE_VRAM`.
+pub const GBA_SIZE_VRAM: usize = 0x1_8000;
+/// Size of the VRAM backing range (`memory.c` masks up to `0x1FFFC`).
+pub const GBA_SIZE_VRAM_BACKING: usize = 0x2_0000;
+/// `GBA_SIZE_OAM`.
+pub const GBA_SIZE_OAM: usize = 0x400;
+/// `GBA_SIZE_ROM0`.
+pub const GBA_SIZE_ROM0: usize = 0x0200_0000;
+/// `GBA_SIZE_SRAM`.
+pub const GBA_SIZE_SRAM: usize = 0x8000;
+/// `GBA_SIZE_SRAM512`.
+pub const GBA_SIZE_SRAM512: usize = 0x1_0000;
+/// `GBA_SIZE_FLASH512`.
+pub const GBA_SIZE_FLASH512: usize = 0x1_0000;
+/// `GBA_SIZE_FLASH1M`.
+pub const GBA_SIZE_FLASH1M: usize = 0x2_0000;
+/// `GBA_SIZE_EEPROM`.
+pub const GBA_SIZE_EEPROM: usize = 0x2000;
+/// `GBA_SIZE_EEPROM512`.
+pub const GBA_SIZE_EEPROM512: usize = 0x200;
+/// `GBA_ARM7TDMI_FREQUENCY`.
+pub const GBA_ARM7TDMI_FREQUENCY: i32 = 0x100_0000;
+/// `GBA_IRQ_DELAY`.
+pub const GBA_IRQ_DELAY: i32 = 7;
+/// `LOGO_CRC32`: the CRC32 of the BIOS logo bytes.
+pub const LOGO_CRC32: u32 = 0xD0BE_B55E;
+
+const GBA_REG_DISPCNT: usize = 0x000 >> 1;
+const GBA_REG_VCOUNT: usize = 0x006 >> 1;
+const GBA_REG_IE: usize = 0x200 >> 1;
+const GBA_REG_IF: usize = 0x202 >> 1;
+const GBA_REG_IME: usize = 0x208 >> 1;
+const GBA_REG_POSTFLG: usize = 0x300 >> 1;
+const GBA_REG_KEYINPUT: usize = 0x130 >> 1;
+const GBA_REG_KEYCNT: usize = 0x132 >> 1;
+const GBA_REG_SOUNDCNT_X: usize = 0x084 >> 1;
+const GBA_REG_RCNT: usize = 0x134 >> 1;
+const GBA_REG_SIOCNT: usize = 0x128 >> 1;
+
+const GBA_BASE_ROM0: u32 = 0x0800_0000;
+const GBA_BASE_EWRAM: u32 = 0x0200_0000;
+const GBA_BASE_IWRAM: u32 = 0x0300_0000;
+const GBA_BASE_IO: u32 = 0x0400_0000;
+const GBA_BASE_PALETTE_RAM: u32 = 0x0500_0000;
+const GBA_BASE_VRAM: u32 = 0x0600_0000;
+const GBA_BASE_OAM: u32 = 0x0700_0000;
+const GBA_BASE_ROM1: u32 = 0x0900_0000;
+const GBA_BASE_ROM2: u32 = 0x0A00_0000;
+const GBA_BASE_SRAM: u32 = 0x0E00_0000;
+
+const GBA_SP_BASE_SYSTEM: u32 = 0x0300_7F00;
+const GBA_SP_BASE_IRQ: u32 = 0x0300_7FA0;
+const GBA_SP_BASE_SUPERVISOR: u32 = 0x0300_7FE0;
+const BASE_RESET: u32 = 0;
+const WORD_SIZE_ARM: u32 = 4;
+
+/// A peripheral handle. The C core stores an untyped pointer; Rust callers store a stable
+/// identifier for the attached device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeripheralHandle(pub usize);
+
+/// The machine information `mCore::getGameInfo` fills.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameInfo {
+    /// `title[17]`.
+    pub title: [u8; 17],
+    /// `system[4]`, always `b"AGB"`.
+    pub system: [u8; 4],
+    /// `code[5]`.
+    pub code: [u8; 5],
+    /// `maker[3]`.
+    pub maker: [u8; 3],
+    /// Cartridge version.
+    pub version: u8,
+}
+
+/// An entry in the core's video/timing event trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameEvent {
+    /// `GBAFrameStarted`.
+    FrameStarted,
+    /// `GBAFrameEnded`.
+    FrameEnded,
+    /// `mCoreSyncPostFrame`.
+    PostFrame,
+    /// `GBAInterrupt`.
+    Interrupt,
+    /// A scheduled IRQ reached the CPU.
+    Irq {
+        /// `GBA_IRQ_*`.
+        irq: u8,
+        /// The cycle the event fired.
+        at: i32,
+    },
+}
+
+/// The `mTiming` scheduler state used by the board.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clock {
+    /// `mTiming::masterCycles`.
+    pub master_cycles: u32,
+    /// `mTiming::relativeCycles` (the CPU cycle offset).
+    pub relative_cycles: i32,
+    /// `mTiming::globalCycles`.
+    pub global_cycles: u64,
+}
+
+impl Clock {
+    /// `mTimingCurrentTime`.
+    #[must_use]
+    pub const fn current_time(self) -> i32 {
+        self.master_cycles.wrapping_add(self.relative_cycles as u32) as i32
+    }
+
+    /// Advances the master clock.
+    pub fn advance(&mut self, cycles: i32) {
+        self.master_cycles = self.master_cycles.wrapping_add(cycles as u32);
+        self.global_cycles = self.global_cycles.wrapping_add(cycles as u64);
+    }
+}
+
+/// The unit objects, taken out of the `RefCell` while a callback runs.
+#[derive(Default)]
+pub struct Units {
+    pub video: Option<Video<SoftwareRenderer>>,
+    pub audio: Option<Audio>,
+    pub timers: Option<Timers>,
+    pub dma: Option<Dma>,
+    pub sio: Option<Sio>,
+    pub savedata: Option<SaveData>,
+}
+
+/// `struct ARMInterruptHandler` for the standalone CPU frame held by the host.
+struct NullIrq;
+impl InterruptHandler for NullIrq {}
+
+/// `struct ARMMemory` for the standalone CPU frame. The real bus is [`Memory`]; the CPU frame
+/// here only carries the register/banked state and the reset pipeline.
+struct NullMemory;
+impl arm_core::Memory for NullMemory {
+    fn load32(&mut self, _address: u32, _cycles: Option<&mut i32>) -> u32 {
+        0
+    }
+    fn load16(&mut self, _address: u32, _cycles: Option<&mut i32>) -> u32 {
+        0
+    }
+    fn load8(&mut self, _address: u32, _cycles: Option<&mut i32>) -> u32 {
+        0
+    }
+    fn store32(&mut self, _address: u32, _value: i32, _cycles: Option<&mut i32>) {}
+    fn store16(&mut self, _address: u32, _value: i16, _cycles: Option<&mut i32>) {}
+    fn store8(&mut self, _address: u32, _value: i8, _cycles: Option<&mut i32>) {}
+    fn load_multiple(
+        &mut self,
+        _base_address: u32,
+        _mask: i32,
+        _direction: LsmDirection,
+        _cycles: Option<&mut i32>,
+    ) -> u32 {
+        0
+    }
+    fn store_multiple(
+        &mut self,
+        _base_address: u32,
+        _mask: i32,
+        _direction: LsmDirection,
+        _cycles: Option<&mut i32>,
+    ) {
+    }
+    fn active_mask(&self) -> u32 {
+        0
+    }
+    fn active_seq_cycles32(&self) -> u32 {
+        0
+    }
+    fn active_seq_cycles16(&self) -> u32 {
+        0
+    }
+    fn active_nonseq_cycles32(&self) -> u32 {
+        0
+    }
+    fn active_nonseq_cycles16(&self) -> u32 {
+        0
+    }
+    fn set_active_region(&mut self, _address: u32) {}
+    fn load_active32(&mut self, _address: u32) -> u32 {
+        0
+    }
+    fn load_active16(&mut self, _address: u32) -> u32 {
+        0
+    }
+    fn set_thumb_mode(&mut self, _thumb: bool) {}
+    fn stall(&mut self, _wait: i32) -> i32 {
+        0
+    }
+    fn access_source(&self) -> arm_core::AccessSource {
+        arm_core::AccessSource::Unknown
+    }
+    fn set_access_source(&mut self, _source: arm_core::AccessSource) {}
+}
+
+/// `struct GBA` storage plus the machine services the units call.
+pub struct SystemHost {
+    /// `gba->cpu`.
+    pub cpu: Arm,
+    /// `memory.bios`.
+    pub bios: Vec<u8>,
+    /// Whether a BIOS file is loaded (`gba->biosVf != NULL`).
+    pub bios_loaded: bool,
+    /// `memory.wram`.
+    pub wram: Vec<u8>,
+    /// `memory.iwram`.
+    pub iwram: Vec<u8>,
+    /// `video.palette`.
+    pub pram: Vec<u8>,
+    /// `video.vram` (backed by 128 KiB so the OBJ mirror is addressable).
+    pub vram: Vec<u8>,
+    /// `video.oam.raw`.
+    pub oam: Vec<u8>,
+    /// `memory.rom`.
+    pub rom: Vec<u8>,
+    /// `memory.romSize`.
+    pub rom_size: usize,
+    /// `memory.romMask`.
+    pub rom_mask: u32,
+    /// `gba->pristineRomSize`.
+    pub pristine_size: usize,
+    /// `gba->isPristine`.
+    pub is_pristine: bool,
+    /// `gba->romCrc32`.
+    pub rom_crc32: u32,
+    /// `memory.io` storage (`struct RegisterHost`).
+    pub io: RegisterHost,
+    /// The unit objects.
+    pub units: Rc<RefCell<Units>>,
+    /// `gba->timing`.
+    pub clock: Clock,
+    /// `gba->keysActive`.
+    pub keys_active: u16,
+    /// `gba->keysLast`.
+    pub keys_last: u16,
+    /// `gba->allowOpposingDirections`.
+    pub allow_opposing_directions: bool,
+    /// `gba->memory.hw.devices`.
+    pub hardware_devices: u32,
+    /// `gba->idleLoop`.
+    pub idle_loop: u32,
+    /// `gba->idleOptimization`.
+    pub idle_optimization: i32,
+    /// `gba->vbaBugCompat`.
+    pub vba_bug_compat: bool,
+    /// `gba->memory.savedata` medium bytes.
+    pub save: Vec<u8>,
+    /// Whether a save medium is attached.
+    pub save_present: bool,
+    /// Whether the medium is mapped writable.
+    pub save_writeable: bool,
+    /// `state.savedata` state snapshot pending a save.
+    pub video_events: Vec<FrameEvent>,
+    /// `state.audio` events pending a save.
+    pub audio_buffer: Vec<StereoSample>,
+    /// Pending audio event deadlines (`mTimingEvent::when`).
+    pub audio_events: [Option<i32>; 2],
+    /// Pending IRQ event deadline (`irqEvent.when`).
+    pub irq_pending: Option<i32>,
+    /// Pending DMA event deadline (`memory.dmaEvent.when`).
+    pub dma_event_at: Option<i32>,
+    /// Pending SIO event deadline (`sio.completeEvent.when`).
+    pub sio_event_at: Option<i32>,
+    /// `gba->bus`.
+    pub bus: u32,
+    /// `gba->dmaPC`.
+    pub dma_pc: u32,
+    /// `gba->performingDMA`.
+    pub performing_dma: i32,
+    /// `gba->cpuBlocked`.
+    pub cpu_blocked: bool,
+    /// `gba->haltPending`.
+    pub halt_pending: bool,
+    /// `cpu->halted`.
+    pub halted: bool,
+    /// `cpu->stopped` equivalent (`GBAStop`).
+    pub stopped: bool,
+    /// `cpu->memory.accessSource`.
+    pub access_source: MemoryAccessSource,
+    /// The four active waitstate fields mirrored from the bus.
+    pub active_cycles: [i32; 4],
+    /// `memory.activeMask`.
+    pub active_mask: u32,
+    /// `gba->debug`.
+    pub debug: bool,
+    /// `gba->debugString`.
+    pub debug_string: [u8; 0x100],
+    /// `memory.unl.type`; the unlicensed cart detection belongs to `cart/unlicensed.c`.
+    pub unl_type: gba_overrides::UnlCartType,
+    /// `memory.matrix.size`.
+    pub matrix_size: u32,
+    /// Waitstate parameters written through the I/O hook, drained into the bus by the system.
+    pub pending_waitstates: Option<u16>,
+    /// EWRAM waitstate parameters, drained like [`Self::pending_waitstates`].
+    pub pending_ewram_waitstates: Option<u16>,
+    /// `gba->earlyExit`.
+    pub early_exit: bool,
+    /// `gba->biosStall`.
+    pub bios_stall: u32,
+    /// `gba->lastRumble`.
+    pub last_rumble: i32,
+    /// `gba->biosChecksum`.
+    pub bios_checksum: u32,
+    /// `gba->rotationSource` handle.
+    pub rotation_source: Option<PeripheralHandle>,
+    /// `gba->luminanceSource` handle.
+    pub luminance_source: Option<PeripheralHandle>,
+    /// `gba->rumble` handle.
+    pub rumble: Option<PeripheralHandle>,
+    /// `gba->memory.savedata.dust` deadline.
+    pub dust_at: Option<i32>,
+}
+
+impl SystemHost {
+    /// Fills a zeroed `struct GBA` with the HLE BIOS and the `GBAMemoryInit` defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        let units = Units {
+            video: Some(Video::new(SoftwareRenderer::default())),
+            audio: Some(Audio::new(gba_audio::GBA_AUDIO_SAMPLES)),
+            timers: Some(Timers::new()),
+            dma: Some(Dma::new()),
+            sio: Some(Sio::new()),
+            savedata: Some(SaveData::new()),
+        };
+        let mut host = Self {
+            cpu: Arm::new(NullMemory, NullIrq),
+            bios: gba_hle_bios(),
+            bios_loaded: false,
+            wram: vec![0; GBA_SIZE_EWRAM],
+            iwram: vec![0; GBA_SIZE_IWRAM],
+            pram: vec![0; GBA_SIZE_PALETTE_RAM],
+            vram: vec![0; GBA_SIZE_VRAM_BACKING],
+            oam: vec![0; GBA_SIZE_OAM],
+            rom: Vec::new(),
+            rom_size: 0,
+            rom_mask: 0,
+            pristine_size: 0,
+            is_pristine: false,
+            rom_crc32: 0,
+            io: RegisterHost::new(),
+            units: Rc::new(RefCell::new(units)),
+            clock: Clock::default(),
+            keys_active: 0,
+            keys_last: 0x400,
+            allow_opposing_directions: true,
+            hardware_devices: 0,
+            idle_loop: 0xFFFF_FFFF,
+            idle_optimization: gba_overrides::IDLE_LOOP_REMOVE,
+            vba_bug_compat: false,
+            save: Vec::new(),
+            save_present: false,
+            save_writeable: false,
+            video_events: Vec::new(),
+            audio_buffer: Vec::new(),
+            audio_events: [None; 2],
+            irq_pending: None,
+            dma_event_at: None,
+            sio_event_at: None,
+            bus: 0,
+            dma_pc: 0,
+            performing_dma: 0,
+            cpu_blocked: false,
+            halt_pending: false,
+            halted: false,
+            stopped: false,
+            access_source: MemoryAccessSource::Unknown,
+            active_cycles: [0; 4],
+            active_mask: 0,
+            debug: false,
+            debug_string: [0; 0x100],
+            unl_type: gba_overrides::UnlCartType::None,
+            matrix_size: 0,
+            pending_waitstates: None,
+            pending_ewram_waitstates: None,
+            early_exit: false,
+            bios_stall: 0,
+            last_rumble: 0,
+            bios_checksum: gba_bios_checksum(&gba_hle_bios()),
+            rotation_source: None,
+            luminance_source: None,
+            rumble: None,
+            dust_at: None,
+        };
+        host.io.set_has_bios_file(false);
+        host.bios_checksum = gba_bios_checksum(&host.bios);
+        host
+    }
+
+    /// `GBAMemoryInit`'s visible part: the initial I/O values and waitstates.
+    pub fn init_io(&mut self) {
+        self.io.set_has_bios_file(self.bios_loaded);
+        self.io.set_vcount(0);
+        Io::init(self);
+    }
+
+    /// Takes a unit out of [`Self::units`].
+    fn take_video(&self) -> Video<SoftwareRenderer> {
+        self.units
+            .borrow_mut()
+            .video
+            .take()
+            .expect("video unit is installed")
+    }
+
+    fn put_video(&self, video: Video<SoftwareRenderer>) {
+        self.units.borrow_mut().video = Some(video);
+    }
+
+    fn take_audio(&self) -> Audio {
+        self.units
+            .borrow_mut()
+            .audio
+            .take()
+            .expect("audio unit is installed")
+    }
+
+    fn put_audio(&self, audio: Audio) {
+        self.units.borrow_mut().audio = Some(audio);
+    }
+
+    fn take_timers(&self) -> Timers {
+        self.units
+            .borrow_mut()
+            .timers
+            .take()
+            .expect("timer unit is installed")
+    }
+
+    fn put_timers(&self, timers: Timers) {
+        self.units.borrow_mut().timers = Some(timers);
+    }
+
+    fn take_dma(&self) -> Dma {
+        self.units
+            .borrow_mut()
+            .dma
+            .take()
+            .expect("DMA unit is installed")
+    }
+
+    fn put_dma(&self, dma: Dma) {
+        self.units.borrow_mut().dma = Some(dma);
+    }
+
+    fn take_sio(&self) -> Sio {
+        self.units
+            .borrow_mut()
+            .sio
+            .take()
+            .expect("SIO unit is installed")
+    }
+
+    fn put_sio(&self, sio: Sio) {
+        self.units.borrow_mut().sio = Some(sio);
+    }
+
+    fn take_savedata(&self) -> SaveData {
+        self.units
+            .borrow_mut()
+            .savedata
+            .take()
+            .expect("savedata unit is installed")
+    }
+
+    fn put_savedata(&self, savedata: SaveData) {
+        self.units.borrow_mut().savedata = Some(savedata);
+    }
+
+    pub(crate) fn with_video<R>(
+        &mut self,
+        f: impl FnOnce(&mut Video<SoftwareRenderer>, &mut Self) -> R,
+    ) -> R {
+        let mut video = self.take_video();
+        let result = f(&mut video, self);
+        self.put_video(video);
+        result
+    }
+
+    pub(crate) fn with_audio<R>(&mut self, f: impl FnOnce(&mut Audio, &mut Self) -> R) -> R {
+        let mut audio = self.take_audio();
+        let result = f(&mut audio, self);
+        self.put_audio(audio);
+        result
+    }
+
+    pub(crate) fn with_timers<R>(&mut self, f: impl FnOnce(&mut Timers, &mut Self) -> R) -> R {
+        let mut timers = self.take_timers();
+        let result = f(&mut timers, self);
+        self.put_timers(timers);
+        result
+    }
+
+    pub(crate) fn with_dma<R>(&mut self, f: impl FnOnce(&mut Dma, &mut Self) -> R) -> R {
+        let mut dma = self.take_dma();
+        let result = f(&mut dma, self);
+        self.put_dma(dma);
+        result
+    }
+
+    pub(crate) fn with_sio<R>(&mut self, f: impl FnOnce(&mut Sio, &mut Self) -> R) -> R {
+        let mut sio = self.take_sio();
+        let result = f(&mut sio, self);
+        self.put_sio(sio);
+        result
+    }
+
+    pub(crate) fn with_savedata<R>(&mut self, f: impl FnOnce(&mut SaveData, &mut Self) -> R) -> R {
+        let mut savedata = self.take_savedata();
+        let result = f(&mut savedata, self);
+        self.put_savedata(savedata);
+        result
+    }
+
+    /// `mTimingCurrentTime`.
+    #[must_use]
+    pub const fn current_time(&self) -> i32 {
+        self.clock.current_time()
+    }
+
+    /// The current video scanline.
+    #[must_use]
+    pub fn vcount(&self) -> i32 {
+        self.units
+            .borrow()
+            .video
+            .as_ref()
+            .map_or(0, |video| video.vcount())
+    }
+
+    /// The video frame counter.
+    #[must_use]
+    pub fn frame_counter(&self) -> u32 {
+        self.units
+            .borrow()
+            .video
+            .as_ref()
+            .map_or(0, |video| video.frame_counter())
+    }
+
+    /// The audio sample interval (`GBAAudioSampleRate` divides the ARM frequency by it).
+    #[must_use]
+    pub fn audio_sample_interval(&self) -> i32 {
+        self.units
+            .borrow()
+            .audio
+            .as_ref()
+            .map_or(gba_audio::SAMPLE_INTERVAL, |audio| audio.sample_interval)
+    }
+
+    /// The queued audio frames.
+    #[must_use]
+    pub fn audio_samples(&self) -> usize {
+        self.units
+            .borrow()
+            .audio
+            .as_ref()
+            .map_or(0, |audio| audio.samples)
+    }
+
+    /// `gba->audio.masterVolume`.
+    #[must_use]
+    pub fn master_volume(&self) -> i32 {
+        self.units
+            .borrow()
+            .audio
+            .as_ref()
+            .map_or(0, |audio| audio.master_volume)
+    }
+
+    /// Sets `gba->audio.masterVolume`.
+    pub fn set_master_volume(&mut self, volume: i32) {
+        if let Some(audio) = self.units.borrow_mut().audio.as_mut() {
+            audio.master_volume = volume;
+        }
+    }
+
+    /// Sets `gba->video.frameskip`.
+    pub fn set_frameskip(&mut self, frameskip: i32) {
+        if let Some(video) = self.units.borrow_mut().video.as_mut() {
+            video.set_frameskip(frameskip);
+        }
+    }
+
+    /// `gba->video.frameskip`.
+    #[must_use]
+    pub fn frameskip(&self) -> i32 {
+        self.units
+            .borrow()
+            .video
+            .as_ref()
+            .map_or(0, |video| video.frameskip())
+    }
+
+    /// Whether a BIOS image is loaded (`gba->biosVf != NULL`).
+    #[must_use]
+    pub const fn has_bios(&self) -> bool {
+        self.bios_loaded
+    }
+
+    /// The loaded ROM bytes (`memory.rom`), empty when no ROM is loaded.
+    #[must_use]
+    pub fn rom(&self) -> &[u8] {
+        &self.rom
+    }
+
+    /// The loaded ROM bytes, mutably.
+    pub fn rom_mut(&mut self) -> &mut [u8] {
+        &mut self.rom
+    }
+
+    /// The save medium bytes.
+    #[must_use]
+    pub fn save_data(&self) -> &[u8] {
+        &self.save
+    }
+
+    /// The current savedata hardware type.
+    #[must_use]
+    pub fn savedata_type(&self) -> SavedataType {
+        self.units
+            .borrow()
+            .savedata
+            .as_ref()
+            .map_or(SavedataType::AutoDetect, SaveData::savedata_type)
+    }
+
+    /// `GBASavedataSize`.
+    #[must_use]
+    pub fn savedata_size(&self) -> usize {
+        self.units
+            .borrow()
+            .savedata
+            .as_ref()
+            .map_or(0, |savedata| savedata.size(self))
+    }
+
+    /// `GBASavedataForceType`.
+    pub fn force_savedata(&mut self, savedata_type: SavedataType) {
+        self.with_savedata(|savedata, host| savedata.force_type(host, savedata_type));
+    }
+
+    /// `GBASavedataInitFlash`.
+    pub fn init_flash(&mut self) {
+        self.with_savedata(|savedata, host| savedata.init_flash(host));
+    }
+
+    /// `GBASavedataInitEEPROM`.
+    pub fn init_eeprom(&mut self) {
+        self.with_savedata(|savedata, host| savedata.init_eeprom(host));
+    }
+
+    /// `GBASavedataInitSRAM`.
+    pub fn init_sram(&mut self) {
+        self.with_savedata(|savedata, host| savedata.init_sram(host));
+    }
+
+    /// `GBASavedataInitSRAM512`.
+    pub fn init_sram512(&mut self) {
+        self.with_savedata(|savedata, host| savedata.init_sram512(host));
+    }
+
+    /// `GBASavedataMask`.
+    pub fn mask_savedata(&mut self, data: &[u8], writeback: bool) {
+        self.save.clear();
+        self.save.extend_from_slice(data);
+        self.save_present = true;
+        self.save_writeable = !writeback;
+    }
+
+    /// `GBASavedataUnmask`: reattaches the write medium.
+    pub fn unmask_savedata(&mut self) {
+        self.save_writeable = true;
+    }
+
+    /// `GBASavedataClone` into `out`.
+    pub fn clone_savedata(&mut self, out: &mut dyn File) -> bool {
+        let size = self.savedata_size();
+        if size == 0 {
+            return true;
+        }
+        let mut buffer = vec![0u8; size];
+        self.with_savedata(|savedata, host| {
+            for (offset, byte) in buffer.iter_mut().enumerate() {
+                *byte = host.read_save(offset);
+            }
+            savedata.mark_dirty();
+        });
+        out.seek(0, crate::vfs::Seek::Start);
+        out.write(&buffer) == size
+    }
+
+    /// `GBASavedataLoad`.
+    pub fn load_savedata(&mut self, data: &[u8]) -> bool {
+        let size = self.savedata_size();
+        if size == 0 {
+            return false;
+        }
+        if data.len() < size {
+            return false;
+        }
+        self.save.clear();
+        self.save.extend_from_slice(&data[..size]);
+        self.save_present = true;
+        true
+    }
+
+    /// `GBASavedataDeinit`.
+    pub fn deinit_savedata(&mut self) {
+        self.with_savedata(|savedata, _| savedata.deinit());
+        self.save.clear();
+        self.save_present = false;
+    }
+
+    /// Reads a halfword through the bus (`cpu->memory.load16`).
+    pub fn bus_read16(&mut self, address: u32) -> u32 {
+        self.memory_load16(address)
+    }
+
+    /// Reads a word through the bus.
+    pub fn bus_read32(&mut self, address: u32) -> u32 {
+        self.memory_load32(address)
+    }
+
+    /// Reads a byte through the bus.
+    pub fn bus_read8(&mut self, address: u32) -> u32 {
+        self.memory_load8(address)
+    }
+
+    /// Writes a byte through the bus.
+    pub fn bus_write8(&mut self, address: u32, value: u8) {
+        self.memory_store8(address, value);
+    }
+
+    /// Writes a halfword through the bus.
+    pub fn bus_write16(&mut self, address: u32, value: u16) {
+        self.memory_store16(address, value);
+    }
+
+    /// Writes a word through the bus.
+    pub fn bus_write32(&mut self, address: u32, value: u32) {
+        self.memory_store32(address, value);
+    }
+
+    fn memory_load8(&mut self, address: u32) -> u32 {
+        // The bus itself lives in `GbaSystem`; the system routes through it. This host-level
+        // fallback decodes the flat region windows so DMA and unit callbacks can use it.
+        match address >> 24 {
+            0x02 => u32::from(self.wram[(address & 0x3FFFF) as usize]),
+            0x03 => u32::from(self.iwram[(address & 0x7FFF) as usize]),
+            0x04 => u32::from(self.io.io()[(address as usize & 0x3FE) >> 1] as u8),
+            0x05 => u32::from(self.pram[(address & 0x3FF) as usize]),
+            0x06 => u32::from(self.vram[(address & 0x1FFFF) as usize]),
+            0x07 => u32::from(self.oam[(address & 0x3FF) as usize]),
+            0x08..=0x0D => {
+                if self.rom.is_empty() {
+                    0
+                } else {
+                    u32::from(self.rom[(address & self.rom_mask) as usize])
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn memory_load16(&mut self, address: u32) -> u32 {
+        let a = address & !1;
+        match a >> 24 {
+            0x02 => read_u16(&self.wram, a & 0x3FFFF),
+            0x03 => read_u16(&self.iwram, a & 0x7FFF),
+            0x04 => u32::from(self.io.io()[((a as usize) & 0x3FE) >> 1]),
+            0x05 => read_u16(&self.pram, a & 0x3FF),
+            0x06 => read_u16(&self.vram, a & 0x1FFFF),
+            0x07 => read_u16(&self.oam, a & 0x3FF),
+            0x08..=0x0D => {
+                if self.rom.is_empty() {
+                    0
+                } else {
+                    read_u16(&self.rom, a & self.rom_mask)
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn memory_load32(&mut self, address: u32) -> u32 {
+        let a = address & !3;
+        match a >> 24 {
+            0x02 => read_u32(&self.wram, a & 0x3FFFF),
+            0x03 => read_u32(&self.iwram, a & 0x7FFF),
+            0x04 => {
+                let index = ((a as usize) & 0x3FE) >> 1;
+                let io = self.io.io();
+                u32::from(io[index]) | (u32::from(io[(index + 1) & 0x1FF]) << 16)
+            }
+            0x05 => read_u32(&self.pram, a & 0x3FF),
+            0x06 => read_u32(&self.vram, a & 0x1FFFF),
+            0x07 => read_u32(&self.oam, a & 0x3FF),
+            0x08..=0x0D => {
+                if self.rom.is_empty() {
+                    0
+                } else {
+                    read_u32(&self.rom, a & self.rom_mask)
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn memory_store8(&mut self, address: u32, value: u8) {
+        match address >> 24 {
+            0x02 => self.wram[(address & 0x3FFFF) as usize] = value,
+            0x03 => self.iwram[(address & 0x7FFF) as usize] = value,
+            0x05 => self.pram[(address & 0x3FF) as usize] = value,
+            0x06 => self.vram[(address & 0x1FFFF) as usize] = value,
+            0x07 => self.oam[(address & 0x3FF) as usize] = value,
+            0x08..=0x0D if !self.rom.is_empty() && !self.is_pristine => {
+                self.rom[(address & self.rom_mask) as usize] = value;
+            }
+            _ => {}
+        }
+    }
+
+    fn memory_store16(&mut self, address: u32, value: u16) {
+        let a = address & !1;
+        match a >> 24 {
+            0x02 => write_u16(&mut self.wram, a & 0x3FFFF, value),
+            0x03 => write_u16(&mut self.iwram, a & 0x7FFF, value),
+            0x04 => {
+                let index = ((a as usize) & 0x3FE) >> 1;
+                self.io.io_mut()[index] = value;
+            }
+            0x05 => write_u16(&mut self.pram, a & 0x3FF, value),
+            0x06 => write_u16(&mut self.vram, a & 0x1FFFF, value),
+            0x07 => write_u16(&mut self.oam, a & 0x3FF, value),
+            0x08..=0x0D if !self.rom.is_empty() && !self.is_pristine => {
+                write_u16(&mut self.rom, a & self.rom_mask, value);
+            }
+            _ => {}
+        }
+    }
+
+    fn memory_store32(&mut self, address: u32, value: u32) {
+        let a = address & !3;
+        match a >> 24 {
+            0x02 => write_u32(&mut self.wram, a & 0x3FFFF, value),
+            0x03 => write_u32(&mut self.iwram, a & 0x7FFF, value),
+            0x04 => {
+                let index = ((a as usize) & 0x3FE) >> 1;
+                let io = self.io.io_mut();
+                io[index] = value as u16;
+                io[(index + 1) & 0x1FF] = (value >> 16) as u16;
+            }
+            0x05 => write_u32(&mut self.pram, a & 0x3FF, value),
+            0x06 => write_u32(&mut self.vram, a & 0x1FFFF, value),
+            0x07 => write_u32(&mut self.oam, a & 0x3FF, value),
+            0x08..=0x0D if !self.rom.is_empty() && !self.is_pristine => {
+                write_u32(&mut self.rom, a & self.rom_mask, value);
+            }
+            _ => {}
+        }
+    }
+
+    /// `GBAView8`.
+    pub fn view8(&mut self, address: u32) -> u8 {
+        self.memory_load8(address) as u8
+    }
+
+    /// `GBAView16`.
+    pub fn view16(&mut self, address: u32) -> u16 {
+        self.memory_load16(address) as u16
+    }
+
+    /// `GBAView32`.
+    pub fn view32(&mut self, address: u32) -> u32 {
+        self.memory_load32(address)
+    }
+
+    /// `GBAPatch8`.
+    pub fn patch8(&mut self, address: u32, value: u8) {
+        self.memory_store8(address, value);
+    }
+
+    /// `GBAPatch16`.
+    pub fn patch16(&mut self, address: u32, value: u16) {
+        self.memory_store16(address, value);
+    }
+
+    /// `GBAPatch32`.
+    pub fn patch32(&mut self, address: u32, value: u32) {
+        self.memory_store32(address, value);
+    }
+
+    /// `GBATestIRQ`: arm the delayed IRQ when `IE & IF` is nonzero.
+    pub fn test_irq(&mut self, cycles_late: u32) {
+        let ie = self.io.io()[GBA_REG_IE];
+        let if_ = self.io.io()[GBA_REG_IF];
+        if ie & if_ != 0 && self.irq_pending.is_none() {
+            self.irq_pending = Some(
+                self.current_time()
+                    .wrapping_add(GBA_IRQ_DELAY)
+                    .wrapping_sub(cycles_late as i32),
+            );
+        }
+    }
+
+    /// `GBARaiseIRQ`.
+    pub fn raise_irq(&mut self, irq: u8, cycles_late: u32) {
+        let value = self.io.io()[GBA_REG_IF] | (1 << irq);
+        self.io.io_mut()[GBA_REG_IF] = value;
+        self.test_irq(cycles_late);
+    }
+
+    /// `GBAHalt`.
+    pub fn halt(&mut self) {
+        self.halt_pending = false;
+        self.halted = true;
+    }
+
+    /// `GBAStop`.
+    pub fn stop(&mut self) {
+        self.halt_pending = false;
+        self.stopped = true;
+    }
+
+    /// `GBATestKeypadIRQ`.
+    pub fn test_keypad_irq(&mut self) {
+        let keycnt = self.io.io()[GBA_REG_KEYCNT];
+        if keycnt & 0x4000 == 0 {
+            return;
+        }
+        let keys = self.keys_active;
+        let irq = if keycnt & 0x8000 != 0 {
+            // AND condition: all selected keys pressed.
+            let mask = keycnt & 0x3FF;
+            keys & mask == mask
+        } else {
+            // OR condition: any selected key pressed.
+            keys & (keycnt & 0x3FF) != 0
+        };
+        if irq {
+            self.raise_irq(0xC, 0);
+        }
+    }
+
+    /// `GBAGetGameInfo`.
+    #[must_use]
+    pub fn game_info(&self) -> GameInfo {
+        let mut info = GameInfo {
+            system: *b"AGB\0",
+            ..GameInfo::default()
+        };
+        let cartridge = if self.rom.is_empty() {
+            None
+        } else {
+            Some(self.rom.as_slice())
+        };
+        if let Some(cart) = cartridge {
+            let title_len = cart.len().min(0xAC + 12);
+            if cart.len() >= 0xB0 {
+                info.title[..12].copy_from_slice(&cart[0xA0..0xAC]);
+                info.code[..4].copy_from_slice(&cart[0xAC..0xB0]);
+                info.maker[..2].copy_from_slice(&cart[0xB0..0xB2]);
+                info.version = cart.get(0xBC).copied().unwrap_or(0);
+            } else {
+                let _ = title_len;
+            }
+        } else {
+            info.title[..7].copy_from_slice(b"(BIOS)\0");
+        }
+        info
+    }
+
+    /// The loaded cartridge id (`struct GBACartridge::id`), or zero.
+    #[must_use]
+    pub fn cartridge_id(&self) -> u32 {
+        if self.rom.len() >= 0xB0 {
+            u32::from_le_bytes([
+                self.rom[0xAC],
+                self.rom[0xAD],
+                self.rom[0xAE],
+                self.rom[0xAF],
+            ])
+        } else {
+            0
+        }
+    }
+
+    /// The loaded cartridge title.
+    #[must_use]
+    pub fn cartridge_title(&self) -> [u8; 12] {
+        let mut title = [0; 12];
+        if self.rom.len() >= 0xAC {
+            title.copy_from_slice(&self.rom[0xA0..0xAC]);
+        }
+        title
+    }
+}
+
+impl Default for SystemHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SystemHost {
+    fn drop(&mut self) {
+        // `GBADestroy` clears the unit objects after the bus/renderer teardown.
+        *self.units.borrow_mut() = Units::default();
+    }
+}
+
+fn read_u16(buffer: &[u8], offset: u32) -> u32 {
+    let index = offset as usize & !1;
+    if index + 1 < buffer.len() {
+        u32::from(u16::from_le_bytes([buffer[index], buffer[index + 1]]))
+    } else {
+        0
+    }
+}
+
+fn read_u32(buffer: &[u8], offset: u32) -> u32 {
+    let index = offset as usize & !3;
+    if index + 3 < buffer.len() {
+        u32::from_le_bytes([
+            buffer[index],
+            buffer[index + 1],
+            buffer[index + 2],
+            buffer[index + 3],
+        ])
+    } else {
+        0
+    }
+}
+
+fn write_u16(buffer: &mut [u8], offset: u32, value: u16) {
+    let index = offset as usize & !1;
+    if index + 1 < buffer.len() {
+        buffer[index..index + 2].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn write_u32(buffer: &mut [u8], offset: u32, value: u32) {
+    let index = offset as usize & !3;
+    if index + 3 < buffer.len() {
+        buffer[index..index + 4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// The HLE BIOS image (`src/gba/hle-bios.c` is ported in `gba-hle-bios`; this crate keeps the
+/// image inline so `GbaSystem` has no extra dependency).
+fn gba_hle_bios() -> Vec<u8> {
+    gba_hle_bios::HleBios.build().to_vec()
+}
+
+/// `GBAChecksum`: the sum of the BIOS words.
+#[must_use]
+pub fn gba_bios_checksum(bios: &[u8]) -> u32 {
+    bios.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .fold(0u32, u32::wrapping_add)
+}
+
+/// The `struct GBA` plus the memory bus.
+pub struct GbaSystem {
+    memory: Memory<SystemHost>,
+    executor: Option<Box<dyn CpuExecutor>>,
+}
+
+/// The instruction-execution seam.
+///
+/// `core.c` drives the machine through `ARMRunLoop`, `ARMRun` and `ARMReset`. Those functions
+/// live in `arm.c`; this crate ports the board orchestration and accepts the CPU driver through
+/// this trait. [`GbaSystem::new`] installs proportional clock stepping when no executor is
+/// attached, so timing, IRQ, frame and DMA traces still advance deterministically.
+pub trait CpuExecutor {
+    /// `ARMRunLoop`.
+    fn run_loop(&mut self, system: &mut GbaSystem);
+    /// `ARMRun`.
+    fn step(&mut self, system: &mut GbaSystem);
+}
+
+impl GbaSystem {
+    /// `GBACreate` + `GBAMemoryInit`: an empty machine with the HLE BIOS.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut host = SystemHost::new();
+        host.init_io();
+        let mut system = Self {
+            memory: Memory::new(host, 0, 0),
+            executor: None,
+        };
+        system.host_mut().with_timers(|timers, host| {
+            let _ = timers;
+            // `GBATimerInit` only records event metadata; `Timers::new` already zeroed it.
+            let _ = host;
+        });
+        system
+    }
+
+    /// Attaches the CPU driver.
+    pub fn set_executor(&mut self, executor: Box<dyn CpuExecutor>) {
+        self.executor = Some(executor);
+    }
+
+    /// Detaches the CPU driver.
+    pub fn clear_executor(&mut self) {
+        self.executor = None;
+    }
+
+    /// The bus host (`struct GBA` storage).
+    #[must_use]
+    pub fn host(&self) -> &SystemHost {
+        self.memory.host()
+    }
+
+    /// The bus host, mutably.
+    pub fn host_mut(&mut self) -> &mut SystemHost {
+        self.memory.host_mut()
+    }
+
+    /// The memory bus.
+    #[must_use]
+    pub fn memory(&self) -> &Memory<SystemHost> {
+        &self.memory
+    }
+
+    /// The memory bus, mutably.
+    pub fn memory_mut(&mut self) -> &mut Memory<SystemHost> {
+        &mut self.memory
+    }
+
+    /// `mTimingCurrentTime`.
+    #[must_use]
+    pub fn current_time(&self) -> i32 {
+        self.host().current_time()
+    }
+
+    /// `video.frameCounter`.
+    #[must_use]
+    pub fn frame_counter(&self) -> u32 {
+        self.host().frame_counter()
+    }
+
+    /// `ARMReset` + `GBAReset`.
+    pub fn reset(&mut self) {
+        self.reset_cpu();
+        self.reset_board();
+    }
+
+    fn reset_cpu(&mut self) {
+        let host = self.host_mut();
+        host.cpu.reset();
+        host.cpu.set_privilege_mode(PrivilegeMode::IRQ);
+        host.cpu.state.regs.gprs[arm_core::ARM_SP] = GBA_SP_BASE_IRQ as i32;
+        host.cpu.set_privilege_mode(PrivilegeMode::SUPERVISOR);
+        host.cpu.state.regs.gprs[arm_core::ARM_SP] = GBA_SP_BASE_SUPERVISOR as i32;
+        host.cpu.set_privilege_mode(PrivilegeMode::SYSTEM);
+        host.cpu.state.regs.gprs[arm_core::ARM_SP] = GBA_SP_BASE_SYSTEM as i32;
+        host.active_mask = 0;
+    }
+
+    fn reset_board(&mut self) {
+        let host = self.host_mut();
+        host.save_writeable = true;
+        host.cpu_blocked = false;
+        host.early_exit = false;
+        host.dma_pc = 0;
+        host.bios_stall = 0;
+        host.keys_last = 0x400;
+        host.last_rumble = 0;
+        host.clock = Clock::default();
+        host.irq_pending = None;
+        host.dma_event_at = None;
+        host.sio_event_at = None;
+        host.audio_events = [None; 2];
+
+        // GBAMemoryReset.
+        host.wram.fill(0);
+        host.iwram.fill(0);
+        host.io.io_mut().fill(0);
+        host.pending_waitstates = Some(0);
+        host.pending_ewram_waitstates = Some(0x0D00);
+        host.video_events.clear();
+        host.bus = 0;
+        host.access_source = MemoryAccessSource::Unknown;
+        host.halted = false;
+        host.stopped = false;
+        host.halt_pending = false;
+        host.debug = false;
+        host.debug_string = [0; 0x100];
+
+        // GBASavedataUnmask / reset.
+        host.with_savedata(|savedata, _| {
+            savedata.reset();
+        });
+        host.unmask_savedata();
+
+        // `mTimingClear` reaches the units through their event deadlines.
+        host.audio_events = [None; 2];
+        host.irq_pending = None;
+
+        // GBAVideoReset.
+        host.with_video(|video, host| {
+            video.reset(host);
+        });
+
+        // GBAAudioReset.
+        host.with_audio(|audio, host| {
+            audio.reset(host);
+        });
+
+        // GBAIOInit.
+        host.init_io();
+
+        // GBATimerInit.
+        host.with_timers(|timers, _| {
+            *timers = Timers::new();
+        });
+
+        // GBASIOReset.
+        host.with_sio(|sio, _| {
+            sio.reset();
+        });
+
+        // GB Player detection stays off until the SIO unit detects it.
+        host.hardware_devices &= !(gba_overrides::HW_GB_PLAYER as u32);
+
+        // A multiboot image is staged in EWRAM.
+        if host.rom.is_empty() && !host.wram.is_empty() {
+            // `GBAIsMB`/`GBALoadMB` already copied the image; nothing to do here.
+        }
+
+        let _ = BASE_RESET;
+
+        self.drain_waitstates();
+    }
+
+    fn drain_waitstates(&mut self) {
+        if let Some(value) = self.host_mut().pending_waitstates.take() {
+            self.memory.adjust_waitstates(value);
+        }
+        if let Some(value) = self.host_mut().pending_ewram_waitstates.take() {
+            self.memory.adjust_ewram_waitstates(value);
+        }
+    }
+
+    /// `GBASkipBIOS`.
+    pub fn skip_bios(&mut self) {
+        let host = self.host_mut();
+        if host.cpu.state.regs.gprs[arm_core::ARM_PC] as u32 != BASE_RESET + WORD_SIZE_ARM {
+            return;
+        }
+        let pc = if !host.rom.is_empty() {
+            GBA_BASE_ROM0
+        } else if host.wram[0x30] != 0 {
+            GBA_BASE_EWRAM + 0xC0
+        } else {
+            GBA_BASE_EWRAM
+        };
+        // `ARMWritePC` aligns the address, fills both prefetch slots and advances PC by one
+        // word (the reset exception vector is ARM state).
+        let mask = host.rom_mask;
+        let prefetch_low = host.view32(pc & mask);
+        let prefetch_high = host.view32((pc.wrapping_add(4)) & mask);
+        host.cpu.state.prefetch = [prefetch_low, prefetch_high];
+        host.cpu.state.regs.gprs[arm_core::ARM_PC] = pc.wrapping_add(4) as i32;
+        let vcount = 0x7E;
+        host.io.io_mut()[GBA_REG_VCOUNT] = vcount;
+        host.io.set_vcount(vcount);
+        host.io.io_mut()[GBA_REG_POSTFLG] = 1;
+        host.cpu
+            .memory
+            .set_active_region(host.cpu.state.regs.gprs[arm_core::ARM_PC] as u32);
+    }
+
+    /// `mTimingInterrupt`.
+    pub fn interrupt_timing(&mut self) {
+        self.host_mut().irq_pending = None;
+    }
+
+    /// `ARMRunLoop` or the deterministic event step.
+    pub fn run_loop(&mut self) {
+        self.drain_waitstates();
+        if let Some(mut executor) = self.executor.take() {
+            executor.run_loop(self);
+            self.executor = Some(executor);
+        } else {
+            self.advance(4);
+        }
+    }
+
+    /// `ARMRun`.
+    pub fn step(&mut self) {
+        self.drain_waitstates();
+        if let Some(mut executor) = self.executor.take() {
+            executor.step(self);
+            self.executor = Some(executor);
+        } else {
+            self.advance(4);
+        }
+    }
+
+    /// `_GBACoreRunFrame`.
+    pub fn run_frame(&mut self) {
+        let frame = self.frame_counter();
+        let start = self.current_time();
+        while self.frame_counter() == frame
+            && self.current_time().wrapping_sub(start)
+                < crate::VIDEO_TOTAL_LENGTH + crate::VIDEO_HORIZONTAL_LENGTH
+        {
+            self.run_loop();
+        }
+    }
+
+    /// Advances the whole machine clock by `cycles`, dispatching the due unit events.
+    pub fn advance(&mut self, cycles: i32) {
+        if cycles <= 0 {
+            return;
+        }
+        let host = self.host_mut();
+        host.clock.advance(cycles);
+
+        // Video events (priority 8).
+        host.with_video(|video, host| {
+            video.tick(host, cycles);
+        });
+
+        // Timers (priority 0x20..0x23).
+        host.with_timers(|timers, host| {
+            timers.tick(host, cycles);
+        });
+
+        // Audio events (priority 0x10/0x18).
+        let now = host.current_time();
+        let mut due = [false; 2];
+        for (index, _event) in [AudioEvent::Frame, AudioEvent::Sample]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(when) = host.audio_events[index]
+                && now.wrapping_sub(when) >= 0
+            {
+                due[index] = true;
+            }
+        }
+        if due[0] {
+            host.audio_events[0] = None;
+            host.with_audio(|audio, host| audio.on_frame_event(host, 0));
+        }
+        if due[1] {
+            host.audio_events[1] = None;
+            host.with_audio(|audio, host| audio.on_sample_event(host, 0));
+        }
+
+        // DMA (priority 0x80).
+        if let Some(when) = host.dma_event_at
+            && now.wrapping_sub(when) >= 0
+        {
+            host.dma_event_at = None;
+            let late = now.wrapping_sub(when) as u32;
+            host.with_dma(|dma, host| dma.event(host, late));
+        }
+
+        // SIO (priority 0x40).
+        if let Some(when) = host.sio_event_at
+            && now.wrapping_sub(when) >= 0
+        {
+            host.sio_event_at = None;
+            let late = now.wrapping_sub(when) as u32;
+            host.with_sio(|sio, host| sio.finish(host, late));
+        }
+
+        // IRQ delay (priority 0).
+        if let Some(when) = host.irq_pending
+            && now.wrapping_sub(when) >= 0
+        {
+            host.irq_pending = None;
+            let ime = host.io.io()[GBA_REG_IME] != 0;
+            let if_ = host.io.io()[GBA_REG_IF];
+            if ime && if_ != 0 {
+                for bit in 0..16 {
+                    if if_ & (1 << bit) != 0 {
+                        host.video_events.push(FrameEvent::Irq {
+                            irq: bit as u8,
+                            at: now,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// `GBASkipBIOS` decision from `_GBACoreReset`.
+    pub fn reset_with_bios_skip(&mut self, force_skip: bool) {
+        self.reset();
+        if force_skip {
+            self.skip_bios();
+        }
+        self.interrupt_timing();
+    }
+
+    /// `GBALoadROM`.
+    pub fn load_rom(&mut self, file: &mut dyn File) -> bool {
+        let size = file.size();
+        if size == 0 {
+            return false;
+        }
+        file.seek(0, crate::vfs::Seek::Start);
+
+        let mut bytes = vec![0u8; size];
+        let read = file.read(&mut bytes);
+        bytes.truncate(read);
+
+        let host = self.host_mut();
+        host.unload_rom();
+        host.pristine_size = read;
+        host.is_pristine = true;
+        host.rom_crc32 = 0;
+
+        let mut rom;
+        let mut rom_size = read;
+        let mut pristine_size = read;
+        if read > GBA_SIZE_ROM0 {
+            let ident = bytes.get(0xAC).copied().unwrap_or(0);
+            if ident == b'M' {
+                host.is_pristine = false;
+                rom_size = 0x0100_0000;
+                rom = bytes[..GBA_SIZE_ROM0].to_vec();
+            } else {
+                rom = bytes[..GBA_SIZE_ROM0].to_vec();
+                rom_size = GBA_SIZE_ROM0;
+            }
+            pristine_size = GBA_SIZE_ROM0;
+        } else if read == 0x0010_0000 {
+            host.is_pristine = false;
+            rom = vec![0u8; GBA_SIZE_ROM0];
+            rom_size = 0x0040_0000;
+            rom[..read].copy_from_slice(&bytes);
+            for mirror in 1..4 {
+                rom[mirror * 0x10_0000..(mirror + 1) * 0x10_0000]
+                    .copy_from_slice(&bytes[..0x10_0000]);
+            }
+        } else {
+            rom = bytes.clone();
+        }
+        if rom.is_empty() {
+            return false;
+        }
+        host.rom = rom;
+        host.rom_size = rom_size;
+        host.rom_mask = to_pow2(rom_size as u32) - 1;
+        host.pristine_size = pristine_size;
+        host.rom_crc32 = crc32(&host.rom[..pristine_size.min(host.rom.len())]);
+
+        if popcount32(host.rom_size as u32) != 1 {
+            // Bad dump or homebrew: emulate flash cart behavior with the full 32 MiB window.
+            let mut padded = vec![0u8; GBA_SIZE_ROM0];
+            padded[..host.rom.len()].copy_from_slice(&host.rom);
+            host.rom = padded;
+            host.rom_size = GBA_SIZE_ROM0;
+            host.rom_mask = (GBA_SIZE_ROM0 as u32) - 1;
+            host.is_pristine = false;
+        }
+        host.detect_unlicensed_cart();
+        true
+    }
+
+    /// `GBALoadMB`.
+    pub fn load_mb(&mut self, file: &mut dyn File) -> bool {
+        let host = self.host_mut();
+        host.wram.fill(0);
+        file.seek(0, crate::vfs::Seek::Start);
+        let read = file.read(&mut host.wram);
+        host.rom_crc32 = crc32(&host.wram[..read]);
+        true
+    }
+
+    /// `GBALoadBIOS`.
+    pub fn load_bios(&mut self, file: &mut dyn File) -> bool {
+        if file.size() != GBA_SIZE_BIOS {
+            return false;
+        }
+        file.seek(0, crate::vfs::Seek::Start);
+        let mut bios = vec![0u8; GBA_SIZE_BIOS];
+        if file.read(&mut bios) != GBA_SIZE_BIOS {
+            return false;
+        }
+        let host = self.host_mut();
+        host.bios = bios;
+        host.bios_loaded = true;
+        host.bios_checksum = gba_bios_checksum(&host.bios);
+        host.io.set_has_bios_file(true);
+        true
+    }
+
+    /// `GBAUnloadROM`.
+    pub fn unload_rom(&mut self) {
+        self.host_mut().unload_rom();
+    }
+
+    /// `GBAGetGameInfo`.
+    #[must_use]
+    pub fn game_info(&self) -> GameInfo {
+        self.host().game_info()
+    }
+
+    /// `video.frameskip`.
+    #[must_use]
+    pub fn frameskip(&self) -> i32 {
+        self.host().frameskip()
+    }
+
+    /// The current timing clock used by the state serializer.
+    #[must_use]
+    pub fn clock(&self) -> Clock {
+        self.host().clock
+    }
+}
+
+impl GbaSystem {
+    /// `GBASavedataSize`.
+    #[must_use]
+    pub fn savedata_size(&self) -> usize {
+        self.host().savedata_size()
+    }
+
+    /// The current save hardware type.
+    #[must_use]
+    pub fn savedata_type(&self) -> SavedataType {
+        self.host().savedata_type()
+    }
+
+    /// `GBASavedataMask`.
+    pub fn mask_savedata(&mut self, data: &[u8], writeback: bool) {
+        self.host_mut().mask_savedata(data, writeback);
+    }
+
+    /// `GBASavedataUnmask`.
+    pub fn unmask_savedata(&mut self) {
+        self.host_mut().unmask_savedata();
+    }
+
+    /// `GBASavedataLoad`.
+    pub fn load_savedata(&mut self, data: &[u8]) -> bool {
+        self.host_mut().load_savedata(data)
+    }
+
+    /// `GBASavedataClone`.
+    pub fn clone_savedata(&mut self, out: &mut dyn File) -> bool {
+        self.host_mut().clone_savedata(out)
+    }
+
+    /// `cpu->memory.load8`.
+    pub fn bus_read8(&mut self, address: u32) -> u32 {
+        self.host_mut().bus_read8(address)
+    }
+
+    /// `cpu->memory.load16`.
+    pub fn bus_read16(&mut self, address: u32) -> u32 {
+        self.host_mut().bus_read16(address)
+    }
+
+    /// `cpu->memory.load32`.
+    pub fn bus_read32(&mut self, address: u32) -> u32 {
+        self.host_mut().bus_read32(address)
+    }
+
+    /// `cpu->memory.store8`.
+    pub fn bus_write8(&mut self, address: u32, value: u8) {
+        self.host_mut().bus_write8(address, value);
+    }
+
+    /// `cpu->memory.store16`.
+    pub fn bus_write16(&mut self, address: u32, value: u16) {
+        self.host_mut().bus_write16(address, value);
+    }
+
+    /// `cpu->memory.store32`.
+    pub fn bus_write32(&mut self, address: u32, value: u32) {
+        self.host_mut().bus_write32(address, value);
+    }
+}
+
+impl Default for GbaSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemHost {
+    fn unload_rom(&mut self) {
+        self.rom.clear();
+        self.rom_size = 0;
+        self.rom_mask = 0;
+        self.pristine_size = 0;
+        self.is_pristine = false;
+        self.rom_crc32 = 0;
+        self.unl_type = gba_overrides::UnlCartType::None;
+    }
+
+    fn detect_unlicensed_cart(&mut self) {
+        // `GBAUnlCartDetect` returns none unless the header carries a known unlicensed marker.
+        // The full detector lives in `cart/unlicensed.c`; the header check is reproduced here so
+        // overrides see the multicart flag.
+        self.unl_type =
+            if self.rom.len() > 0xAC && self.rom[0xAC] == b'M' && self.rom_size > 0x0100_0000 {
+                gba_overrides::UnlCartType::Multicart
+            } else {
+                gba_overrides::UnlCartType::None
+            };
+    }
+}
+
+impl MemoryHost for SystemHost {
+    fn bios(&self) -> &[u8] {
+        &self.bios
+    }
+    fn wram(&self) -> &[u8] {
+        &self.wram
+    }
+    fn wram_mut(&mut self) -> &mut [u8] {
+        &mut self.wram
+    }
+    fn iwram(&self) -> &[u8] {
+        &self.iwram
+    }
+    fn iwram_mut(&mut self) -> &mut [u8] {
+        &mut self.iwram
+    }
+    fn palette(&self) -> &[u8] {
+        &self.pram
+    }
+    fn palette_mut(&mut self) -> &mut [u8] {
+        &mut self.pram
+    }
+    fn vram(&self) -> &[u8] {
+        &self.vram
+    }
+    fn vram_mut(&mut self) -> &mut [u8] {
+        &mut self.vram
+    }
+    fn oam(&self) -> &[u8] {
+        &self.oam
+    }
+    fn oam_mut(&mut self) -> &mut [u8] {
+        &mut self.oam
+    }
+    fn rom(&self) -> &[u8] {
+        &self.rom
+    }
+    fn rom_mut(&mut self) -> &mut [u8] {
+        &mut self.rom
+    }
+
+    fn io_read(&mut self, address: u32) -> u16 {
+        Io::read(self, address)
+    }
+    fn io_write(&mut self, address: u32, value: u16) {
+        Io::write(self, address, value);
+    }
+    fn io_write8(&mut self, address: u32, value: u8) {
+        Io::write8(self, address, value);
+    }
+    fn io_write32(&mut self, address: u32, value: u32) {
+        Io::write32(self, address, value);
+    }
+    fn io_peek(&self, address: u32) -> u16 {
+        self.io.io()[((address as usize) & 0x3FE) >> 1]
+    }
+
+    fn display_mode(&self) -> u8 {
+        (self.io.io()[GBA_REG_DISPCNT] & 0x7) as u8
+    }
+    fn video_stall_mask(&self) -> u32 {
+        self.units
+            .borrow()
+            .video
+            .as_ref()
+            .map_or(0, |video| video.stall_mask())
+    }
+    fn video_event_until(&self) -> i32 {
+        let units = self.units.borrow();
+        units
+            .video
+            .as_ref()
+            .map_or(i32::MAX, |video| video.next_event_time(self))
+    }
+    fn write_vram(&mut self, _address: u32) {}
+    fn write_palette(&mut self, _address: u32, _value: u16) {}
+    fn write_oam(&mut self, _index: u32) {}
+
+    fn pc(&self) -> u32 {
+        self.cpu.state.regs.gprs[arm_core::ARM_PC] as u32
+    }
+    fn set_pc(&mut self, value: u32) {
+        self.cpu.state.regs.gprs[arm_core::ARM_PC] = value as i32;
+    }
+    fn gpr(&self, index: usize) -> u32 {
+        self.cpu.state.regs.gprs[index] as u32
+    }
+    fn set_gpr(&mut self, index: usize, value: u32) {
+        self.cpu.state.regs.gprs[index] = value as i32;
+    }
+    fn execution_mode(&self) -> gba_memory::ExecutionMode {
+        match self.cpu.state.execution_mode {
+            ExecutionMode::Arm => gba_memory::ExecutionMode::Arm,
+            ExecutionMode::Thumb => gba_memory::ExecutionMode::Thumb,
+        }
+    }
+    fn prefetch(&self, index: usize) -> u32 {
+        self.cpu.state.prefetch[index]
+    }
+    fn active_seq_cycles16(&self) -> i32 {
+        self.active_cycles[1]
+    }
+    fn active_nonseq_cycles16(&self) -> i32 {
+        self.active_cycles[3]
+    }
+    fn set_active_cycles(&mut self, seq32: i32, seq16: i32, nonseq32: i32, nonseq16: i32) {
+        self.active_cycles = [seq32, seq16, nonseq32, nonseq16];
+    }
+    fn set_active_mask(&mut self, mask: u32) {
+        self.active_mask = mask;
+    }
+    fn set_access_source(&mut self, source: MemoryAccessSource) {
+        self.access_source = source;
+    }
+    fn performing_dma(&self) -> i32 {
+        self.performing_dma
+    }
+    fn bus(&self) -> u32 {
+        self.bus
+    }
+    fn dma_pc(&self) -> u32 {
+        self.dma_pc
+    }
+
+    fn savedata_type(&self) -> MemorySavedataType {
+        memory_savedata_type(self.savedata_type())
+    }
+    fn savedata_init_sram(&mut self) {
+        self.init_sram();
+    }
+    fn savedata_init_flash(&mut self) {
+        self.init_flash();
+    }
+    fn savedata_init_eeprom(&mut self) {
+        self.init_eeprom();
+    }
+    fn savedata_read_eeprom(&mut self) -> u16 {
+        self.with_savedata(|savedata, host| savedata.read_eeprom(host))
+    }
+    fn savedata_write_eeprom(&mut self, value: u16, write_size: u32) {
+        self.with_savedata(|savedata, host| savedata.write_eeprom(host, value, write_size));
+    }
+    fn savedata_read_flash(&mut self, address: u16) -> u8 {
+        self.with_savedata(|savedata, host| savedata.read_flash(host, address))
+    }
+    fn savedata_write_flash(&mut self, address: u16, value: u8) {
+        self.with_savedata(|savedata, host| savedata.write_flash(host, address, value));
+    }
+    fn savedata_read_data(&self, offset: u32) -> u8 {
+        self.save.get(offset as usize).copied().unwrap_or(0)
+    }
+    fn savedata_write_data(&mut self, offset: u32, value: u8) {
+        let offset = offset as usize;
+        if offset < self.save.len() {
+            self.save[offset] = value;
+        }
+    }
+    fn savedata_mark_dirty(&mut self) {
+        self.with_savedata(|savedata, _| savedata.mark_dirty());
+    }
+
+    fn matrix_size(&self) -> u32 {
+        self.matrix_size
+    }
+    fn matrix_write(&mut self, _address: u32, _value: u32) {}
+    fn matrix_write16(&mut self, _address: u32, _value: u16) {}
+    fn unl_type(&self) -> gba_memory::UnlType {
+        memory_unl_type(self.unl_type)
+    }
+    fn unl_write_rom(&mut self, _address: u32, _value: u16) {}
+    fn unl_write_sram(&mut self, _address: u32, _value: u8) {}
+}
+
+fn memory_savedata_type(savedata_type: SavedataType) -> MemorySavedataType {
+    match savedata_type {
+        SavedataType::AutoDetect => MemorySavedataType::AutoDetect,
+        SavedataType::ForceNone => MemorySavedataType::ForceNone,
+        SavedataType::Sram => MemorySavedataType::Sram,
+        SavedataType::Flash512 => MemorySavedataType::Flash512,
+        SavedataType::Flash1m => MemorySavedataType::Flash1M,
+        SavedataType::Eeprom => MemorySavedataType::Eeprom,
+        SavedataType::Eeprom512 => MemorySavedataType::Eeprom512,
+        SavedataType::Sram512 => MemorySavedataType::Sram512,
+    }
+}
+
+fn memory_unl_type(unl_type: gba_overrides::UnlCartType) -> gba_memory::UnlType {
+    match unl_type {
+        gba_overrides::UnlCartType::None => gba_memory::UnlType::None,
+        gba_overrides::UnlCartType::Multicart => gba_memory::UnlType::Multicart,
+        _ => gba_memory::UnlType::None,
+    }
+}
+
+impl IoHost for SystemHost {
+    fn read_io(&self, index: usize) -> u16 {
+        self.io.io()[index]
+    }
+    fn write_io(&mut self, index: usize, value: u16) {
+        self.io.io_mut()[index] = value;
+    }
+    fn video_write_register(&mut self, address: u16, value: u16) -> u16 {
+        self.with_video(|video, host| {
+            video.write_register(host, address, value);
+            <Self as IoHost>::read_io(host, ((address as usize) & 0x3FE) >> 1)
+        })
+    }
+    fn write_dispstat(&mut self, value: u16) -> u16 {
+        self.with_video(|video, host| video.write_dispstat(host, value))
+    }
+    fn audio_enabled(&self) -> bool {
+        self.io.io()[GBA_REG_SOUNDCNT_X] & 0x80 != 0
+    }
+    fn audio_sample(&mut self) {
+        let now = self.current_time();
+        self.with_audio(|audio, _| audio.sample(now));
+    }
+    fn audio_write_sound1cnt_lo(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound1cnt_lo(host, value));
+    }
+    fn audio_write_sound1cnt_hi(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound1cnt_hi(host, value));
+    }
+    fn audio_write_sound1cnt_x(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound1cnt_x(host, value));
+    }
+    fn audio_write_sound2cnt_lo(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound2cnt_lo(host, value));
+    }
+    fn audio_write_sound2cnt_hi(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound2cnt_hi(host, value));
+    }
+    fn audio_write_sound3cnt_lo(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound3cnt_lo(host, value));
+    }
+    fn audio_write_sound3cnt_hi(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound3cnt_hi(host, value));
+    }
+    fn audio_write_sound3cnt_x(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound3cnt_x(host, value));
+    }
+    fn audio_write_sound4cnt_lo(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound4cnt_lo(host, value));
+    }
+    fn audio_write_sound4cnt_hi(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_sound4cnt_hi(host, value));
+    }
+    fn audio_write_soundcnt_lo(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_soundcnt_lo(host, value));
+    }
+    fn audio_write_soundcnt_hi(&mut self, value: u16) {
+        self.with_audio(|audio, _| audio.write_soundcnt_hi(value));
+    }
+    fn audio_write_soundcnt_x(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_soundcnt_x(host, value));
+    }
+    fn audio_write_soundbias(&mut self, value: u16) {
+        self.with_audio(|audio, host| audio.write_soundbias(host, value));
+    }
+    fn audio_write_wave_ram(&mut self, bank: usize, value: u32) {
+        self.with_audio(|audio, host| audio.write_wave_ram(host, bank, value));
+    }
+    fn audio_read_wave_ram(&mut self, bank: usize) -> u32 {
+        self.with_audio(|audio, host| audio.read_wave_ram(host, bank))
+    }
+    fn audio_write_fifo(&mut self, address: u32, value: u32) -> u32 {
+        self.with_audio(|audio, _| audio.write_fifo(address, value))
+    }
+    fn audio_write_nr11(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr11(host, value));
+    }
+    fn audio_write_nr12(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr12(host, value));
+    }
+    fn audio_write_nr13(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr13(host, value));
+    }
+    fn audio_write_nr14(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr14(host, value));
+    }
+    fn audio_write_nr21(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr21(host, value));
+    }
+    fn audio_write_nr22(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr22(host, value));
+    }
+    fn audio_write_nr23(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr23(host, value));
+    }
+    fn audio_write_nr24(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr24(host, value));
+    }
+    fn audio_write_nr31(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr31(host, value));
+    }
+    fn audio_write_nr33(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr33(host, value));
+    }
+    fn audio_write_nr34(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr34(host, value));
+    }
+    fn audio_write_nr41(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr41(host, value));
+    }
+    fn audio_write_nr42(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr42(host, value));
+    }
+    fn audio_write_nr43(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr43(host, value));
+    }
+    fn audio_write_nr44(&mut self, value: u8) {
+        self.with_audio(|audio, host| audio.psg.write_nr44(host, value));
+    }
+    fn audio_set_ch3_volume(&mut self, value: u8) {
+        self.with_audio(|audio, _| audio.psg.ch3.volume = i32::from(value));
+    }
+    fn dma_write_sad(&mut self, dma: usize, value: u32) -> u32 {
+        self.with_dma(|unit, _| unit.write_sad(dma, value))
+    }
+    fn dma_write_dad(&mut self, dma: usize, value: u32) -> u32 {
+        self.with_dma(|unit, _| unit.write_dad(dma, value))
+    }
+    fn dma_write_cnt_hi(&mut self, dma: usize, value: u16) -> u16 {
+        self.with_dma(|unit, host| unit.write_cnt_hi(host, dma, value))
+    }
+    fn timer_write_tmcnt_lo(&mut self, timer: usize, value: u16) {
+        self.with_timers(|timers, _| timers.write_tmcnt_lo(timer, value));
+    }
+    fn timer_write_tmcnt_hi(&mut self, timer: usize, value: u16) {
+        self.with_timers(|timers, host| timers.write_tmcnt_hi(host, timer, value));
+    }
+    fn timer_update_register(&mut self, timer: usize, cycles: i32) {
+        self.with_timers(|timers, host| {
+            let _ = timers.read_tmcnt_lo(host, timer);
+            let _ = cycles;
+        });
+    }
+    fn sio_write_rcnt(&mut self, value: u16) {
+        self.with_sio(|sio, _| sio.write_rcnt(value));
+    }
+    fn sio_write_siocnt(&mut self, value: u16) {
+        self.with_sio(|sio, host| sio.write_siocnt(host, value));
+    }
+    fn sio_write_register(&mut self, address: u16, value: u16) -> u16 {
+        let register = sio_register(address);
+        match register {
+            Some(register) => self.with_sio(|sio, host| sio.write_register(host, register, value)),
+            None => value,
+        }
+    }
+    fn sio_read_siocnt(&self) -> u16 {
+        self.io.io()[GBA_REG_SIOCNT]
+    }
+    fn sio_read_rcnt(&self) -> u16 {
+        self.io.io()[GBA_REG_RCNT]
+    }
+    fn read_keys(&mut self) {
+        self.keys_last = self.io.io()[GBA_REG_KEYINPUT];
+    }
+    fn keys_active(&self) -> u16 {
+        self.keys_active
+    }
+    fn allow_opposing_directions(&self) -> bool {
+        self.allow_opposing_directions
+    }
+    fn keys_last(&self) -> u16 {
+        self.keys_last
+    }
+    fn set_keys_last(&mut self, value: u16) {
+        self.keys_last = value;
+    }
+    fn raise_irq(&mut self, irq: u8, cycles_late: u32) {
+        SystemHost::raise_irq(self, irq, cycles_late);
+    }
+    fn test_irq(&mut self, cycles_late: u32) {
+        SystemHost::test_irq(self, cycles_late);
+    }
+    fn in_bios(&self) -> bool {
+        false
+    }
+    fn clear_halt_pending(&mut self) {
+        self.halt_pending = false;
+    }
+    fn halt(&mut self) {
+        SystemHost::halt(self);
+    }
+    fn stop(&mut self) {
+        SystemHost::stop(self);
+    }
+    fn adjust_waitstates(&mut self, value: u16) {
+        self.pending_waitstates = Some(value);
+    }
+    fn adjust_ewram_waitstates(&mut self, value: u16) {
+        self.pending_ewram_waitstates = Some(value);
+    }
+    fn debug(&mut self, value: u16) {
+        self.debug = true;
+        self.bios_stall = u32::from(value);
+    }
+    fn debug_enabled(&self) -> bool {
+        self.debug
+    }
+    fn set_debug_enabled(&mut self, enabled: bool) {
+        self.debug = enabled;
+    }
+    fn write_debug_string16(&mut self, offset: usize, value: u16) {
+        let bytes = value.to_le_bytes();
+        for (index, byte) in bytes.into_iter().enumerate() {
+            if let Some(slot) = self.debug_string.get_mut(offset + index) {
+                *slot = byte;
+            }
+        }
+    }
+    fn write_debug_string32(&mut self, offset: usize, value: u32) {
+        let bytes = value.to_le_bytes();
+        for (index, byte) in bytes.into_iter().enumerate() {
+            if let Some(slot) = self.debug_string.get_mut(offset + index) {
+                *slot = byte;
+            }
+        }
+    }
+    fn write_debug_string8(&mut self, offset: usize, value: u8) {
+        if let Some(slot) = self.debug_string.get_mut(offset) {
+            *slot = value;
+        }
+    }
+    fn load_bad(&mut self) -> u16 {
+        self.cpu.state.prefetch[1] as u16
+    }
+    fn has_bios_file(&self) -> bool {
+        self.bios_loaded
+    }
+}
+
+fn sio_register(address: u16) -> Option<SioRegister> {
+    match address {
+        0x120 => Some(SioRegister::Siomulti0),
+        0x122 => Some(SioRegister::Siomulti1),
+        0x124 => Some(SioRegister::Siomulti2),
+        0x126 => Some(SioRegister::Siomulti3),
+        0x12A => Some(SioRegister::SiomltSend),
+        0x140 => Some(SioRegister::Joycnt),
+        0x150 => Some(SioRegister::JoyRecvLo),
+        0x152 => Some(SioRegister::JoyRecvHi),
+        0x154 => Some(SioRegister::JoyTransLo),
+        0x156 => Some(SioRegister::JoyTransHi),
+        0x158 => Some(SioRegister::Joystat),
+        _ => None,
+    }
+}
+
+impl VideoHost for SystemHost {
+    fn read_io(&self, address: u16) -> u16 {
+        self.io.io()[((address as usize) & 0x3FE) >> 1]
+    }
+    fn write_io(&mut self, address: u16, value: u16) {
+        self.io.io_mut()[((address as usize) & 0x3FE) >> 1] = value;
+    }
+    fn read_vram(&self, address: u32) -> u8 {
+        self.vram[(address as usize) & (GBA_SIZE_VRAM_BACKING - 1)]
+    }
+    fn write_vram(&mut self, address: u32, value: u8) {
+        self.vram[(address as usize) & (GBA_SIZE_VRAM_BACKING - 1)] = value;
+    }
+    fn read_pram(&self, address: u32) -> u8 {
+        self.pram[(address as usize) & (GBA_SIZE_PALETTE_RAM - 1)]
+    }
+    fn write_pram(&mut self, address: u32, value: u8) {
+        self.pram[(address as usize) & (GBA_SIZE_PALETTE_RAM - 1)] = value;
+    }
+    fn read_oam(&self, address: u32) -> u8 {
+        self.oam[(address as usize) & (GBA_SIZE_OAM - 1)]
+    }
+    fn write_oam(&mut self, address: u32, value: u8) {
+        self.oam[(address as usize) & (GBA_SIZE_OAM - 1)] = value;
+    }
+    fn full_bios(&self) -> bool {
+        self.bios_loaded
+    }
+    fn cycle_delta(&self) -> i32 {
+        self.clock.relative_cycles
+    }
+    fn raise_irq(&mut self, irq: u8, cycles_late: u32) {
+        SystemHost::raise_irq(self, irq, cycles_late);
+    }
+    fn dma_hblank(&mut self, cycles_late: i32) {
+        self.with_dma(|dma, host| dma.run_hblank(host, cycles_late));
+    }
+    fn dma_vblank(&mut self, cycles_late: i32) {
+        self.with_dma(|dma, host| dma.run_vblank(host, cycles_late));
+    }
+    fn dma_display_start(&mut self, cycles_late: i32) {
+        self.with_dma(|dma, host| dma.run_display_start(host, cycles_late));
+    }
+    fn frame_started(&mut self) {
+        self.video_events.push(FrameEvent::FrameStarted);
+    }
+    fn frame_ended(&mut self) {
+        self.video_events.push(FrameEvent::FrameEnded);
+    }
+    fn post_frame(&mut self) {
+        self.video_events.push(FrameEvent::PostFrame);
+    }
+    fn interrupt(&mut self) {
+        self.video_events.push(FrameEvent::Interrupt);
+    }
+}
+
+impl AudioHost for SystemHost {
+    fn current_time(&self) -> i32 {
+        self.current_time()
+    }
+    fn schedule(&mut self, event: AudioEvent, cycles: i32) {
+        let index = audio_event_index(event);
+        self.audio_events[index] = Some(self.current_time().wrapping_add(cycles));
+    }
+    fn deschedule(&mut self, event: AudioEvent) {
+        self.audio_events[audio_event_index(event)] = None;
+    }
+    fn until(&self, event: AudioEvent) -> i32 {
+        match self.audio_events[audio_event_index(event)] {
+            None => i32::MAX,
+            Some(when) => when.wrapping_sub(self.current_time()),
+        }
+    }
+    fn read_io16(&self, index: usize) -> u16 {
+        self.io.io()[index]
+    }
+    fn write_io16(&mut self, index: usize, value: u16) {
+        self.io.io_mut()[index] = value;
+    }
+    fn dma_fifo(&self, channel: i32) -> Option<gba_audio::DmaFifo> {
+        let units = self.units.borrow();
+        let unit = units.dma.as_ref()?;
+        let channel = unit.channels.get(channel as usize)?;
+        Some(gba_audio::DmaFifo {
+            reg: channel.reg,
+            dest: channel.dest,
+            source_offset: channel.source_offset,
+            dest_offset: channel.dest_offset,
+            when: channel.when as u32,
+            next_count: channel.next_count,
+        })
+    }
+    fn set_dma_fifo(&mut self, channel: i32, fifo: gba_audio::DmaFifo) {
+        self.with_dma(|unit, _| {
+            if let Some(channel) = unit.channels.get_mut(channel as usize) {
+                channel.reg = fifo.reg;
+                channel.dest = fifo.dest;
+                channel.source_offset = fifo.source_offset;
+                channel.dest_offset = fifo.dest_offset;
+                channel.when = fifo.when as i32;
+                channel.next_count = fifo.next_count;
+            }
+        });
+    }
+    fn recalculate_dma_cycles(&mut self) {
+        self.with_dma(|dma, host| dma.recalculate_cycles(host));
+    }
+    fn dma_update(&mut self) {
+        self.with_dma(|dma, host| dma.update(host));
+    }
+    fn push_audio(&mut self, samples: &[StereoSample]) {
+        self.audio_buffer.extend_from_slice(samples);
+    }
+    fn clear_audio_buffer(&mut self) {
+        self.audio_buffer.clear();
+    }
+    fn audio_buffer_available(&self) -> usize {
+        self.audio_buffer.len()
+    }
+    fn post_audio_frame(&mut self, _left: i16, _right: i16) {}
+    fn post_audio_buffer(&mut self, _available: usize) {}
+    fn audio_rate_changed(&mut self, _rate: u32) {}
+    fn produce_audio(&mut self) -> bool {
+        true
+    }
+    fn interrupt(&mut self) {
+        self.video_events.push(FrameEvent::Interrupt);
+    }
+}
+
+fn audio_event_index(event: AudioEvent) -> usize {
+    match event {
+        AudioEvent::Frame => 0,
+        AudioEvent::Sample => 1,
+    }
+}
+
+impl TimerHost for SystemHost {
+    fn read_register(&self, register: TimerRegister) -> u16 {
+        self.io.io()[timer_register_index(register)]
+    }
+    fn write_register(&mut self, register: TimerRegister, value: u16) {
+        self.io.io_mut()[timer_register_index(register)] = value;
+    }
+    fn raise_irq(&mut self, irq: u8, cycles_late: u32) {
+        SystemHost::raise_irq(self, irq, cycles_late);
+    }
+    fn cycle_delta(&self) -> i32 {
+        self.clock.relative_cycles
+    }
+}
+
+#[must_use]
+fn timer_register_index(register: TimerRegister) -> usize {
+    let timer = register.timer();
+    match register {
+        TimerRegister::Counter(_) => (0x100 + timer * 4) >> 1,
+        TimerRegister::Control(_) => (0x102 + timer * 4) >> 1,
+    }
+}
+
+impl SioHost for SystemHost {
+    fn read_register(&self, register: SioRegister) -> u16 {
+        self.io.io()[register.index()]
+    }
+    fn write_register(&mut self, register: SioRegister, value: u16) {
+        self.io.io_mut()[register.index()] = value;
+    }
+    fn schedule_transfer(&mut self, cycles: i32) {
+        self.sio_event_at = Some(self.current_time().wrapping_add(cycles));
+    }
+    fn deschedule_transfer(&mut self) {
+        self.sio_event_at = None;
+    }
+    fn raise_irq(&mut self, irq: u8, cycles_late: u32) {
+        SystemHost::raise_irq(self, irq, cycles_late);
+    }
+}
+
+impl SaveHost for SystemHost {
+    fn save_len(&self) -> usize {
+        self.save.len()
+    }
+    fn read_save(&self, offset: usize) -> u8 {
+        self.save.get(offset).copied().unwrap_or(0)
+    }
+    fn write_save(&mut self, offset: usize, value: u8) {
+        if offset < self.save.len() {
+            self.save[offset] = value;
+        }
+    }
+    fn fill_save(&mut self, offset: usize, len: usize, value: u8) {
+        let end = (offset + len).min(self.save.len());
+        if offset < end {
+            self.save[offset..end].fill(value);
+        }
+    }
+    fn resize_save(&mut self, size: usize) {
+        self.save.resize(size, 0);
+    }
+    fn save_sync(&mut self, offset: usize, len: usize) -> bool {
+        offset + len <= self.save.len()
+    }
+    fn save_writeable(&self) -> bool {
+        self.save_writeable
+    }
+    fn current_time(&self) -> i32 {
+        self.current_time()
+    }
+    fn dust_scheduled(&self) -> bool {
+        self.dust_at.is_some()
+    }
+    fn schedule_dust(&mut self, delay: i32) {
+        self.dust_at = Some(self.current_time().wrapping_add(delay));
+    }
+    fn deschedule_dust(&mut self) {
+        self.dust_at = None;
+    }
+    fn dust_when(&self) -> i32 {
+        self.dust_at.unwrap_or(0)
+    }
+    fn memory_blocks_changed(&mut self) {}
+}
+
+impl gba_dma::Gba for SystemHost {
+    fn io_read(&self, index: usize) -> u16 {
+        self.io.io()[index]
+    }
+    fn io_write(&mut self, index: usize, value: u16) {
+        self.io.io_mut()[index] = value;
+    }
+    fn load16(&mut self, address: u32) -> u32 {
+        self.memory_load16(address)
+    }
+    fn load32(&mut self, address: u32) -> u32 {
+        self.memory_load32(address)
+    }
+    fn store16(&mut self, address: u32, value: u16) {
+        self.memory_store16(address, value);
+    }
+    fn store32(&mut self, address: u32, value: u32) {
+        self.memory_store32(address, value);
+    }
+    fn bus(&self) -> u32 {
+        self.bus
+    }
+    fn set_bus(&mut self, value: u32) {
+        self.bus = value;
+    }
+    fn current_time(&self) -> i32 {
+        self.current_time()
+    }
+    fn schedule_dma_event(&mut self, delay: i32) {
+        self.dma_event_at = Some(self.current_time().wrapping_add(delay));
+    }
+    fn deschedule_dma_event(&mut self) {
+        self.dma_event_at = None;
+    }
+    fn configure_dma_event(&mut self, _priority: u32) {}
+    fn cpu_pc(&self) -> u32 {
+        self.cpu.state.regs.gprs[arm_core::ARM_PC] as u32
+    }
+    fn dma_pc(&self) -> u32 {
+        self.dma_pc
+    }
+    fn set_dma_pc(&mut self, pc: u32) {
+        self.dma_pc = pc;
+    }
+    fn set_cpu_blocked(&mut self, blocked: bool) {
+        self.cpu_blocked = blocked;
+    }
+    fn set_performing_dma(&mut self, value: i32) {
+        self.performing_dma = value;
+    }
+    fn set_dma_access(&mut self, active: bool) {
+        self.access_source = if active {
+            MemoryAccessSource::Dma
+        } else {
+            MemoryAccessSource::Program
+        };
+    }
+    fn raise_irq(&mut self, irq: u32, cycles_late: u32) {
+        SystemHost::raise_irq(self, irq as u8, cycles_late);
+    }
+    fn vcount(&self) -> u16 {
+        self.units
+            .borrow()
+            .video
+            .as_ref()
+            .map_or(0, |video| video.vcount() as u16)
+    }
+    fn waitstates_seq32(&self, region: usize) -> i32 {
+        self.active_cycles[0] + i32::from(region as u8)
+    }
+    fn waitstates_seq16(&self, region: usize) -> i32 {
+        self.active_cycles[1] + i32::from(region as u8)
+    }
+    fn waitstates_nonseq32(&self, region: usize) -> i32 {
+        self.active_cycles[2] + i32::from(region as u8)
+    }
+    fn waitstates_nonseq16(&self, region: usize) -> i32 {
+        self.active_cycles[3] + i32::from(region as u8)
+    }
+    fn savedata_kind(&self) -> SavedataKind {
+        match self.savedata_type() {
+            SavedataType::Sram => SavedataKind::Sram,
+            SavedataType::Sram512 => SavedataKind::Sram512,
+            SavedataType::Flash512 => SavedataKind::Flash512,
+            SavedataType::Flash1m => SavedataKind::Flash1m,
+            SavedataType::Eeprom => SavedataKind::Eeprom,
+            SavedataType::Eeprom512 => SavedataKind::Eeprom512,
+            SavedataType::AutoDetect => SavedataKind::Detect,
+            SavedataType::ForceNone => SavedataKind::None,
+        }
+    }
+    fn init_eeprom(&mut self) {
+        SystemHost::init_eeprom(self);
+    }
+    fn read_eeprom(&mut self) -> u16 {
+        self.with_savedata(|savedata, host| savedata.read_eeprom(host))
+    }
+    fn write_eeprom(&mut self, value: u16, size: u32) {
+        self.with_savedata(|savedata, host| savedata.write_eeprom(host, value, size));
+    }
+}
+
+impl gba_overrides::Gba for SystemHost {
+    fn clear_hardware(&mut self) {
+        self.hardware_devices = (self.hardware_devices
+            & gba_overrides::HW_GB_PLAYER_DETECTION as u32)
+            | gba_overrides::HW_NO_OVERRIDE as u32;
+    }
+    fn hardware_devices(&self) -> u32 {
+        self.hardware_devices
+    }
+    fn set_hardware_devices(&mut self, devices: u32) {
+        self.hardware_devices = devices;
+    }
+    fn init_rtc(&mut self) {
+        self.hardware_devices |= gba_overrides::HW_RTC as u32;
+    }
+    fn rtc_read(&mut self) {}
+    fn init_gyro(&mut self) {
+        self.hardware_devices |= gba_overrides::HW_GYRO as u32;
+    }
+    fn init_rumble(&mut self) {
+        self.hardware_devices |= gba_overrides::HW_RUMBLE as u32;
+    }
+    fn init_light(&mut self) {
+        self.hardware_devices |= gba_overrides::HW_LIGHT_SENSOR as u32;
+    }
+    fn init_tilt(&mut self) {
+        self.hardware_devices |= gba_overrides::HW_TILT as u32;
+    }
+    fn init_ereader(&mut self) {
+        self.hardware_devices |= gba_overrides::HW_EREADER as u32;
+    }
+    fn force_savedata(&mut self, save_type: gba_overrides::SaveType) {
+        let savedata_type = match save_type {
+            gba_overrides::SaveType::AutoDetect => SavedataType::AutoDetect,
+            gba_overrides::SaveType::ForceNone => SavedataType::ForceNone,
+            gba_overrides::SaveType::Sram => SavedataType::Sram,
+            gba_overrides::SaveType::Sram512 => SavedataType::Sram512,
+            gba_overrides::SaveType::Flash512 => SavedataType::Flash512,
+            gba_overrides::SaveType::Flash1m => SavedataType::Flash1m,
+            gba_overrides::SaveType::Eeprom => SavedataType::Eeprom,
+            gba_overrides::SaveType::Eeprom512 => SavedataType::Eeprom512,
+        };
+        self.force_savedata(savedata_type);
+    }
+    fn set_vba_bug_compat(&mut self, value: bool) {
+        self.vba_bug_compat = value;
+    }
+    fn set_idle_loop(&mut self, value: u32) {
+        self.idle_loop = value;
+    }
+    fn idle_optimization(&self) -> i32 {
+        self.idle_optimization
+    }
+    fn set_idle_optimization(&mut self, value: i32) {
+        self.idle_optimization = value;
+    }
+    fn rom_crc32(&self) -> u32 {
+        self.rom_crc32
+    }
+    fn unl_cart_type(&self) -> gba_overrides::UnlCartType {
+        self.unl_type
+    }
+    fn rom(&self) -> Option<&[u8]> {
+        if self.rom.is_empty() {
+            None
+        } else {
+            Some(&self.rom)
+        }
+    }
+}
+
+/// `GBAIsROM`.
+#[must_use]
+pub fn is_rom(file: &mut dyn File) -> bool {
+    let mut signature = [0u8; 4];
+    if file.seek(3, crate::vfs::Seek::Start) as i64 != 3 {
+        return false;
+    }
+    if file.read(&mut signature) != 4 || signature[0] != 0xEA {
+        return false;
+    }
+    let mut signature2 = [0u8; 1];
+    file.seek(0xB2, crate::vfs::Seek::Start);
+    if file.read(&mut signature2) != 1 || signature2[0] != 0x96 {
+        let mut buffer = [0u8; 0x9C];
+        file.seek(0x4, crate::vfs::Seek::Start);
+        if file.read(&mut buffer) != buffer.len() {
+            return false;
+        }
+        if buffer.iter().any(|&byte| byte != 0) {
+            return false;
+        }
+    }
+    !is_bios(file)
+}
+
+/// `GBAIsBIOS`.
+#[must_use]
+pub fn is_bios(file: &mut dyn File) -> bool {
+    file.seek(0, crate::vfs::Seek::Start);
+    let mut table = [0u8; 28];
+    if file.read(&mut table) != table.len() {
+        return false;
+    }
+    for index in 0..7 {
+        if table[4 * index + 3] != 0xEA || table[4 * index + 2] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// `GBAIsMB`.
+#[must_use]
+pub fn is_mb(file: &mut dyn File) -> bool {
+    if !is_rom(file) {
+        return false;
+    }
+    if file.size() > GBA_SIZE_EWRAM {
+        return false;
+    }
+    if file.seek(0xC0, crate::vfs::Seek::Start) != 0xC0 {
+        return false;
+    }
+    let mut signature = [0u8; 4];
+    if file.read(&mut signature) != 4 {
+        return false;
+    }
+    let opcode = u32::from_le_bytes(signature);
+    let info = arm_decoder::decode_arm(opcode);
+    if info.branch_type == arm_decoder::branch::BRANCH {
+        let immediate = info.op1.immediate();
+        if immediate <= 0 || immediate == 28 {
+            return false;
+        } else if immediate != 24 {
+            return true;
+        }
+    }
+    let mut pc = 0xC0u32;
+    let mut wram_addrs = 0;
+    let mut wram_loads = 0;
+    let mut rom_addrs = 0;
+    let mut rom_loads = 0;
+    for _ in 0..128 {
+        if file.read(&mut signature) != 4 {
+            break;
+        }
+        pc += 4;
+        let opcode = u32::from_le_bytes(signature);
+        if (opcode & !0x1FFFF) == GBA_BASE_EWRAM {
+            wram_addrs += 1;
+        }
+        if (opcode & !0x1FFFF) == GBA_BASE_ROM0 {
+            rom_addrs += 1;
+        }
+        let info = arm_decoder::decode_arm(opcode);
+        if info.mnemonic != arm_decoder::Mnemonic::Ldr {
+            continue;
+        }
+        if info.operand_format & arm_decoder::OPERAND_MEMORY_1 != 0
+            && info.memory.base_reg == arm_decoder::ARM_PC
+            && info.memory.format & arm_decoder::MEMORY_IMMEDIATE_OFFSET != 0
+        {
+            let mut immediate = info.memory.offset.immediate();
+            if info.memory.format & arm_decoder::MEMORY_OFFSET_SUBTRACT != 0 {
+                immediate = immediate.wrapping_neg();
+            }
+            let address = immediate.wrapping_add((pc + 8) as i32) as u32;
+            if file.seek(address as i64, crate::vfs::Seek::Start) != address as usize {
+                break;
+            }
+            if file.read(&mut signature) != 4 {
+                break;
+            }
+            file.seek(pc as i64, crate::vfs::Seek::Start);
+            let loaded = u32::from_le_bytes(signature);
+            if (loaded & !0x1FFFF) == GBA_BASE_EWRAM {
+                wram_loads += 1;
+            }
+            if (loaded & !0x1FFFF) == GBA_BASE_ROM0 {
+                rom_loads += 1;
+            }
+        }
+    }
+    if rom_loads + rom_addrs >= 2 {
+        return false;
+    }
+    wram_loads + wram_addrs != 0
+}
+
+#[allow(dead_code)]
+const _: u32 = GBA_BASE_IWRAM
+    | GBA_BASE_IO
+    | GBA_BASE_PALETTE_RAM
+    | GBA_BASE_VRAM
+    | GBA_BASE_OAM
+    | GBA_BASE_ROM1
+    | GBA_BASE_ROM2
+    | GBA_BASE_SRAM;
