@@ -15,13 +15,18 @@
 //! `--window` presents each frame in a live window (minifb) sized to the native framebuffer times
 //! `--scale`, paced to 60 fps; keyboard input feeds the emulated keys and Esc or closing the
 //! window ends the run. `--window-dry-run` exercises the same presentation path without opening a
-//! window, for headless smoke tests.
+//! window, for headless smoke tests. `--window` also plays the emulated sound through the default
+//! output device (cpal); `--audio` asks for it explicitly and `--audio-dry-run` runs the same
+//! pipeline with a simulated consumer, for headless smoke tests. A missing output device is fatal
+//! (exit code 1) only for an explicit `--audio`; the `--window` default warns and continues
+//! silently, so the run still exits 0.
 
 use std::cell::RefCell;
 use std::io::Write;
 use std::process::ExitCode;
 use std::rc::Rc;
 
+mod audio;
 mod cheat;
 mod gba;
 mod present;
@@ -340,6 +345,8 @@ struct Args {
     window: bool,
     scale: usize,
     window_dry_run: bool,
+    audio: bool,
+    audio_dry_run: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -356,6 +363,8 @@ fn parse_args() -> Result<Args, String> {
     let mut scale = 1usize;
     let mut scale_given = false;
     let mut window_dry_run = false;
+    let mut audio = false;
+    let mut audio_dry_run = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -420,6 +429,8 @@ fn parse_args() -> Result<Args, String> {
                 window = true;
                 window_dry_run = true;
             }
+            "--audio" => audio = true,
+            "--audio-dry-run" => audio_dry_run = true,
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -434,11 +445,21 @@ fn parse_args() -> Result<Args, String> {
     if scale_given && !window {
         return Err("--scale requires --window".to_owned());
     }
+    if audio && audio_dry_run {
+        return Err("--audio and --audio-dry-run cannot be combined".to_owned());
+    }
+    if audio && !window {
+        return Err("--audio requires --window".to_owned());
+    }
+    if audio && window_dry_run {
+        return Err("--audio requires a real window; use --audio-dry-run".to_owned());
+    }
     Ok(Args {
         rom: rom.ok_or_else(|| {
             "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
              [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
-             [--window [--scale N]] [--window-dry-run [--scale N]]"
+             [--window [--scale N] [--audio]] [--window-dry-run [--scale N] [--audio-dry-run]] \
+             [--audio-dry-run]"
                 .to_owned()
         })?,
         frames,
@@ -452,6 +473,8 @@ fn parse_args() -> Result<Args, String> {
         window,
         scale,
         window_dry_run,
+        audio,
+        audio_dry_run,
     })
 }
 
@@ -519,6 +542,22 @@ fn main() -> ExitCode {
         }
     };
 
+    // `--window` plays sound by default; `--audio` asks explicitly (and treats a missing device
+    // as an error), `--audio-dry-run` runs the pipeline against a simulated consumer.
+    let audio_request = if args.audio_dry_run {
+        Some(audio::Request {
+            mode: audio::Mode::DryRun,
+            required: false,
+        })
+    } else if args.audio || (args.window && !args.window_dry_run) {
+        Some(audio::Request {
+            mode: audio::Mode::Device,
+            required: args.audio,
+        })
+    } else {
+        None
+    };
+
     if gba::is_gba_rom(&rom) {
         return gba::run(
             &args.rom,
@@ -537,6 +576,7 @@ fn main() -> ExitCode {
                     scale: args.scale,
                     dry_run: args.window_dry_run,
                 }),
+                audio: audio_request,
             },
         );
     }
@@ -669,6 +709,21 @@ fn main() -> ExitCode {
         None
     };
 
+    let mut audio = match audio_request {
+        None => None,
+        Some(request) => match audio::Output::start(core.audio_sample_rate(), request) {
+            Ok(output) => Some(output),
+            Err(message) if request.required => {
+                eprintln!("mgba-pure: audio: {message}");
+                return ExitCode::FAILURE;
+            }
+            Err(message) => {
+                eprintln!("mgba-pure: audio: {message}; continuing without sound");
+                None
+            }
+        },
+    };
+
     let mut framebuffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     let mut summary = FNV_OFFSET_BASIS;
     let mut completed = 0u32;
@@ -732,7 +787,12 @@ fn main() -> ExitCode {
         }
 
         if let Some(mut system) = core.system_mut() {
+            let drained = audio_samples.len();
             audio_samples.append(&mut system.audio_buffer);
+            if let Some(audio) = audio.as_mut() {
+                audio.push(&audio_samples[drained..]);
+                audio.tick();
+            }
         }
         if !keep_running {
             break;
@@ -752,6 +812,9 @@ fn main() -> ExitCode {
     );
     if let Some(presentation) = &presentation {
         report_window(presentation);
+    }
+    if let Some(audio) = &audio {
+        audio.report();
     }
     if let Some(path) = args.ppm.as_deref() {
         if let Err(message) = write_ppm(path, &framebuffer) {

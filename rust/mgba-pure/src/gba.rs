@@ -11,7 +11,9 @@
 //! board's VRAM, palette RAM and OAM through [`gba_core::VideoMemory`]. The frame hash printed by
 //! `--hash` still covers the post-frame machine state, and `--ppm` writes the finished
 //! 240x160 framebuffer. `--wav` writes the stereo 16-bit PCM the audio unit produced during the
-//! run.
+//! run. `--audio` (or the `--window` default) resamples the audio unit's 32768 Hz output to the
+//! default output device and plays it from a bounded ring buffer; the audio buffer is drained
+//! every frame so it never grows without bound.
 
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
@@ -183,6 +185,8 @@ pub struct RunOptions<'a> {
     pub cheats: &'a [String],
     /// Live window settings; `None` keeps the headless path.
     pub present: Option<crate::present::PresentOptions>,
+    /// Live audio settings; `None` keeps the headless path.
+    pub audio: Option<crate::audio::Request>,
 }
 
 /// Runs a GBA ROM, printing the same style of summary as the Game Boy path.
@@ -205,6 +209,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         state: state_paths,
         cheats: cheat_codes,
         present: present_options,
+        audio: audio_request,
     } = options;
     let StatePaths {
         save: save_state,
@@ -306,6 +311,23 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         None => None,
     };
 
+    let mut audio = match audio_request {
+        None => None,
+        Some(request) => match crate::audio::Output::start(core.audio_sample_rate(), request) {
+            Ok(output) => Some(output),
+            Err(message) if request.required => return Err(format!("audio: {message}")),
+            Err(message) => {
+                eprintln!("mgba-pure: audio: {message}; continuing without sound");
+                None
+            }
+        },
+    };
+
+    // `--wav` and live playback both need the samples the audio unit queued, so the buffer is
+    // drained every frame instead of growing until the end of the run.
+    let capture_audio = wav.is_some() || audio.is_some();
+    let mut wav_samples = Vec::new();
+
     let mut summary = FNV_OFFSET_BASIS;
     let mut completed = 0u32;
     for frame_number in 0..frames {
@@ -326,6 +348,17 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
 
         if let Some(cheats) = cheats.as_mut() {
             cheats.apply(&mut core);
+        }
+
+        if capture_audio && let Some(system) = core.system_mut() {
+            let pending = std::mem::take(&mut system.host_mut().audio_buffer);
+            if let Some(audio) = audio.as_mut() {
+                audio.push(&pending);
+                audio.tick();
+            }
+            if wav.is_some() {
+                wav_samples.extend(pending);
+            }
         }
 
         let system = core
@@ -383,6 +416,9 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     if let Some(presentation) = &presentation {
         crate::report_window(presentation);
     }
+    if let Some(audio) = &audio {
+        audio.report();
+    }
     if let Some(path) = ppm {
         let rasterizer = renderer.borrow();
         let (stride, pixels) = rasterizer.get_pixels();
@@ -390,14 +426,13 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         println!("ppm: {path}");
     }
     if let Some(path) = wav {
-        let samples = core.audio_buffer();
-        let sample_count = samples.len();
+        let sample_count = wav_samples.len();
         let sample_rate = core.audio_sample_rate();
         crate::write_wav(
             path,
             sample_rate,
             sample_count,
-            samples.iter().map(|sample| (sample.left, sample.right)),
+            wav_samples.iter().map(|sample| (sample.left, sample.right)),
         )?;
         println!("wav: {path} ({sample_count} samples, {sample_rate} Hz stereo)");
     }
