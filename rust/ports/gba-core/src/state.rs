@@ -434,7 +434,7 @@ impl RestoreTarget for GbaSystem {
     }
 
     fn set_last_prefetched_pc(&mut self, value: u32) {
-        let _ = value;
+        self.memory_mut().set_last_prefetched_pc(value);
     }
 
     fn set_execution_mode(&mut self, thumb: bool) {

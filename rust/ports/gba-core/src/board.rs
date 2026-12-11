@@ -243,6 +243,21 @@ impl arm_core::Memory for NullMemory {
     fn set_access_source(&mut self, _source: arm_core::AccessSource) {}
 }
 
+/// A DMA control-register write that arrived while the DMA unit was busy transferring.
+///
+/// The transfer owns the [`Dma`] value for the duration of [`Dma::event`], so a bus store into
+/// `DMAxSAD`/`DAD`/`CNT_HI` cannot run the unit's write handler immediately. The host records
+/// the write here and the board replays it on the same [`Dma`] once the transfer returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDmaWrite {
+    /// `GBADMAWriteSAD`.
+    Source(usize, u32),
+    /// `GBADMAWriteDAD`.
+    Destination(usize, u32),
+    /// `GBADMAWriteCNT_HI`.
+    Control(usize, u16),
+}
+
 /// `struct GBA` storage plus the machine services the units call.
 pub struct SystemHost {
     /// `gba->cpu`.
@@ -327,6 +342,8 @@ pub struct SystemHost {
     pub dma_pc: u32,
     /// `gba->performingDMA`.
     pub performing_dma: i32,
+    /// Control-register writes that arrived while [`Self::units`]' DMA unit was mid-transfer.
+    pub(crate) pending_dma_writes: Vec<PendingDmaWrite>,
     /// `gba->cpuBlocked`.
     pub cpu_blocked: bool,
     /// `gba->haltPending`.
@@ -426,6 +443,7 @@ impl SystemHost {
             bus: 0,
             dma_pc: 0,
             performing_dma: 0,
+            pending_dma_writes: Vec::new(),
             cpu_blocked: false,
             halt_pending: false,
             halted: false,
@@ -558,10 +576,23 @@ impl SystemHost {
     }
 
     pub(crate) fn with_dma<R>(&mut self, f: impl FnOnce(&mut Dma, &mut Self) -> R) -> R {
-        let mut dma = self.take_dma();
+        self.try_with_dma(f)
+            .expect("DMA unit is installed outside a transfer")
+    }
+
+    /// Runs `f` against the DMA unit when it is installed.
+    ///
+    /// The unit is absent while [`GbaSystem`] is executing [`Dma::event`] against the bus; bus
+    /// accesses performed by the transfer that come back to a DMA control register then queue a
+    /// [`PendingDmaWrite`] instead of re-entering the unit.
+    pub(crate) fn try_with_dma<R>(
+        &mut self,
+        f: impl FnOnce(&mut Dma, &mut Self) -> R,
+    ) -> Option<R> {
+        let mut dma = self.units.borrow_mut().dma.take()?;
         let result = f(&mut dma, self);
         self.put_dma(dma);
-        result
+        Some(result)
     }
 
     pub(crate) fn with_sio<R>(&mut self, f: impl FnOnce(&mut Sio, &mut Self) -> R) -> R {
@@ -778,95 +809,6 @@ impl SystemHost {
         self.save_present = false;
     }
 
-    /// `GBALoad16` over the host regions, for unit callbacks (DMA) whose `&mut self` is the
-    /// machine but cannot reach the enclosing bus.
-    fn memory_load16(&mut self, address: u32) -> u32 {
-        let a = address & !1;
-        match a >> 24 {
-            0x02 => read_u16(&self.wram, a & 0x3FFFF),
-            0x03 => read_u16(&self.iwram, a & 0x7FFF),
-            0x04 => u32::from(self.io.io()[((a as usize) & 0x3FE) >> 1]),
-            0x05 => read_u16(&self.pram, a & 0x3FF),
-            0x06 => read_u16(&self.vram, a & 0x1FFFF),
-            0x07 => read_u16(&self.oam, a & 0x3FF),
-            0x08..=0x0D => {
-                if self.rom.is_empty() {
-                    0
-                } else {
-                    read_u16(&self.rom, a & self.rom_mask)
-                }
-            }
-            _ => 0,
-        }
-    }
-
-    /// `GBALoad32` over the host regions, for unit callbacks (DMA).
-    fn memory_load32(&mut self, address: u32) -> u32 {
-        let a = address & !3;
-        match a >> 24 {
-            0x02 => read_u32(&self.wram, a & 0x3FFFF),
-            0x03 => read_u32(&self.iwram, a & 0x7FFF),
-            0x04 => {
-                let index = ((a as usize) & 0x3FE) >> 1;
-                let io = self.io.io();
-                u32::from(io[index]) | (u32::from(io[(index + 1) & 0x1FF]) << 16)
-            }
-            0x05 => read_u32(&self.pram, a & 0x3FF),
-            0x06 => read_u32(&self.vram, a & 0x1FFFF),
-            0x07 => read_u32(&self.oam, a & 0x3FF),
-            0x08..=0x0D => {
-                if self.rom.is_empty() {
-                    0
-                } else {
-                    read_u32(&self.rom, a & self.rom_mask)
-                }
-            }
-            _ => 0,
-        }
-    }
-
-    /// `GBAStore16` over the host regions, for unit callbacks (DMA).
-    fn memory_store16(&mut self, address: u32, value: u16) {
-        let a = address & !1;
-        match a >> 24 {
-            0x02 => write_u16(&mut self.wram, a & 0x3FFFF, value),
-            0x03 => write_u16(&mut self.iwram, a & 0x7FFF, value),
-            0x04 => {
-                let index = ((a as usize) & 0x3FE) >> 1;
-                self.io.io_mut()[index] = value;
-            }
-            0x05 => write_u16(&mut self.pram, a & 0x3FF, value),
-            0x06 => write_u16(&mut self.vram, a & 0x1FFFF, value),
-            0x07 => write_u16(&mut self.oam, a & 0x3FF, value),
-            0x08..=0x0D if !self.rom.is_empty() && !self.is_pristine => {
-                write_u16(&mut self.rom, a & self.rom_mask, value);
-            }
-            _ => {}
-        }
-    }
-
-    /// `GBAStore32` over the host regions, for unit callbacks (DMA).
-    fn memory_store32(&mut self, address: u32, value: u32) {
-        let a = address & !3;
-        match a >> 24 {
-            0x02 => write_u32(&mut self.wram, a & 0x3FFFF, value),
-            0x03 => write_u32(&mut self.iwram, a & 0x7FFF, value),
-            0x04 => {
-                let index = ((a as usize) & 0x3FE) >> 1;
-                let io = self.io.io_mut();
-                io[index] = value as u16;
-                io[(index + 1) & 0x1FF] = (value >> 16) as u16;
-            }
-            0x05 => write_u32(&mut self.pram, a & 0x3FF, value),
-            0x06 => write_u32(&mut self.vram, a & 0x1FFFF, value),
-            0x07 => write_u32(&mut self.oam, a & 0x3FF, value),
-            0x08..=0x0D if !self.rom.is_empty() && !self.is_pristine => {
-                write_u32(&mut self.rom, a & self.rom_mask, value);
-            }
-            _ => {}
-        }
-    }
-
     /// `GBATestIRQ`: arm the delayed IRQ when `IE & IF` is nonzero.
     pub fn test_irq(&mut self, cycles_late: u32) {
         let ie = self.io.io()[GBA_REG_IE];
@@ -1006,20 +948,6 @@ pub(crate) fn read_u32(buffer: &[u8], offset: u32) -> u32 {
         ])
     } else {
         0
-    }
-}
-
-fn write_u16(buffer: &mut [u8], offset: u32, value: u16) {
-    let index = offset as usize & !1;
-    if index + 1 < buffer.len() {
-        buffer[index..index + 2].copy_from_slice(&value.to_le_bytes());
-    }
-}
-
-fn write_u32(buffer: &mut [u8], offset: u32, value: u32) {
-    let index = offset as usize & !3;
-    if index + 3 < buffer.len() {
-        buffer[index..index + 4].copy_from_slice(&value.to_le_bytes());
     }
 }
 
@@ -1382,49 +1310,58 @@ impl GbaSystem {
         if cycles <= 0 {
             return;
         }
-        let host = self.host_mut();
-        host.clock.advance(cycles);
-
-        // Video events (priority 8).
-        host.with_video(|video, host| {
-            video.tick(host, cycles);
-        });
-
-        // Timers (priority 0x20..0x23).
-        host.with_timers(|timers, host| {
-            timers.tick(host, cycles);
-        });
-
-        // Audio events (priority 0x10/0x18).
-        let now = host.current_time();
-        let mut due = [false; 2];
-        for (index, _event) in [AudioEvent::Frame, AudioEvent::Sample]
-            .into_iter()
-            .enumerate()
+        let mut dma_event = None;
         {
-            if let Some(when) = host.audio_events[index]
+            let host = self.host_mut();
+            host.clock.advance(cycles);
+
+            // Video events (priority 8).
+            host.with_video(|video, host| {
+                video.tick(host, cycles);
+            });
+
+            // Timers (priority 0x20..0x23).
+            host.with_timers(|timers, host| {
+                timers.tick(host, cycles);
+            });
+
+            // Audio events (priority 0x10/0x18).
+            let now = host.current_time();
+            let mut due = [false; 2];
+            for (index, _event) in [AudioEvent::Frame, AudioEvent::Sample]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(when) = host.audio_events[index]
+                    && now.wrapping_sub(when) >= 0
+                {
+                    due[index] = true;
+                }
+            }
+            if due[0] {
+                host.audio_events[0] = None;
+                host.with_audio(|audio, host| audio.on_frame_event(host, 0));
+            }
+            if due[1] {
+                host.audio_events[1] = None;
+                host.with_audio(|audio, host| audio.on_sample_event(host, 0));
+            }
+
+            // DMA (priority 0x80). The transfer needs the bus itself, so it runs after the
+            // host borrow ends; the remaining events keep their order around it.
+            if let Some(when) = host.dma_event_at
                 && now.wrapping_sub(when) >= 0
             {
-                due[index] = true;
+                host.dma_event_at = None;
+                dma_event = Some(now.wrapping_sub(when) as u32);
             }
         }
-        if due[0] {
-            host.audio_events[0] = None;
-            host.with_audio(|audio, host| audio.on_frame_event(host, 0));
-        }
-        if due[1] {
-            host.audio_events[1] = None;
-            host.with_audio(|audio, host| audio.on_sample_event(host, 0));
+        if let Some(late) = dma_event {
+            self.dispatch_dma_event(late);
         }
 
-        // DMA (priority 0x80).
-        if let Some(when) = host.dma_event_at
-            && now.wrapping_sub(when) >= 0
-        {
-            host.dma_event_at = None;
-            let late = now.wrapping_sub(when) as u32;
-            host.with_dma(|dma, host| dma.event(host, late));
-        }
+        let host = self.host_mut();
+        let now = host.current_time();
 
         // SIO (priority 0x40).
         if let Some(when) = host.sio_event_at
@@ -1453,6 +1390,36 @@ impl GbaSystem {
                 }
             }
         }
+    }
+
+    /// `_dmaEvent`: services the scheduled transfer through the memory bus.
+    ///
+    /// The DMA unit is taken out of [`SystemHost::units`] for the duration of [`Dma::event`] so
+    /// [`DmaBus`] can hold the bus mutably. Control-register writes that the transfer itself
+    /// lands on the DMA registers are queued by [`SystemHost::try_with_dma`] and replayed here
+    /// on the same unit, matching `GBADMAWrite*` reaching `gba->memory.dma` in C.
+    fn dispatch_dma_event(&mut self, cycles_late: u32) {
+        let mut dma = self.memory.host_mut().take_dma();
+        dma.event(&mut DmaBus::new(&mut self.memory), cycles_late);
+
+        let pending = core::mem::take(&mut self.memory.host_mut().pending_dma_writes);
+        if !pending.is_empty() {
+            let mut bus = DmaBus::new(&mut self.memory);
+            for write in pending {
+                match write {
+                    PendingDmaWrite::Source(channel, value) => {
+                        dma.write_sad(channel, value);
+                    }
+                    PendingDmaWrite::Destination(channel, value) => {
+                        dma.write_dad(channel, value);
+                    }
+                    PendingDmaWrite::Control(channel, value) => {
+                        let _ = dma.write_cnt_hi(&mut bus, channel, value);
+                    }
+                }
+            }
+        }
+        self.memory.host_mut().put_dma(dma);
     }
 
     /// `GBASkipBIOS` decision from `_GBACoreReset`.
@@ -1686,6 +1653,130 @@ impl GbaSystem {
     /// `GBAPatch32`.
     pub fn patch32(&mut self, address: u32, value: u32) {
         let _ = self.memory.patch32(address, value);
+    }
+}
+
+/// The [`Dma`] host for transfers: every load and store is the memory bus the CPU uses.
+///
+/// `dma.c` calls `cpu->memory.load16`/`store32`, i.e. `GBALoad*`/`GBAStore*` with open-bus,
+/// waitstate, ROM-window, patch and save semantics. This host gives the DMA unit the same path
+/// by borrowing [`Memory<SystemHost>`] for the duration of [`Dma::event`]; the scheduling-only
+/// callbacks (`GBADMAWriteCNT_HI`, `GBADMAUpdate`, hblank/vblank hooks) keep using
+/// [`SystemHost`]'s [`gba_dma::Gba`] implementation, which never transfers.
+struct DmaBus<'a> {
+    memory: &'a mut Memory<SystemHost>,
+}
+
+impl<'a> DmaBus<'a> {
+    const fn new(memory: &'a mut Memory<SystemHost>) -> Self {
+        Self { memory }
+    }
+}
+
+impl gba_dma::Gba for DmaBus<'_> {
+    fn io_read(&self, index: usize) -> u16 {
+        self.memory.host().io.io()[index]
+    }
+    fn io_write(&mut self, index: usize, value: u16) {
+        self.memory.host_mut().io.io_mut()[index] = value;
+    }
+    fn load16(&mut self, address: u32) -> u32 {
+        self.memory.load16(address, None)
+    }
+    fn load32(&mut self, address: u32) -> u32 {
+        self.memory.load32(address, None)
+    }
+    fn store16(&mut self, address: u32, value: u16) {
+        self.memory.store16(address, value, None);
+    }
+    fn store32(&mut self, address: u32, value: u32) {
+        self.memory.store32(address, value, None);
+    }
+    fn bus(&self) -> u32 {
+        self.memory.host().bus
+    }
+    fn set_bus(&mut self, value: u32) {
+        self.memory.host_mut().bus = value;
+    }
+    fn current_time(&self) -> i32 {
+        self.memory.host().current_time()
+    }
+    fn schedule_dma_event(&mut self, delay: i32) {
+        let now = self.memory.host().current_time();
+        self.memory.host_mut().dma_event_at = Some(now.wrapping_add(delay));
+    }
+    fn deschedule_dma_event(&mut self) {
+        self.memory.host_mut().dma_event_at = None;
+    }
+    fn configure_dma_event(&mut self, _priority: u32) {}
+    fn cpu_pc(&self) -> u32 {
+        self.memory.host().cpu.state.regs.gprs[arm_core::ARM_PC] as u32
+    }
+    fn dma_pc(&self) -> u32 {
+        self.memory.host().dma_pc
+    }
+    fn set_dma_pc(&mut self, pc: u32) {
+        self.memory.host_mut().dma_pc = pc;
+    }
+    fn set_cpu_blocked(&mut self, blocked: bool) {
+        self.memory.host_mut().cpu_blocked = blocked;
+    }
+    fn set_performing_dma(&mut self, value: i32) {
+        self.memory.host_mut().performing_dma = value;
+    }
+    fn set_dma_access(&mut self, active: bool) {
+        self.memory.host_mut().access_source = if active {
+            MemoryAccessSource::Dma
+        } else {
+            MemoryAccessSource::Program
+        };
+    }
+    fn raise_irq(&mut self, irq: u32, cycles_late: u32) {
+        self.memory.host_mut().raise_irq(irq as u8, cycles_late);
+    }
+    fn vcount(&self) -> u16 {
+        self.memory.host().vcount() as u16
+    }
+    fn waitstates_seq32(&self, region: usize) -> i32 {
+        self.memory.waitstates_seq32(region)
+    }
+    fn waitstates_seq16(&self, region: usize) -> i32 {
+        self.memory.waitstates_seq16(region)
+    }
+    fn waitstates_nonseq32(&self, region: usize) -> i32 {
+        self.memory.waitstates_nonseq32(region)
+    }
+    fn waitstates_nonseq16(&self, region: usize) -> i32 {
+        self.memory.waitstates_nonseq16(region)
+    }
+    fn savedata_kind(&self) -> SavedataKind {
+        dma_savedata_kind(self.memory.host().savedata_type())
+    }
+    fn init_eeprom(&mut self) {
+        self.memory.host_mut().init_eeprom();
+    }
+    fn read_eeprom(&mut self) -> u16 {
+        self.memory
+            .host_mut()
+            .with_savedata(|savedata, host| savedata.read_eeprom(host))
+    }
+    fn write_eeprom(&mut self, value: u16, size: u32) {
+        self.memory
+            .host_mut()
+            .with_savedata(|savedata, host| savedata.write_eeprom(host, value, size));
+    }
+}
+
+fn dma_savedata_kind(savedata_type: SavedataType) -> SavedataKind {
+    match savedata_type {
+        SavedataType::Sram => SavedataKind::Sram,
+        SavedataType::Sram512 => SavedataKind::Sram512,
+        SavedataType::Flash512 => SavedataKind::Flash512,
+        SavedataType::Flash1m => SavedataKind::Flash1m,
+        SavedataType::Eeprom => SavedataKind::Eeprom,
+        SavedataType::Eeprom512 => SavedataKind::Eeprom512,
+        SavedataType::AutoDetect => SavedataKind::Detect,
+        SavedataType::ForceNone => SavedataKind::None,
     }
 }
 
@@ -2052,13 +2143,33 @@ impl IoHost for SystemHost {
         self.with_audio(|audio, _| audio.psg.ch3.volume = i32::from(value));
     }
     fn dma_write_sad(&mut self, dma: usize, value: u32) -> u32 {
-        self.with_dma(|unit, _| unit.write_sad(dma, value))
+        if let Some(source) = self.try_with_dma(|unit, _| unit.write_sad(dma, value)) {
+            source
+        } else {
+            self.pending_dma_writes
+                .push(PendingDmaWrite::Source(dma, value));
+            // Mirrors `write_sad`'s masks until the write is replayed.
+            value & if dma == 0 { 0x07FF_FFFE } else { 0x0FFF_FFFE }
+        }
     }
     fn dma_write_dad(&mut self, dma: usize, value: u32) -> u32 {
-        self.with_dma(|unit, _| unit.write_dad(dma, value))
+        if let Some(dest) = self.try_with_dma(|unit, _| unit.write_dad(dma, value)) {
+            dest
+        } else {
+            self.pending_dma_writes
+                .push(PendingDmaWrite::Destination(dma, value));
+            value & if dma == 3 { 0x0FFF_FFFE } else { 0x07FF_FFFE }
+        }
     }
     fn dma_write_cnt_hi(&mut self, dma: usize, value: u16) -> u16 {
-        self.with_dma(|unit, host| unit.write_cnt_hi(host, dma, value))
+        if let Some(control) = self.try_with_dma(|unit, host| unit.write_cnt_hi(host, dma, value)) {
+            control
+        } else {
+            self.pending_dma_writes
+                .push(PendingDmaWrite::Control(dma, value));
+            // Mirrors `write_cnt_hi`'s control masks until the write is replayed.
+            value & if dma < 3 { 0xF7E0 } else { 0xFFE0 }
+        }
     }
     fn timer_write_tmcnt_lo(&mut self, timer: usize, value: u16) {
         self.with_timers(|timers, _| timers.write_tmcnt_lo(timer, value));
@@ -2428,17 +2539,17 @@ impl gba_dma::Gba for SystemHost {
     fn io_write(&mut self, index: usize, value: u16) {
         self.io.io_mut()[index] = value;
     }
-    fn load16(&mut self, address: u32) -> u32 {
-        self.memory_load16(address)
+    fn load16(&mut self, _address: u32) -> u32 {
+        unreachable!("DMA transfers run through DmaBus, not SystemHost")
     }
-    fn load32(&mut self, address: u32) -> u32 {
-        self.memory_load32(address)
+    fn load32(&mut self, _address: u32) -> u32 {
+        unreachable!("DMA transfers run through DmaBus, not SystemHost")
     }
-    fn store16(&mut self, address: u32, value: u16) {
-        self.memory_store16(address, value);
+    fn store16(&mut self, _address: u32, _value: u16) {
+        unreachable!("DMA transfers run through DmaBus, not SystemHost")
     }
-    fn store32(&mut self, address: u32, value: u32) {
-        self.memory_store32(address, value);
+    fn store32(&mut self, _address: u32, _value: u32) {
+        unreachable!("DMA transfers run through DmaBus, not SystemHost")
     }
     fn bus(&self) -> u32 {
         self.bus
@@ -2501,16 +2612,7 @@ impl gba_dma::Gba for SystemHost {
         self.active_cycles[3] + i32::from(region as u8)
     }
     fn savedata_kind(&self) -> SavedataKind {
-        match self.savedata_type() {
-            SavedataType::Sram => SavedataKind::Sram,
-            SavedataType::Sram512 => SavedataKind::Sram512,
-            SavedataType::Flash512 => SavedataKind::Flash512,
-            SavedataType::Flash1m => SavedataKind::Flash1m,
-            SavedataType::Eeprom => SavedataKind::Eeprom,
-            SavedataType::Eeprom512 => SavedataKind::Eeprom512,
-            SavedataType::AutoDetect => SavedataKind::Detect,
-            SavedataType::ForceNone => SavedataKind::None,
-        }
+        dma_savedata_kind(self.savedata_type())
     }
     fn init_eeprom(&mut self) {
         SystemHost::init_eeprom(self);

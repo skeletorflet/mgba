@@ -694,6 +694,13 @@ impl<H: MemoryHost> Memory<H> {
         self.last_prefetched_pc
     }
 
+    /// Restores `memory.lastPrefetchedPc` from a savestate, as `LOAD_32(gba->memory.
+    /// lastPrefetchedPc, …)` does in `GBADeserialize`. The value feeds the ROM prefetch stall
+    /// distance in [`Self::memory_stall`]; nothing else in the bus reads or writes it.
+    pub fn set_last_prefetched_pc(&mut self, value: u32) {
+        self.last_prefetched_pc = value;
+    }
+
     /// `memory.biosPrefetch`.
     #[must_use]
     pub fn bios_prefetch(&self) -> u32 {
