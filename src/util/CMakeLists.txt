@@ -2,7 +2,6 @@ include(ExportDirectory)
 set(BASE_SOURCE_FILES
 	circle-buffer.c
 	configuration.c
-	crc32.c
 	formatting.c
 	gbk-table.c
 	md5.c
@@ -35,6 +34,12 @@ set(SOURCE_FILES
 	ring-fifo.c
 	sfo.c
 	text-codec.c)
+
+if(USE_RUST_CRC32)
+	list(APPEND SOURCE_FILES rust-crc32-file.c)
+else()
+	list(APPEND BASE_SOURCE_FILES crc32.c)
+endif()
 
 set(GUI_FILES
 	gui.c

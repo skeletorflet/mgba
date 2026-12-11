@@ -42,3 +42,17 @@ pub extern "C" fn rust_anything_doCrc32(buf: *const std::ffi::c_void, size: usiz
         crate::__rust_anything_c_abi::len(size),
     ))
 }
+
+/// `uint32_t crc32(uint32_t crc, const void* buf, size_t size)` (`src/util/crc32.c:104`).
+#[cfg(not(feature = "shadow"))]
+// SAFETY: exported under the C name it replaces: link it instead of the original object.
+#[unsafe(no_mangle)]
+pub extern "C" fn crc32(crc: u32, buf: *const std::ffi::c_void, size: usize) -> u32 {
+    port::crc32(
+        crc,
+        crate::__rust_anything_c_abi::bytes(
+            buf.cast::<u8>(),
+            crate::__rust_anything_c_abi::len(size),
+        ),
+    )
+}

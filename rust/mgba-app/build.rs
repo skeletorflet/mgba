@@ -32,6 +32,10 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", hash_dir.display());
     println!("cargo:rustc-link-lib=static=hash_rs");
 
+    let crc_dir = root.join("rust/crc32-rs/target/release");
+    println!("cargo:rustc-link-search=native={}", crc_dir.display());
+    println!("cargo:rustc-link-lib=static=crc32_rs");
+
     for lib in ["ws2_32", "shlwapi", "user32", "advapi32", "shell32", "ole32"] {
         println!("cargo:rustc-link-lib={lib}");
     }

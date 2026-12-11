@@ -855,6 +855,7 @@ add_subdirectory(src/core)
 add_subdirectory(src/gb)
 add_subdirectory(src/gba)
 add_subdirectory(src/sm83)
+option(USE_RUST_CRC32 "Use the Rust crc32 implementation" OFF)
 option(USE_RUST_HASH "Use the Rust hash32 port instead of src/util/hash.c" OFF)
 
 add_subdirectory(src/util)

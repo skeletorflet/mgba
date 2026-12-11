@@ -29,12 +29,17 @@ static TABLE: [u32; 256] = table();
 
 #[allow(non_snake_case)]
 /// Port of `uint32_t doCrc32(const void* buf, size_t size)`, the CRC-32 of `buf`.
-pub fn doCrc32(buf: &[u8]) -> u32 {
-    let mut crc = !0u32;
+pub fn crc32(initial: u32, buf: &[u8]) -> u32 {
+    let mut crc = !initial;
     for &byte in buf {
         crc = TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+#[allow(non_snake_case)]
+pub fn doCrc32(buf: &[u8]) -> u32 {
+    crc32(0, buf)
 }
 
 #[cfg(test)]
