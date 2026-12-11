@@ -187,6 +187,8 @@ pub struct RunOptions<'a> {
     pub state: StatePaths<'a>,
     /// Cheat codes to decode and apply every frame.
     pub cheats: &'a [String],
+    /// Lua script to load and run before the frame loop.
+    pub script: Option<&'a str>,
     /// Live window settings; `None` keeps the headless path.
     pub present: Option<crate::present::PresentOptions>,
     /// Live audio settings; `None` keeps the headless path.
@@ -200,7 +202,9 @@ pub fn run(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> ExitCode {
     match run_inner(rom_path, rom, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("mgba-pure: {message}");
+            if !message.is_empty() {
+                eprintln!("mgba-pure: {message}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -214,6 +218,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         wav,
         state: state_paths,
         cheats: cheat_codes,
+        script,
         present: present_options,
         audio: audio_request,
         rewind,
@@ -308,6 +313,47 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         print!("{}", cheats.report());
     }
 
+    let core = Rc::new(RefCell::new(core));
+    let mut script_runtime = None;
+    if let Some(path) = script {
+        let screenshot_renderer = Rc::clone(&renderer);
+        let screenshot: crate::script::Screenshot = Rc::new(move |path| {
+            let Some(path) = path else {
+                return Ok(());
+            };
+            let rasterizer = screenshot_renderer.borrow();
+            let (stride, pixels) = rasterizer.get_pixels();
+            write_ppm(path, stride, pixels)
+        });
+        let hook_core = Rc::clone(&core);
+        let state_loaded: crate::script::StateLoaded = Rc::new(move |state| {
+            if let Err(message) = gba_restore_state(&mut hook_core.borrow_mut(), state) {
+                eprintln!("mgba-pure: {message}");
+            }
+        });
+        let before = core.borrow().frame_counter();
+        match crate::script::Runtime::start(
+            Rc::clone(&core),
+            path,
+            screenshot,
+            Some(state_loaded),
+            (
+                gba_core::GBA_VIDEO_HORIZONTAL_PIXELS,
+                gba_core::GBA_VIDEO_VERTICAL_PIXELS,
+            ),
+        ) {
+            Ok(runtime) => {
+                println!(
+                    "script: {path} (frames {before} -> {})",
+                    core.borrow().frame_counter()
+                );
+                script_runtime = Some(runtime);
+            }
+            Err(crate::script::Error::Reported) => return Err(String::new()),
+            Err(crate::script::Error::Message(message)) => return Err(message),
+        }
+    }
+
     let mut presentation = match present_options {
         Some(options) => Some(crate::present::Presentation::new(
             "mgba-pure",
@@ -320,7 +366,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
 
     let mut audio = match audio_request {
         None => None,
-        Some(request) => match crate::audio::Output::start(core.audio_sample_rate(), request) {
+        Some(request) => match crate::audio::Output::start(core.borrow().audio_sample_rate(), request) {
             Ok(output) => Some(output),
             Err(message) if request.required => return Err(format!("audio: {message}")),
             Err(message) => {
@@ -347,7 +393,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         }
         ring.push(Snapshot {
             position: 0,
-            state: core.save_state(),
+            state: core.borrow_mut().save_state(),
             hash: 0,
             keys: 0,
             audio_len: 0,
@@ -376,7 +422,13 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
             let target = position - 1;
             let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
             let hash = ring.get(target).map_or(0, |snapshot| snapshot.hash);
-            gba_rewind_to(&mut core, &renderer, ring, &initial_pixels, target)?;
+            gba_rewind_to(
+                &mut core.borrow_mut(),
+                &renderer,
+                ring,
+                &initial_pixels,
+                target,
+            )?;
             ring.truncate_after(target);
             position = target;
             wav_samples.truncate(audio_len);
@@ -392,17 +444,23 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
 
         let keys = if let Some(presentation) = presentation.as_ref() {
             let keys = presentation.keys();
-            core.set_keys(u32::from(keys));
+            core.borrow_mut().set_keys(u32::from(keys));
             keys
         } else {
             0
         };
-        let before = core.system().map_or(0, GbaSystem::frame_counter);
-        core.run_frame();
-        let after = core
-            .system()
-            .ok_or_else(|| "GBA core has no machine while running".to_owned())?
-            .frame_counter();
+        let before = core.borrow().system().map_or(0, GbaSystem::frame_counter);
+        if let Some(runtime) = script_runtime.as_ref() {
+            runtime.run_frame();
+        } else {
+            core.borrow_mut().run_frame();
+        }
+        let after = {
+            let core = core.borrow();
+            core.system()
+                .ok_or_else(|| "GBA core has no machine while running".to_owned())?
+                .frame_counter()
+        };
         if after == before {
             return Err(format!(
                 "the machine did not advance a frame at frame {executions}"
@@ -410,21 +468,25 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         }
 
         if let Some(cheats) = cheats.as_mut() {
-            cheats.apply(&mut core);
+            cheats.apply(&mut core.borrow_mut());
         }
 
-        if capture_audio && let Some(system) = core.system_mut() {
-            let pending = std::mem::take(&mut system.host_mut().audio_buffer);
-            if let Some(audio) = audio.as_mut() {
-                audio.push(&pending);
-                audio.tick();
-            }
-            if wav.is_some() {
-                wav_samples.extend(pending);
+        if capture_audio {
+            let mut core = core.borrow_mut();
+            if let Some(system) = core.system_mut() {
+                let pending = std::mem::take(&mut system.host_mut().audio_buffer);
+                if let Some(audio) = audio.as_mut() {
+                    audio.push(&pending);
+                    audio.tick();
+                }
+                if wav.is_some() {
+                    wav_samples.extend(pending);
+                }
             }
         }
 
         let hash = {
+            let core = core.borrow();
             let system = core
                 .system()
                 .ok_or_else(|| "GBA core has no machine while running".to_owned())?;
@@ -444,7 +506,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         if let Some(ring) = ring.as_mut() {
             ring.push(Snapshot {
                 position: position + 1,
-                state: core.save_state(),
+                state: core.borrow_mut().save_state(),
                 hash,
                 keys,
                 audio_len: wav_samples.len(),
@@ -476,7 +538,13 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
             ));
         }
         let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
-        gba_rewind_to(&mut core, &renderer, ring, &initial_pixels, target)?;
+        gba_rewind_to(
+            &mut core.borrow_mut(),
+            &renderer,
+            ring,
+            &initial_pixels,
+            target,
+        )?;
         position = target;
         wav_samples.truncate(audio_len);
         frame_hashes.truncate(target as usize);
@@ -491,27 +559,35 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         summary = crate::rewind::summary(&frame_hashes);
     }
 
-    let system = core
-        .system()
-        .ok_or_else(|| "GBA core has no machine at the end of the run".to_owned())?;
-    let state = system.host().cpu.state;
-    let pc = state.regs.gprs[ARM_PC] as u32;
-    let mode = match state.execution_mode {
-        CpuMode::Arm => "ARM",
-        CpuMode::Thumb => "THUMB",
+    let (pc, mode, clock, rendered) = {
+        let core = core.borrow();
+        let system = core
+            .system()
+            .ok_or_else(|| "GBA core has no machine at the end of the run".to_owned())?;
+        let state = system.host().cpu.state;
+        let mode = match state.execution_mode {
+            CpuMode::Arm => "ARM",
+            CpuMode::Thumb => "THUMB",
+        };
+        let rendered = system
+            .host()
+            .units
+            .borrow()
+            .video
+            .as_ref()
+            .map_or(0, |video| video.renderer().frames_presented);
+        (
+            state.regs.gprs[ARM_PC] as u32,
+            mode,
+            system.host().clock.global_cycles,
+            rendered,
+        )
     };
-    let rendered = system
-        .host()
-        .units
-        .borrow()
-        .video
-        .as_ref()
-        .map_or(0, |video| video.renderer().frames_presented);
 
     println!("frames: {position}");
     println!("pc: 0x{pc:08X}");
     println!("mode: {mode}");
-    println!("clock: {} cycles", system.host().clock.global_cycles);
+    println!("clock: {clock} cycles");
     println!(
         "cpu: {mode}, {} instructions executed",
         instruction_count.get()
@@ -535,7 +611,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     }
     if let Some(path) = wav {
         let sample_count = wav_samples.len();
-        let sample_rate = core.audio_sample_rate();
+        let sample_rate = core.borrow().audio_sample_rate();
         crate::write_wav(
             path,
             sample_rate,
@@ -545,7 +621,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         println!("wav: {path} ({sample_count} samples, {sample_rate} Hz stereo)");
     }
     if let Some(path) = save_state {
-        let state = core.save_state();
+        let state = core.borrow_mut().save_state();
         if state.is_empty() {
             return Err("cannot save state: the GBA core has no machine".to_owned());
         }

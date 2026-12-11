@@ -28,6 +28,7 @@ gba-memory = { path = "../ports/gba-memory" }
 gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
 minifb = "0.29.1"
+scripting = { path = "../ports/scripting" }
 sm83 = { path = "../ports/sm83" }
 
 [lints.clippy]

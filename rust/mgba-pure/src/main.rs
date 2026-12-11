@@ -26,6 +26,12 @@
 //! frame N after executing `--frames`, restoring the exact captured state, frame hash and pixels.
 //! Both cores capture every frame (see [`rewind`]), which is what makes the restored state
 //! byte-identical to a direct run of N frames.
+//!
+//! `--script PATH` loads and runs a Lua script against the machine before the `--frames` loop.
+//! `print`, `console:log` and `console:warn` write to stdout; `console:error` and Lua syntax or
+//! runtime errors (with source and line) go to stderr, and a script failure exits 1. Frames the
+//! script advances (`emu:runFrame()` or the `emu:frameAdvance(n)` alias) happen first and
+//! `--frames` runs in addition, so the run is always `script frames + --frames` and deterministic.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -37,6 +43,7 @@ mod cheat;
 mod gba;
 mod present;
 mod rewind;
+mod script;
 
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
@@ -401,6 +408,7 @@ struct Args {
     rewind: bool,
     rewind_max: usize,
     rewind_to: Option<u32>,
+    script: Option<String>,
 }
 
 impl Args {
@@ -435,6 +443,7 @@ fn parse_args() -> Result<Args, String> {
     let mut rewind_max = 600usize;
     let mut rewind_max_given = false;
     let mut rewind_to = None;
+    let mut script = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -524,6 +533,12 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| format!("invalid rewind frame: {value}"))?,
                 );
             }
+            "--script" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--script needs a path".to_owned())?;
+                script = Some(value);
+            }
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -566,7 +581,7 @@ fn parse_args() -> Result<Args, String> {
              [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
              [--window [--scale N] [--audio] [--rewind [--rewind-max N]]] \
              [--window-dry-run [--scale N] [--audio-dry-run] [--rewind [--rewind-max N]]] \
-             [--audio-dry-run] [--rewind-to FRAME]"
+             [--audio-dry-run] [--rewind-to FRAME] [--script PATH]"
                 .to_owned()
         })?,
         frames,
@@ -585,6 +600,7 @@ fn parse_args() -> Result<Args, String> {
         rewind,
         rewind_max,
         rewind_to,
+        script,
     })
 }
 
@@ -767,6 +783,7 @@ fn main() -> ExitCode {
                     load: args.load_state.as_deref(),
                 },
                 cheats: &cheat_codes,
+                script: args.script.as_deref(),
                 present: args.window.then_some(present::PresentOptions {
                     scale: args.scale,
                     dry_run: args.window_dry_run,
@@ -875,6 +892,48 @@ fn main() -> ExitCode {
         print!("{}", cheats.report());
     }
 
+    let core = Rc::new(RefCell::new(core));
+    let mut script_runtime = None;
+    if let Some(path) = args.script.as_deref() {
+        let screenshot_handle = renderer_handle.clone();
+        let screenshot: script::Screenshot = Rc::new(move |path| {
+            let Some(path) = path else {
+                return Ok(());
+            };
+            let mut frame = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+            gb_capture_frame(&screenshot_handle, &mut frame)?;
+            write_ppm(path, &frame)
+        });
+        let hook_core = Rc::clone(&core);
+        let hook_handle = renderer_handle.clone();
+        let state_loaded: script::StateLoaded = Rc::new(move |_state| {
+            if let Err(message) = gb_sync_renderer(&hook_core.borrow(), &hook_handle) {
+                eprintln!("mgba-pure: {message}");
+            }
+        });
+        let before = core.borrow().frame_counter();
+        match script::Runtime::start(
+            Rc::clone(&core),
+            path,
+            screenshot,
+            Some(state_loaded),
+            (SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32),
+        ) {
+            Ok(runtime) => {
+                println!(
+                    "script: {path} (frames {before} -> {})",
+                    core.borrow().frame_counter()
+                );
+                script_runtime = Some(runtime);
+            }
+            Err(script::Error::Reported) => return ExitCode::FAILURE,
+            Err(script::Error::Message(message)) => {
+                eprintln!("mgba-pure: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     let mut presentation = if args.window {
         match present::Presentation::new(
             "mgba-pure",
@@ -897,7 +956,7 @@ fn main() -> ExitCode {
 
     let mut audio = match audio_request {
         None => None,
-        Some(request) => match audio::Output::start(core.audio_sample_rate(), request) {
+        Some(request) => match audio::Output::start(core.borrow().audio_sample_rate(), request) {
             Ok(output) => Some(output),
             Err(message) if request.required => {
                 eprintln!("mgba-pure: audio: {message}");
@@ -918,7 +977,7 @@ fn main() -> ExitCode {
         // frame 0 can report its pc and savestate exactly like a `--frames 0` run.
         ring.push(Snapshot {
             position: 0,
-            state: core.save_state(),
+            state: core.borrow_mut().save_state(),
             hash: 0,
             keys: 0,
             audio_len: 0,
@@ -953,9 +1012,13 @@ fn main() -> ExitCode {
             let target = position - 1;
             let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
             let hash = ring.get(target).map_or(0, |snapshot| snapshot.hash);
-            if let Err(message) =
-                gb_rewind_to(&mut core, &renderer_handle, ring, &mut framebuffer, target)
-            {
+            if let Err(message) = gb_rewind_to(
+                &mut core.borrow_mut(),
+                &renderer_handle,
+                ring,
+                &mut framebuffer,
+                target,
+            ) {
                 eprintln!("mgba-pure: {message}");
                 return ExitCode::FAILURE;
             }
@@ -976,16 +1039,22 @@ fn main() -> ExitCode {
 
         let keys = if let Some(presentation) = presentation.as_ref() {
             let keys = presentation.keys() & 0xFF;
-            core.set_keys(u32::from(keys));
+            core.borrow_mut().set_keys(u32::from(keys));
             keys
         } else {
             0
         };
         let before = core
+            .borrow()
             .system()
             .map_or(0, |system| system.frame_counter());
-        core.run_frame();
+        if let Some(runtime) = script_runtime.as_ref() {
+            runtime.run_frame();
+        } else {
+            core.borrow_mut().run_frame();
+        }
         let after = core
+            .borrow()
             .system()
             .map_or(before, |system| system.frame_counter());
         if after == before {
@@ -994,7 +1063,7 @@ fn main() -> ExitCode {
         }
 
         if let Some(cheats) = cheats.as_mut() {
-            cheats.apply(&mut core);
+            cheats.apply(&mut core.borrow_mut());
         }
 
         if let Err(message) = gb_capture_frame(&renderer_handle, &mut framebuffer) {
@@ -1026,18 +1095,21 @@ fn main() -> ExitCode {
             }
         }
 
-        if let Some(mut system) = core.system_mut() {
-            let drained = audio_samples.len();
-            audio_samples.append(&mut system.audio_buffer);
-            if let Some(audio) = audio.as_mut() {
-                audio.push(&audio_samples[drained..]);
-                audio.tick();
+        {
+            let mut core = core.borrow_mut();
+            if let Some(mut system) = core.system_mut() {
+                let drained = audio_samples.len();
+                audio_samples.append(&mut system.audio_buffer);
+                if let Some(audio) = audio.as_mut() {
+                    audio.push(&audio_samples[drained..]);
+                    audio.tick();
+                }
             }
         }
         if let Some(ring) = ring.as_mut() {
             ring.push(Snapshot {
                 position: position + 1,
-                state: core.save_state(),
+                state: core.borrow_mut().save_state(),
                 hash,
                 keys,
                 audio_len: audio_samples.len(),
@@ -1062,9 +1134,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
-        if let Err(message) =
-            gb_rewind_to(&mut core, &renderer_handle, ring, &mut framebuffer, target)
-        {
+        if let Err(message) = gb_rewind_to(
+            &mut core.borrow_mut(),
+            &renderer_handle,
+            ring,
+            &mut framebuffer,
+            target,
+        ) {
             eprintln!("mgba-pure: {message}");
             return ExitCode::FAILURE;
         }
@@ -1083,6 +1159,7 @@ fn main() -> ExitCode {
     }
 
     let pc = core
+        .borrow()
         .system()
         .map_or(0, |system| program_counter(&system.cpu));
     let rendered = stats.borrow();
@@ -1111,7 +1188,7 @@ fn main() -> ExitCode {
         println!("ppm: {path}");
     }
     if let Some(path) = args.wav.as_deref() {
-        let sample_rate = core.audio_sample_rate();
+        let sample_rate = core.borrow().audio_sample_rate();
         let sample_count = audio_samples.len();
         if let Err(message) = write_wav(
             path,
@@ -1127,7 +1204,7 @@ fn main() -> ExitCode {
         println!("wav: {path} ({sample_count} samples, {sample_rate} Hz stereo)");
     }
     if let Some(path) = args.save_state.as_deref() {
-        let state = core.save_state();
+        let state = core.borrow_mut().save_state();
         if state.is_empty() {
             eprintln!("mgba-pure: cannot save state: the core has no machine");
             return ExitCode::FAILURE;
