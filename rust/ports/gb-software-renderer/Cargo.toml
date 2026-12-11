@@ -1,0 +1,23 @@
+[package]
+name = "gb-software-renderer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GB software video renderer and GB cache-set, checked against the C originals"
+
+[lib]
+name = "gb_software_renderer"
+
+[dependencies]
+cache-set = { path = "../cache-set" }
+map-cache = { path = "../map-cache" }
+
+[dev-dependencies]
+png = "0.17"
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
