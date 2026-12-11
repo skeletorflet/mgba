@@ -15,6 +15,7 @@ arm-isa = { path = "../ports/arm-isa" }
 gb-core = { path = "../ports/gb-core" }
 gb-machine = { path = "../ports/gb-machine" }
 gb-serialize = { path = "../ports/gb-serialize" }
+gb-software-renderer = { path = "../ports/gb-software-renderer" }
 gb-video = { path = "../ports/gb-video" }
 gba-bios = { path = "../ports/gba-bios" }
 gba-core = { path = "../ports/gba-core" }

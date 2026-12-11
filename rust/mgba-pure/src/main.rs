@@ -5,11 +5,10 @@
 //! [`gba_core::GbaCore`] with the [`arm_isa::Cpu`]-backed executor in [`gba`]. It never touches
 //! the C core or `mgba-app`.
 //!
-//! The port's `GbCore` installs a renderer whose pixel FIFO is intentionally not modelled (see
-//! `gb_core::renderer`), so the framebuffer is composed here from the machine state the port
-//! exposes after each frame (`GbSystem::{vram, oam, io}` plus `Video::palette`).
-//! The [`Renderer`] implementation below is still the renderer the video unit calls; it records
-//! the draw callbacks so a run can prove the PPU produced scanlines, and `--ppm` writes the
+//! GB/GBC pixels are produced by the ported software renderer (`gb_software_renderer`), installed
+//! as the machine's [`Renderer`]. It is driven live by the video unit: register and palette
+//! writes, VRAM/OAM mirrors, partial scanline ranges (`draw_range`), scanline ends and frame ends,
+//! exactly the callbacks `src/gb/renderers/software.c` receives. `--ppm` writes the renderer's
 //! finished 160x144 framebuffer.
 
 use std::cell::RefCell;
@@ -21,12 +20,9 @@ mod gba;
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
 };
-use gb_machine::{GbSystem, Renderer};
-use gb_video::{
-    GB_REG_LCDC, GB_REG_SCX, GB_REG_SCY, GB_REG_WX, GB_REG_WY, VideoRenderer, lcdc_bg_enable,
-    lcdc_enable, lcdc_obj_enable, lcdc_obj_size, lcdc_tile_data, lcdc_tile_map, lcdc_window,
-    lcdc_window_tile_map,
-};
+use gb_machine::{Renderer, RendererHandle};
+use gb_software_renderer as sw;
+use gb_video::{GbModel as VideoModel, VideoRenderer};
 
 const SCREEN_WIDTH: usize = 160;
 const SCREEN_HEIGHT: usize = 144;
@@ -131,259 +127,121 @@ struct RenderStats {
     frames: u64,
 }
 
-/// The renderer the video unit drives.
-struct HostRenderer {
+/// The renderer the video unit drives: the ported GB software renderer behind the machine seam.
+///
+/// `gb_video` calls it exactly as the C video unit calls `struct GBVideoRenderer`: registers and
+/// palettes as they are written, partial scanline ranges as mode 3 advances, then the scanline and
+/// frame ends. VRAM and OAM are mirrored in by the machine (`Renderer::sync_*`), since the ported
+/// renderer owns the buffers the C struct reaches through pointers.
+struct SoftwareRenderer {
     stats: Rc<RefCell<RenderStats>>,
+    renderer: sw::Renderer<sw::OwnedMemory>,
 }
 
-impl VideoRenderer for HostRenderer {
-    fn draw_range(&mut self, _start_x: i32, _end_x: i32, _y: i32) {
+impl SoftwareRenderer {
+    fn new(model: sw::GbModel, borders: bool, stats: Rc<RefCell<RenderStats>>) -> Self {
+        Self {
+            stats,
+            renderer: sw::Renderer::new(model, borders, sw::OwnedMemory::new()),
+        }
+    }
+}
+
+impl VideoRenderer for SoftwareRenderer {
+    fn init(&mut self, model: VideoModel, borders: bool) {
+        self.renderer.init(sw::GbModel(model.0), borders);
+        // `GBVideoReset` zeroes the machine's VRAM/OAM before initialising the renderer; a
+        // renderer installed over live memory is seeded by `GbSystem::set_renderer` right after
+        // this call, and state load is followed by a full sync as well.
+        let memory = self.renderer.memory_mut();
+        memory.vram.fill(0);
+        memory.oam.fill(0);
+    }
+
+    fn write_video_register(&mut self, address: u16, value: u8) -> u8 {
+        self.renderer.write_video_register(address, value)
+    }
+
+    fn write_sgb_packet(&mut self, data: &[u8]) {
+        self.renderer.write_sgb_packet(data);
+    }
+
+    fn write_vram(&mut self, address: u16) {
+        self.renderer.write_vram(address);
+    }
+
+    fn write_oam(&mut self, oam: u16) {
+        self.renderer.write_oam(oam);
+    }
+
+    fn write_palette(&mut self, index: i32, value: u16) {
+        self.renderer.write_palette(index, value);
+    }
+
+    fn draw_range(&mut self, start_x: i32, end_x: i32, y: i32) {
+        self.renderer.draw_range(start_x, end_x, y);
         self.stats.borrow_mut().draw_ranges += 1;
     }
 
-    fn finish_scanline(&mut self, _y: i32) {
+    fn finish_scanline(&mut self, y: i32) {
+        self.renderer.finish_scanline(y);
         self.stats.borrow_mut().scanlines += 1;
     }
 
     fn finish_frame(&mut self) {
+        self.renderer.finish_frame();
         self.stats.borrow_mut().frames += 1;
     }
+
+    fn enable_sgb_border(&mut self, enable: bool) {
+        self.renderer.enable_sgb_border(enable);
+    }
+
+    fn set_sgb_render_mode(&mut self, mode: i32) {
+        self.renderer.sgb_render_mode = mode;
+    }
 }
 
-impl Renderer for HostRenderer {
+impl Renderer for SoftwareRenderer {
     fn get_pixels(&self) -> (usize, &[u32]) {
-        (0, &[])
+        let (pixels, stride) = self.renderer.get_pixels();
+        (stride, pixels)
+    }
+
+    fn sync_vram(&mut self, offset: usize, value: u8) {
+        if let Some(byte) = self.renderer.memory_mut().vram.get_mut(offset) {
+            *byte = value;
+        }
+    }
+
+    fn sync_oam(&mut self, offset: usize, value: u8) {
+        if let Some(byte) = self.renderer.memory_mut().oam.get_mut(offset) {
+            *byte = value;
+        }
+    }
+
+    fn sync_memory(&mut self, vram: &[u8], oam: &[u8]) {
+        let memory = self.renderer.memory_mut();
+        let vram_len = memory.vram.len().min(vram.len());
+        memory.vram[..vram_len].copy_from_slice(&vram[..vram_len]);
+        let oam_len = memory.oam.len().min(oam.len());
+        memory.oam[..oam_len].copy_from_slice(&oam[..oam_len]);
     }
 }
 
-/// Convert a 15-bit CGB colour (little-endian, `0bBBBBBGGGGGRRRRR`) to RGB888.
-fn rgb5_to_rgb8(color: u16) -> u32 {
-    let expand = |value: u16| {
-        let value = u32::from(value & 0x1F);
-        (value << 3) | (value >> 2)
-    };
-    let red = expand(color);
-    let green = expand(color >> 5);
-    let blue = expand(color >> 10);
-    0xFF00_0000 | (red << 16) | (green << 8) | blue
-}
-
-fn tile_row_offset(tile: u8, row: usize, signed_tiles: bool) -> usize {
-    if signed_tiles {
-        (0x1000_i32 + i32::from(tile as i8) * 16) as usize + row * 2
-    } else {
-        usize::from(tile) * 16 + row * 2
-    }
-}
-
-fn tile_pixel(vram: &[u8; 0x4000], bank: usize, offset: usize, bit: usize) -> u8 {
-    let lo = vram[bank + offset];
-    let hi = vram[bank + offset + 1];
-    let shift = 7 - bit;
-    ((lo >> shift) & 1) | (((hi >> shift) & 1) << 1)
-}
-
-/// Composes the visible 160x144 frame from the machine state after `run_frame`.
-fn render_frame(system: &GbSystem, output: &mut [u32]) {
-    let lcdc = system.io[usize::from(GB_REG_LCDC)];
-    let palette = &system.video.palette;
-    let cgb = system.model.is_cgb();
-
-    if !lcdc_enable(lcdc) {
-        output.fill(rgb5_to_rgb8(palette[0]));
-        return;
-    }
-
-    let scx = i32::from(system.io[usize::from(GB_REG_SCX)]);
-    let scy = i32::from(system.io[usize::from(GB_REG_SCY)]);
-    let wx = i32::from(system.io[usize::from(GB_REG_WX)]) - 7;
-    let wy = i32::from(system.io[usize::from(GB_REG_WY)]);
-    let bg_map = if lcdc_tile_map(lcdc) { 0x1C00 } else { 0x1800 };
-    let window_map = if lcdc_window_tile_map(lcdc) {
-        0x1C00
-    } else {
-        0x1800
-    };
-    let signed_tiles = !lcdc_tile_data(lcdc);
-    let bg_enabled = cgb || lcdc_bg_enable(lcdc);
-    let window_enabled = lcdc_window(lcdc) && bg_enabled && wy < SCREEN_HEIGHT as i32;
-    let sprites_enabled = lcdc_obj_enable(lcdc);
-    let sprite_height = if lcdc_obj_size(lcdc) { 16 } else { 8 };
-    let vram = &system.vram;
-    let oam = &system.oam;
-
-    let mut bg_index = [0u8; SCREEN_WIDTH];
-    let mut bg_palette = [0u8; SCREEN_WIDTH];
-    let mut bg_priority = [false; SCREEN_WIDTH];
-
+/// Crops the renderer's top-left 160x144 screen out of its 256x224 (SGB-sized) buffer.
+fn copy_screen(pixels: &[u32], stride: usize, output: &mut [u32]) {
     for y in 0..SCREEN_HEIGHT {
-        let mut window_start = SCREEN_WIDTH;
-        if window_enabled && y as i32 >= wy {
-            window_start = usize::try_from(wx).unwrap_or(0);
-        }
-
-        for x in 0..SCREEN_WIDTH {
-            let (map, coord_x, coord_y) = if bg_enabled && x >= window_start {
-                (
-                    window_map,
-                    x as i32 - wx,
-                    y as i32 - wy,
-                )
-            } else {
-                (bg_map, x as i32 + scx, y as i32 + scy)
-            };
-
-            let mut index = 0;
-            let mut palette_number = 0;
-            let mut priority = false;
-            if bg_enabled {
-                let pixel_x = coord_x.rem_euclid(256) as usize;
-                let pixel_y = coord_y.rem_euclid(256) as usize;
-                let map_address = map + (pixel_y / 8) * 32 + pixel_x / 8;
-                let tile = vram[map_address];
-                let attributes = if cgb { vram[0x2000 + map_address] } else { 0 };
-                let mut row = pixel_y % 8;
-                if attributes & 0x40 != 0 {
-                    row = 7 - row;
-                }
-                let mut bit = pixel_x % 8;
-                if attributes & 0x20 != 0 {
-                    bit = 7 - bit;
-                }
-                let bank = if cgb && attributes & 0x08 != 0 {
-                    0x2000
-                } else {
-                    0
-                };
-                index = tile_pixel(vram, bank, tile_row_offset(tile, row, signed_tiles), bit);
-                palette_number = attributes & 0x07;
-                priority = cgb && attributes & 0x80 != 0 && lcdc_bg_enable(lcdc);
-            }
-
-            bg_index[x] = index;
-            bg_palette[x] = palette_number;
-            bg_priority[x] = priority;
-
-            let color_index = if cgb {
-                usize::from(palette_number) * 4 + usize::from(index)
-            } else {
-                usize::from(index)
-            };
-            output[y * SCREEN_WIDTH + x] = rgb5_to_rgb8(palette[color_index]);
-        }
-
-        if sprites_enabled {
-            draw_sprites(
-                output,
-                y,
-                vram,
-                oam,
-                palette,
-                cgb,
-                sprite_height,
-                &bg_index,
-                &bg_priority,
-            );
-        }
+        let row = y * stride;
+        let source = &pixels[row..row + SCREEN_WIDTH];
+        output[y * SCREEN_WIDTH..][..SCREEN_WIDTH].copy_from_slice(source);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_sprites(
-    output: &mut [u32],
-    y: usize,
-    vram: &[u8; 0x4000],
-    oam: &[u8; 0xA0],
-    palette: &[u16],
-    cgb: bool,
-    sprite_height: usize,
-    bg_index: &[u8; SCREEN_WIDTH],
-    bg_priority: &[bool; SCREEN_WIDTH],
-) {
-    let mut selected = [0usize; 10];
-    let mut positions = [0i32; 10];
-    let mut count = 0;
-    for sprite in 0..40 {
-        let top = i32::from(oam[sprite * 4]) - 16;
-        if (y as i32) < top || (y as i32) >= top + sprite_height as i32 {
-            continue;
-        }
-        if count == selected.len() {
-            break;
-        }
-        selected[count] = sprite;
-        positions[count] = i32::from(oam[sprite * 4 + 1]) - 8;
-        count += 1;
-    }
-
-    // Selection is OAM order; priority is lower X first, then lower OAM index.
-    // Drawing worst-to-best lets the best sprite land last.
-    for i in 1..count {
-        let mut j = i;
-        while j > 0
-            && (positions[j - 1], selected[j - 1]) < (positions[j], selected[j])
-        {
-            positions.swap(j - 1, j);
-            selected.swap(j - 1, j);
-            j -= 1;
-        }
-    }
-
-    for &sprite in selected[..count].iter().rev() {
-        let top = i32::from(oam[sprite * 4]) - 16;
-        let left = i32::from(oam[sprite * 4 + 1]) - 8;
-        let mut tile = oam[sprite * 4 + 2];
-        let attributes = oam[sprite * 4 + 3];
-        let mut row = y as i32 - top;
-        if attributes & 0x40 != 0 {
-            row = sprite_height as i32 - 1 - row;
-        }
-        let mut tile_row = row as usize;
-        if sprite_height == 16 {
-            tile = (tile & 0xFE).wrapping_add((row as usize / 8) as u8);
-            tile_row %= 8;
-        }
-        let bank = if cgb && attributes & 0x08 != 0 {
-            0x2000
-        } else {
-            0
-        };
-        let offset = tile_row_offset(tile, tile_row, false);
-
-        for x in 0..SCREEN_WIDTH {
-            let local_x = x as i32 - left;
-            if !(0..8).contains(&local_x) {
-                continue;
-            }
-            let bit = if attributes & 0x20 != 0 {
-                local_x as usize
-            } else {
-                7 - local_x as usize
-            };
-            let color = tile_pixel(vram, bank, offset, bit);
-            if color == 0 {
-                continue;
-            }
-            let behind = attributes & 0x80 != 0;
-            if bg_index[x] != 0 && (behind || (cgb && bg_priority[x])) {
-                continue;
-            }
-            let color_index = if cgb {
-                usize::from(attributes & 0x07) * 4 + 32 + usize::from(color)
-            } else if attributes & 0x10 != 0 {
-                36 + usize::from(color)
-            } else {
-                32 + usize::from(color)
-            };
-            output[y * SCREEN_WIDTH + x] = rgb5_to_rgb8(palette[color_index]);
-        }
-    }
-}
-
-/// Writes the composed 160x144 frame as a binary PPM (`P6`).
+/// Writes the 160x144 frame as a binary PPM (`P6`).
 ///
-/// [`rgb5_to_rgb8`] packs colours as `0xAARRGGBB`, so the PPM channels are taken from the low
-/// three bytes in red, green, blue order.
+/// The software renderer packs colours as `0x00BBGGRR` (`mColor` in the 32-bit build), so the PPM
+/// channels are taken from the low three bytes in red, green, blue order.
 fn write_ppm(path: &str, frame: &[u32]) -> Result<(), String> {
     if frame.len() < SCREEN_WIDTH * SCREEN_HEIGHT {
         return Err(format!(
@@ -394,9 +252,9 @@ fn write_ppm(path: &str, frame: &[u32]) -> Result<(), String> {
     let mut data = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 3 + 16);
     data.extend_from_slice(b"P6\n160 144\n255\n");
     for &pixel in &frame[..SCREEN_WIDTH * SCREEN_HEIGHT] {
-        data.push(((pixel >> 16) & 0xFF) as u8);
-        data.push(((pixel >> 8) & 0xFF) as u8);
         data.push((pixel & 0xFF) as u8);
+        data.push(((pixel >> 8) & 0xFF) as u8);
+        data.push(((pixel >> 16) & 0xFF) as u8);
     }
     std::fs::write(path, &data).map_err(|error| format!("cannot write {path}: {error}"))
 }
@@ -511,15 +369,20 @@ fn main() -> ExitCode {
     }
 
     let stats = Rc::new(RefCell::new(RenderStats::default()));
-    {
+    let renderer_handle: RendererHandle = {
         let Some(mut system) = core.system_mut() else {
             eprintln!("mgba-pure: core has no machine after init");
             return ExitCode::FAILURE;
         };
-        system.set_renderer(Box::new(HostRenderer {
-            stats: Rc::clone(&stats),
-        }));
-    }
+        let model = sw::GbModel(system.model.0);
+        let borders = system.video.sgb_borders;
+        system.set_renderer(Box::new(SoftwareRenderer::new(
+            model,
+            borders,
+            Rc::clone(&stats),
+        )));
+        system.renderer_handle()
+    };
     core.set_sync(Some(Box::new(LocalSync)));
     core.set_rumble(Some(Box::new(NullRumble)));
 
@@ -571,12 +434,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let Some(system) = core.system() else {
-            eprintln!("mgba-pure: core has no machine while running");
-            return ExitCode::FAILURE;
-        };
-        render_frame(&system, &mut framebuffer);
-        drop(system);
+        {
+            let guard = renderer_handle.borrow();
+            let Some(renderer) = guard.as_ref() else {
+                eprintln!("mgba-pure: no renderer installed");
+                return ExitCode::FAILURE;
+            };
+            let (stride, pixels) = renderer.get_pixels();
+            if stride == 0 || pixels.len() < stride * SCREEN_HEIGHT {
+                eprintln!("mgba-pure: the renderer produced no framebuffer");
+                return ExitCode::FAILURE;
+            }
+            copy_screen(pixels, stride, &mut framebuffer);
+        }
 
         let hash = hash_frame(&framebuffer);
         for byte in hash.to_le_bytes() {

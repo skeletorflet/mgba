@@ -256,6 +256,7 @@ impl MemoryHost for GbSystem {
         let index = (self.video.vram_current_bank as usize) * GB_SIZE_VRAM_BANK0 + offset;
         if index < self.vram.len() {
             self.vram[index] = value;
+            self.video.renderer_mut().sync_vram(index, value);
         }
     }
 
@@ -266,6 +267,7 @@ impl MemoryHost for GbSystem {
     fn write_vram(&mut self, offset: usize, value: u8) {
         if offset < self.vram.len() {
             self.vram[offset] = value;
+            self.video.renderer_mut().sync_vram(offset, value);
         }
     }
 
@@ -280,6 +282,7 @@ impl MemoryHost for GbSystem {
     fn write_oam(&mut self, offset: usize, value: u8) {
         if offset < self.oam.len() {
             self.oam[offset] = value;
+            self.video.renderer_mut().sync_oam(offset, value);
         }
     }
 

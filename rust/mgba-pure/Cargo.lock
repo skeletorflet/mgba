@@ -25,6 +25,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cache-set"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "map-cache",
+ "mgba-bitmap-cache",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -137,6 +146,15 @@ name = "gb-serialize"
 version = "0.1.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "gb-software-renderer"
+version = "0.1.0"
+dependencies = [
+ "cache-set",
+ "cc",
+ "map-cache",
 ]
 
 [[package]]
@@ -268,6 +286,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "map-cache"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "mgba-bitmap-cache"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "mgba-pure"
 version = "0.1.0"
 dependencies = [
@@ -276,6 +308,7 @@ dependencies = [
  "gb-core",
  "gb-machine",
  "gb-serialize",
+ "gb-software-renderer",
  "gb-video",
  "gba-bios",
  "gba-core",

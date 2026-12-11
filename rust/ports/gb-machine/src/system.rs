@@ -325,11 +325,25 @@ pub trait Rumble {
 }
 
 /// A renderer that can also expose its framebuffer for `mAVStream::postVideoFrame`.
+///
+/// In C the renderer reaches `video.vram` and `video.oam` through raw pointers. Rust cannot alias
+/// them, so a renderer that keeps its own copy (the ported software renderer) is fed the machine's
+/// bytes through [`Renderer::sync_vram`], [`Renderer::sync_oam`] and [`Renderer::sync_memory`].
+/// A renderer that reads no machine memory (`DummyRenderer`) ignores them.
 pub trait Renderer: VideoRenderer {
     /// `renderer->getPixels`.
     fn get_pixels(&self) -> (usize, &[u32]) {
         (0, &[])
     }
+
+    /// A machine VRAM byte changed (absolute offset into both banks, new value).
+    fn sync_vram(&mut self, _offset: usize, _value: u8) {}
+
+    /// A machine OAM byte changed (offset, new value).
+    fn sync_oam(&mut self, _offset: usize, _value: u8) {}
+
+    /// The machine VRAM/OAM was replaced wholesale (`GBVideoReset`, `GBDeserialize`).
+    fn sync_memory(&mut self, _vram: &[u8], _oam: &[u8]) {}
 }
 
 impl Renderer for DummyRenderer {}
@@ -347,6 +361,27 @@ impl RendererProxy {
     #[must_use]
     pub fn new(inner: RendererHandle) -> Self {
         Self { inner }
+    }
+
+    /// Mirrors a machine VRAM write into the installed renderer (`renderer->d.vram`).
+    pub fn sync_vram(&mut self, offset: usize, value: u8) {
+        if let Some(inner) = self.inner.borrow_mut().as_mut() {
+            inner.sync_vram(offset, value);
+        }
+    }
+
+    /// Mirrors a machine OAM write into the installed renderer (`renderer->d.oam`).
+    pub fn sync_oam(&mut self, offset: usize, value: u8) {
+        if let Some(inner) = self.inner.borrow_mut().as_mut() {
+            inner.sync_oam(offset, value);
+        }
+    }
+
+    /// Mirrors a wholesale machine VRAM/OAM replacement into the installed renderer.
+    pub fn sync_memory(&mut self, vram: &[u8], oam: &[u8]) {
+        if let Some(inner) = self.inner.borrow_mut().as_mut() {
+            inner.sync_memory(vram, oam);
+        }
     }
 }
 
@@ -675,6 +710,14 @@ impl GbSystem {
         let borders = self.video.sgb_borders;
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             renderer.init(model, borders);
+            renderer.sync_memory(&self.vram, &self.oam);
+        }
+    }
+
+    /// Mirrors the machine's VRAM/OAM into the installed renderer.
+    pub(crate) fn sync_renderer_memory(&mut self) {
+        if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+            renderer.sync_memory(&self.vram, &self.oam);
         }
     }
 
@@ -811,6 +854,7 @@ impl GbSystem {
         self.video.deschedule_mode();
         self.video.deschedule_frame();
         self.with_video(|video, host| video.reset(host));
+        self.sync_renderer_memory();
         self.timer.deschedule_update();
         self.timer.deschedule_irq();
         self.timer.reset();

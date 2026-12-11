@@ -545,6 +545,7 @@ impl GbSystem {
             sio.schedule_event(self, delay);
             self.sio = sio;
         }
+        self.sync_renderer_memory();
         Ok(())
     }
 }
