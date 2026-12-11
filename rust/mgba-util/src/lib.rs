@@ -14,5 +14,6 @@ pub mod ring_fifo;
 pub mod sha1;
 pub mod string;
 pub mod table;
+pub mod timing;
 pub mod vector;
 pub mod vfs;

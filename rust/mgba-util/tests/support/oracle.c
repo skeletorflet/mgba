@@ -8,6 +8,7 @@
 #include <mgba-util/table.h>
 #include <mgba-util/formatting.h>
 #include <mgba-util/configuration.h>
+#include <mgba/core/timing.h>
 #include <mgba-util/vfs.h>
 
 #include <stdint.h>
@@ -727,4 +728,186 @@ int oracle_config_write(void* config, char* out, size_t capacity, size_t* outlen
 	}
 	vf->close(vf);
 	return ok;
+}
+
+/* mTiming */
+
+struct OracleTimingEventContext {
+	struct OracleTiming* owner;
+	int id;
+};
+
+struct OracleTiming {
+	struct mTiming timing;
+	int32_t relative;
+	int32_t nextEvent;
+	struct mTimingEvent events[32];
+	struct OracleTimingEventContext contexts[32];
+	int logId[1024];
+	int32_t logLate[1024];
+	int logCount;
+};
+
+static void _oracleTimingCallback(struct mTiming* timing, void* context, uint32_t late) {
+	UNUSED(timing);
+	struct OracleTimingEventContext* ctx = context;
+	struct OracleTiming* oracle = ctx->owner;
+	if (oracle->logCount < 1024) {
+		oracle->logId[oracle->logCount] = ctx->id;
+		oracle->logLate[oracle->logCount] = (int32_t) late;
+	}
+	++oracle->logCount;
+}
+
+void* oracle_timing_new(void) {
+	struct OracleTiming* oracle = calloc(1, sizeof(*oracle));
+	mTimingInit(&oracle->timing, &oracle->relative, &oracle->nextEvent);
+	int i;
+	for (i = 0; i < 32; ++i) {
+		oracle->contexts[i].owner = oracle;
+		oracle->contexts[i].id = i;
+		oracle->events[i].context = &oracle->contexts[i];
+		oracle->events[i].callback = _oracleTimingCallback;
+		oracle->events[i].name = "event";
+		oracle->events[i].priority = 0;
+	}
+	return oracle;
+}
+
+void oracle_timing_free(void* context) {
+	free(context);
+}
+
+void oracle_timing_set_priority(void* context, int id, unsigned priority) {
+	struct OracleTiming* oracle = context;
+	oracle->events[id].priority = priority;
+}
+
+void oracle_timing_set_relative(void* context, int32_t relative) {
+	((struct OracleTiming*) context)->relative = relative;
+}
+
+int32_t oracle_timing_relative(void* context) {
+	return ((struct OracleTiming*) context)->relative;
+}
+
+void oracle_timing_schedule(void* context, int id, int32_t when) {
+	struct OracleTiming* oracle = context;
+	mTimingSchedule(&oracle->timing, &oracle->events[id], when);
+}
+
+void oracle_timing_schedule_absolute(void* context, int id, int32_t when) {
+	struct OracleTiming* oracle = context;
+	mTimingScheduleAbsolute(&oracle->timing, &oracle->events[id], when);
+}
+
+void oracle_timing_deschedule(void* context, int id) {
+	struct OracleTiming* oracle = context;
+	mTimingDeschedule(&oracle->timing, &oracle->events[id]);
+}
+
+int oracle_timing_is_scheduled(void* context, int id) {
+	struct OracleTiming* oracle = context;
+	return mTimingIsScheduled(&oracle->timing, &oracle->events[id]);
+}
+
+void oracle_timing_interrupt(void* context) {
+	mTimingInterrupt(&((struct OracleTiming*) context)->timing);
+}
+
+void oracle_timing_clear(void* context) {
+	mTimingClear(&((struct OracleTiming*) context)->timing);
+}
+
+int32_t oracle_timing_tick(void* context, int32_t cycles) {
+	return mTimingTick(&((struct OracleTiming*) context)->timing, cycles);
+}
+
+int32_t oracle_timing_current(void* context) {
+	return mTimingCurrentTime(&((struct OracleTiming*) context)->timing);
+}
+
+uint64_t oracle_timing_global(void* context) {
+	return mTimingGlobalTime(&((struct OracleTiming*) context)->timing);
+}
+
+int32_t oracle_timing_next(void* context) {
+	return mTimingNextEvent(&((struct OracleTiming*) context)->timing);
+}
+
+int32_t oracle_timing_until(void* context, int id) {
+	struct OracleTiming* oracle = context;
+	return mTimingUntil(&oracle->timing, &oracle->events[id]);
+}
+
+int32_t oracle_timing_next_event_value(void* context) {
+	return ((struct OracleTiming*) context)->nextEvent;
+}
+
+uint32_t oracle_timing_master(void* context) {
+	return ((struct OracleTiming*) context)->timing.masterCycles;
+}
+
+int oracle_timing_log_count(void* context) {
+	return ((struct OracleTiming*) context)->logCount;
+}
+
+int oracle_timing_log_id(void* context, int index) {
+	return ((struct OracleTiming*) context)->logId[index];
+}
+
+int32_t oracle_timing_log_late(void* context, int index) {
+	return ((struct OracleTiming*) context)->logLate[index];
+}
+
+void oracle_timing_clear_log(void* context) {
+	((struct OracleTiming*) context)->logCount = 0;
+}
+
+size_t oracle_timing_root_count(void* context) {
+	struct OracleTiming* oracle = context;
+	size_t count = 0;
+	struct mTimingEvent* event;
+	for (event = oracle->timing.root; event; event = event->next) {
+		++count;
+	}
+	return count;
+}
+
+size_t oracle_timing_reroot_count(void* context) {
+	struct OracleTiming* oracle = context;
+	size_t count = 0;
+	struct mTimingEvent* event;
+	for (event = oracle->timing.reroot; event; event = event->next) {
+		++count;
+	}
+	return count;
+}
+
+size_t oracle_timing_dump_root(void* context, int* ids, size_t capacity) {
+	struct OracleTiming* oracle = context;
+	size_t count = 0;
+	struct mTimingEvent* event;
+	for (event = oracle->timing.root; event; event = event->next) {
+		if (count < capacity) {
+			struct OracleTimingEventContext* ctx = event->context;
+			ids[count] = ctx->id;
+		}
+		++count;
+	}
+	return count;
+}
+
+size_t oracle_timing_dump_reroot(void* context, int* ids, size_t capacity) {
+	struct OracleTiming* oracle = context;
+	size_t count = 0;
+	struct mTimingEvent* event;
+	for (event = oracle->timing.reroot; event; event = event->next) {
+		if (count < capacity) {
+			struct OracleTimingEventContext* ctx = event->context;
+			ids[count] = ctx->id;
+		}
+		++count;
+	}
+	return count;
 }

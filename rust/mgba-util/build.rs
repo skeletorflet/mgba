@@ -29,6 +29,7 @@ fn main() {
         "src/util/formatting.c",
         "src/util/configuration.c",
         "src/third-party/inih/ini.c",
+        "src/core/timing.c",
         "src/util/gbk-table.c",
     ];
 

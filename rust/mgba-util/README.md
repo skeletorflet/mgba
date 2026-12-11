@@ -16,6 +16,7 @@ compila en `build.rs` con `cc` (MSVC en Windows) y se enlaza solo en los tests d
 | `vfs` | `vfs-mem.c`, `vfs-fifo.c`, `vfs-fd.c` | `MemoryFile`, `FifoFile`, `DiskFile` con el trait `VFile` | 4000 operaciones por backend contra el C (mem, fifo, fd) |
 | `formatting` | `src/util/formatting.c` | `format_g` (`%.6g` en locale C) | 20.000 floats aleatorios contra `ftostr_u` |
 | `configuration` | `src/util/configuration.c` + inih | `Configuration` (get/set/enumerate, INI read/write) | 1500 ops + lectura/escritura byte a byte contra el C |
+| `timing` | `src/core/timing.c` | `Timing` (schedule/tick/interrupt/reroot, callbacks con `&mut Timing`) | 5000 operaciones aleatorias contra `mTiming` |
 
 ```sh
 cargo test --manifest-path rust/mgba-util/Cargo.toml
