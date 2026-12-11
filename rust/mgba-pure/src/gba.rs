@@ -181,6 +181,8 @@ pub struct RunOptions<'a> {
     pub state: StatePaths<'a>,
     /// Cheat codes to decode and apply every frame.
     pub cheats: &'a [String],
+    /// Live window settings; `None` keeps the headless path.
+    pub present: Option<crate::present::PresentOptions>,
 }
 
 /// Runs a GBA ROM, printing the same style of summary as the Game Boy path.
@@ -202,6 +204,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         wav,
         state: state_paths,
         cheats: cheat_codes,
+        present: present_options,
     } = options;
     let StatePaths {
         save: save_state,
@@ -293,9 +296,22 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         print!("{}", cheats.report());
     }
 
+    let mut presentation = match present_options {
+        Some(options) => Some(crate::present::Presentation::new(
+            "mgba-pure",
+            gba_core::GBA_VIDEO_HORIZONTAL_PIXELS as usize,
+            gba_core::GBA_VIDEO_VERTICAL_PIXELS as usize,
+            options,
+        )?),
+        None => None,
+    };
+
     let mut summary = FNV_OFFSET_BASIS;
     let mut completed = 0u32;
     for frame_number in 0..frames {
+        if let Some(presentation) = presentation.as_ref() {
+            core.set_keys(u32::from(presentation.keys()));
+        }
         let before = core.system().map_or(0, GbaSystem::frame_counter);
         core.run_frame();
         let after = core
@@ -324,6 +340,17 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
             println!("frame {frame_number}: {hash:016x}");
         }
         completed += 1;
+
+        let open = if let Some(presentation) = presentation.as_mut() {
+            let rasterizer = renderer.borrow();
+            let (stride, pixels) = rasterizer.get_pixels();
+            presentation.present(pixels, stride)?
+        } else {
+            true
+        };
+        if !open {
+            break;
+        }
     }
 
     let system = core
@@ -353,6 +380,9 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     );
     println!("summary: {summary:016x}");
     println!("renderer: software, {rendered} frames presented");
+    if let Some(presentation) = &presentation {
+        crate::report_window(presentation);
+    }
     if let Some(path) = ppm {
         let rasterizer = renderer.borrow();
         let (stride, pixels) = rasterizer.get_pixels();

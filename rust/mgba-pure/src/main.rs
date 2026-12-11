@@ -11,6 +11,11 @@
 //! exactly the callbacks `src/gb/renderers/software.c` receives. `--ppm` writes the renderer's
 //! finished 160x144 framebuffer and `--wav` writes the stereo 16-bit PCM the audio unit produced
 //! during the run.
+//!
+//! `--window` presents each frame in a live window (minifb) sized to the native framebuffer times
+//! `--scale`, paced to 60 fps; keyboard input feeds the emulated keys and Esc or closing the
+//! window ends the run. `--window-dry-run` exercises the same presentation path without opening a
+//! window, for headless smoke tests.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -19,6 +24,7 @@ use std::rc::Rc;
 
 mod cheat;
 mod gba;
+mod present;
 
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
@@ -331,6 +337,9 @@ struct Args {
     load_state: Option<String>,
     cheats: Vec<String>,
     cheat_file: Option<String>,
+    window: bool,
+    scale: usize,
+    window_dry_run: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -343,6 +352,10 @@ fn parse_args() -> Result<Args, String> {
     let mut load_state = None;
     let mut cheats = Vec::new();
     let mut cheat_file = None;
+    let mut window = false;
+    let mut scale = 1usize;
+    let mut scale_given = false;
+    let mut window_dry_run = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -390,6 +403,23 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--cheat-file needs a path".to_owned())?;
                 cheat_file = Some(value);
             }
+            "--scale" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--scale needs a value".to_owned())?;
+                scale = value
+                    .parse()
+                    .map_err(|_| format!("invalid window scale: {value}"))?;
+                if scale == 0 {
+                    return Err("window scale must be at least 1".to_owned());
+                }
+                scale_given = true;
+            }
+            "--window" => window = true,
+            "--window-dry-run" => {
+                window = true;
+                window_dry_run = true;
+            }
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -401,10 +431,14 @@ fn parse_args() -> Result<Args, String> {
             }
         }
     }
+    if scale_given && !window {
+        return Err("--scale requires --window".to_owned());
+    }
     Ok(Args {
         rom: rom.ok_or_else(|| {
             "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
-             [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH]"
+             [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
+             [--window [--scale N]] [--window-dry-run [--scale N]]"
                 .to_owned()
         })?,
         frames,
@@ -415,6 +449,9 @@ fn parse_args() -> Result<Args, String> {
         load_state,
         cheats,
         cheat_file,
+        window,
+        scale,
+        window_dry_run,
     })
 }
 
@@ -440,6 +477,17 @@ fn collect_cheats(args: &Args) -> Result<Vec<String>, String> {
         codes.push(line.to_owned());
     }
     Ok(codes)
+}
+
+fn report_window(presentation: &present::Presentation) {
+    if presentation.is_dry_run() {
+        println!(
+            "window: dry run, {} frames presented",
+            presentation.presented()
+        );
+    } else {
+        println!("window: {} frames presented", presentation.presented());
+    }
 }
 
 fn program_counter(cpu: &sm83::CpuState) -> u16 {
@@ -485,6 +533,10 @@ fn main() -> ExitCode {
                     load: args.load_state.as_deref(),
                 },
                 cheats: &cheat_codes,
+                present: args.window.then_some(present::PresentOptions {
+                    scale: args.scale,
+                    dry_run: args.window_dry_run,
+                }),
             },
         );
     }
@@ -597,6 +649,26 @@ fn main() -> ExitCode {
         print!("{}", cheats.report());
     }
 
+    let mut presentation = if args.window {
+        match present::Presentation::new(
+            "mgba-pure",
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            present::PresentOptions {
+                scale: args.scale,
+                dry_run: args.window_dry_run,
+            },
+        ) {
+            Ok(presentation) => Some(presentation),
+            Err(message) => {
+                eprintln!("mgba-pure: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     let mut framebuffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     let mut summary = FNV_OFFSET_BASIS;
     let mut completed = 0u32;
@@ -605,6 +677,9 @@ fn main() -> ExitCode {
     // samples are exactly what the core had queued, preserving `--wav`.
     let mut audio_samples = Vec::new();
     for frame_number in 0..args.frames {
+        if let Some(presentation) = presentation.as_ref() {
+            core.set_keys(u32::from(presentation.keys() & 0xFF));
+        }
         let before = core
             .system()
             .map_or(0, |system| system.frame_counter());
@@ -645,8 +720,22 @@ fn main() -> ExitCode {
         }
         completed += 1;
 
+        let mut keep_running = true;
+        if let Some(presentation) = presentation.as_mut() {
+            match presentation.present(&framebuffer, SCREEN_WIDTH) {
+                Ok(open) => keep_running = open,
+                Err(message) => {
+                    eprintln!("mgba-pure: {message}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+
         if let Some(mut system) = core.system_mut() {
             audio_samples.append(&mut system.audio_buffer);
+        }
+        if !keep_running {
+            break;
         }
     }
 
@@ -661,6 +750,9 @@ fn main() -> ExitCode {
         "renderer: {} frames, {} scanlines, {} draw ranges",
         rendered.frames, rendered.scanlines, rendered.draw_ranges
     );
+    if let Some(presentation) = &presentation {
+        report_window(presentation);
+    }
     if let Some(path) = args.ppm.as_deref() {
         if let Err(message) = write_ppm(path, &framebuffer) {
             eprintln!("mgba-pure: {message}");
