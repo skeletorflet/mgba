@@ -19,6 +19,11 @@ fn main() {
         "src/util/ring-fifo.c",
         "src/util/circle-buffer.c",
         "src/util/audio-buffer.c",
+        "src/util/string.c",
+        "src/util/vector.c",
+        "src/util/hash.c",
+        "src/util/table.c",
+        "src/util/gbk-table.c",
     ];
 
     let mut build = cc::Build::new();

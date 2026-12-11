@@ -3,6 +3,9 @@
 #include <mgba-util/md5.h>
 #include <mgba-util/ring-fifo.h>
 #include <mgba-util/sha1.h>
+#include <mgba-util/string.h>
+#include <mgba-util/vector.h>
+#include <mgba-util/table.h>
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -168,4 +171,364 @@ size_t oracle_audio_dump(void* buffer, int16_t* samples, size_t frames, size_t o
 
 int16_t oracle_audio_peek(void* buffer, unsigned channel, size_t offset) {
 	return mAudioBufferPeek(buffer, channel, offset);
+}
+
+/* src/util/string.c */
+
+static char* _dup0(const uint8_t* data, size_t len) {
+	char* copy = malloc(len + 1);
+	memcpy(copy, data, len);
+	copy[len] = '\0';
+	return copy;
+}
+
+uint32_t oracle_utf8_char(const uint8_t* data, size_t len, size_t* consumed) {
+	const char* cursor = (const char*) data;
+	size_t remaining = len;
+	uint32_t value = utf8Char(&cursor, &remaining);
+	*consumed = (size_t) (cursor - (const char*) data);
+	return value;
+}
+
+uint32_t oracle_utf16_char(const uint16_t* data, size_t units, size_t* consumed_units) {
+	const uint16_t* cursor = data;
+	size_t remaining = units * 2;
+	uint32_t value = utf16Char(&cursor, &remaining);
+	*consumed_units = (size_t) (cursor - data);
+	return value;
+}
+
+size_t oracle_to_utf8(uint32_t unichar, uint8_t* out) {
+	return toUtf8(unichar, (char*) out);
+}
+
+size_t oracle_to_utf16(uint32_t unichar, uint16_t* out) {
+	return toUtf16(unichar, out);
+}
+
+int32_t oracle_utfcmp(const uint16_t* utf16, size_t units, const uint8_t* utf8, size_t len) {
+	return utfcmp(utf16, (const char*) utf8, units * 2, len);
+}
+
+int oracle_utf16to8(const uint16_t* utf16, size_t units, uint8_t* out, size_t cap, size_t* outlen) {
+	char* result = utf16to8(utf16, units * 2);
+	if (!result) {
+		return 0;
+	}
+	size_t len = strlen(result);
+	if (len <= cap) {
+		memcpy(out, result, len);
+		*outlen = len;
+	}
+	free(result);
+	return len <= cap;
+}
+
+int oracle_utf8to16(const uint8_t* utf8, size_t len, uint16_t* out, size_t cap_units, size_t* outunits) {
+	uint16_t* result = utf8to16((const char*) utf8, len);
+	if (!result) {
+		return 0;
+	}
+	size_t units = 0;
+	while (result[units]) {
+		++units;
+	}
+	if (units <= cap_units) {
+		memcpy(out, result, units * 2);
+		*outunits = units;
+	}
+	free(result);
+	return units <= cap_units;
+}
+
+int oracle_latin1_to_utf8(const uint8_t* latin1, size_t len, uint8_t* out, size_t cap, size_t* outlen) {
+	char* result = latin1ToUtf8((const char*) latin1, len);
+	if (!result) {
+		return 0;
+	}
+	size_t out_len = strlen(result);
+	if (out_len <= cap) {
+		memcpy(out, result, out_len);
+		*outlen = out_len;
+	}
+	free(result);
+	return out_len <= cap;
+}
+
+size_t oracle_utf8strlen(const uint8_t* data, size_t len) {
+	char* copy = _dup0(data, len);
+	size_t result = utf8strlen(copy);
+	free(copy);
+	return result;
+}
+
+int oracle_startswith(const uint8_t* string, size_t string_len, const uint8_t* start, size_t start_len) {
+	char* a = _dup0(string, string_len);
+	char* b = _dup0(start, start_len);
+	int result = startswith(a, b);
+	free(a);
+	free(b);
+	return result;
+}
+
+int oracle_endswith(const uint8_t* string, size_t string_len, const uint8_t* end, size_t end_len) {
+	char* a = _dup0(string, string_len);
+	char* b = _dup0(end, end_len);
+	int result = endswith(a, b);
+	free(a);
+	free(b);
+	return result;
+}
+
+int64_t oracle_strnrstr(const uint8_t* haystack, size_t haystack_len, const uint8_t* needle, size_t needle_len, size_t len) {
+	char* a = _dup0(haystack, haystack_len);
+	char* b = _dup0(needle, needle_len);
+	char* result = strnrstr(a, b, len);
+	int64_t offset = result ? (int64_t) (result - a) : -1;
+	free(a);
+	free(b);
+	return offset;
+}
+
+int oracle_parse_quoted(const uint8_t* data, size_t len, size_t parsed_len, uint8_t* out, size_t cap, size_t* outlen) {
+	char* input = _dup0(data, len);
+	char* parsed = calloc(1, parsed_len + 1);
+	ssize_t result = parseQuotedString(input, (ssize_t) len, parsed, (ssize_t) parsed_len);
+	if (result >= 0 && (size_t) result <= cap) {
+		memcpy(out, parsed, (size_t) result);
+		*outlen = (size_t) result;
+	}
+	free(input);
+	free(parsed);
+	return (int) result;
+}
+
+int oracle_wildcard(const uint8_t* search, size_t search_len, const uint8_t* string, size_t string_len) {
+	char* a = _dup0(search, search_len);
+	char* b = _dup0(string, string_len);
+	int result = wildcard(a, b);
+	free(a);
+	free(b);
+	return result;
+}
+
+int oracle_rtrim(const uint8_t* data, size_t len, uint8_t* out, size_t cap, size_t* outlen) {
+	char* copy = _dup0(data, len);
+	rtrim(copy);
+	size_t out_len = strlen(copy);
+	if (out_len <= cap) {
+		memcpy(out, copy, out_len);
+		*outlen = out_len;
+	}
+	free(copy);
+	return out_len <= cap;
+}
+
+int oracle_hex32(const uint8_t* line, size_t len, uint32_t* out, size_t* consumed) {
+	if (len < 8) {
+		return 0;
+	}
+	const char* end = hex32((const char*) line, out);
+	if (!end) {
+		return 0;
+	}
+	*consumed = (size_t) (end - (const char*) line);
+	return 1;
+}
+
+int oracle_hex16(const uint8_t* line, size_t len, uint16_t* out, size_t* consumed) {
+	if (len < 4) {
+		return 0;
+	}
+	const char* end = hex16((const char*) line, out);
+	if (!end) {
+		return 0;
+	}
+	*consumed = (size_t) (end - (const char*) line);
+	return 1;
+}
+
+int oracle_hex4(const uint8_t* line, size_t len, uint8_t* out, size_t* consumed) {
+	if (len < 1) {
+		return 0;
+	}
+	const char* end = hex4((const char*) line, out);
+	if (!end) {
+		return 0;
+	}
+	*consumed = (size_t) (end - (const char*) line);
+	return 1;
+}
+
+/* IntList vector macros */
+
+void* oracle_vint_new(size_t capacity) {
+	struct IntList* vector = malloc(sizeof(*vector));
+	IntListInit(vector, capacity);
+	return vector;
+}
+
+void oracle_vint_free(void* vector) {
+	IntListDeinit(vector);
+	free(vector);
+}
+
+size_t oracle_vint_size(void* vector) {
+	return IntListSize(vector);
+}
+
+void oracle_vint_append(void* vector, int value) {
+	*IntListAppend(vector) = value;
+}
+
+int oracle_vint_resize(void* vector, ssize_t change) {
+	if ((ssize_t) IntListSize(vector) + change < 0) {
+		return 0;
+	}
+	IntListResize(vector, change);
+	return 1;
+}
+
+int oracle_vint_shift(void* vector, size_t location, size_t difference) {
+	if (location >= IntListSize(vector) || location + difference > IntListSize(vector)) {
+		return 0;
+	}
+	IntListShift(vector, location, difference);
+	return 1;
+}
+
+int oracle_vint_unshift(void* vector, size_t location, size_t difference) {
+	if (location >= IntListSize(vector) || location + difference > IntListSize(vector)) {
+		return 0;
+	}
+	IntListUnshift(vector, location, difference);
+	return 1;
+}
+
+void oracle_vint_clear(void* vector) {
+	IntListClear(vector);
+}
+
+int oracle_vint_get(void* vector, size_t location) {
+	return *IntListGetPointer(vector, location);
+}
+
+void oracle_vint_copy(void* dest, void* src) {
+	IntListCopy(dest, src);
+}
+
+size_t oracle_vint_capacity(void* vector) {
+	struct IntList* list = vector;
+	return list->capacity;
+}
+
+/* Table and HashTable */
+
+void* oracle_table_new(size_t initial) {
+	struct Table* table = malloc(sizeof(*table));
+	TableInit(table, initial, NULL);
+	return table;
+}
+
+void oracle_table_free(void* table) {
+	TableDeinit(table);
+	free(table);
+}
+
+size_t oracle_table_size(void* table) {
+	return TableSize(table);
+}
+
+void oracle_table_insert(void* table, uint32_t key, intptr_t value) {
+	TableInsert(table, key, (void*) value);
+}
+
+intptr_t oracle_table_lookup(void* table, uint32_t key) {
+	return (intptr_t) TableLookup(table, key);
+}
+
+void oracle_table_remove(void* table, uint32_t key) {
+	TableRemove(table, key);
+}
+
+void oracle_table_clear(void* table) {
+	TableClear(table);
+}
+
+struct TableDump {
+	uint32_t* keys;
+	intptr_t* values;
+	size_t count;
+	size_t capacity;
+};
+
+static void _table_dump_cb(uint32_t key, void* value, void* user) {
+	struct TableDump* dump = user;
+	if (dump->count < dump->capacity) {
+		dump->keys[dump->count] = key;
+		dump->values[dump->count] = (intptr_t) value;
+	}
+	++dump->count;
+}
+
+size_t oracle_table_dump(void* table, uint32_t* keys, intptr_t* values, size_t capacity) {
+	struct TableDump dump = { keys, values, 0, capacity };
+	TableEnumerate(table, _table_dump_cb, &dump);
+	return dump.count;
+}
+
+void* oracle_hash_new(size_t initial) {
+	struct Table* table = malloc(sizeof(*table));
+	HashTableInit(table, initial, NULL);
+	return table;
+}
+
+void oracle_hash_free(void* table) {
+	HashTableDeinit(table);
+	free(table);
+}
+
+size_t oracle_hash_size(void* table) {
+	return HashTableSize(table);
+}
+
+void oracle_hash_insert(void* table, const void* key, size_t keylen, intptr_t value) {
+	HashTableInsertBinary(table, key, keylen, (void*) value);
+}
+
+intptr_t oracle_hash_lookup(void* table, const void* key, size_t keylen) {
+	return (intptr_t) HashTableLookupBinary(table, key, keylen);
+}
+
+void oracle_hash_remove(void* table, const void* key, size_t keylen) {
+	HashTableRemoveBinary(table, key, keylen);
+}
+
+void oracle_hash_clear(void* table) {
+	HashTableClear(table);
+}
+
+struct HashDump {
+	uint8_t* keys;
+	size_t keyStride;
+	size_t* keyLens;
+	intptr_t* values;
+	size_t count;
+	size_t capacity;
+};
+
+static void _hash_dump_cb(const char* key, size_t keylen, void* value, void* user) {
+	struct HashDump* dump = user;
+	if (dump->count < dump->capacity) {
+		memcpy(dump->keys + dump->count * dump->keyStride, key, keylen);
+		dump->keyLens[dump->count] = keylen;
+		dump->values[dump->count] = (intptr_t) value;
+	}
+	++dump->count;
+}
+
+size_t oracle_hash_dump(void* table, uint8_t* keys, size_t keyStride, size_t* keyLens, intptr_t* values, size_t capacity) {
+	struct HashDump dump = { keys, keyStride, keyLens, values, 0, capacity };
+	HashTableEnumerateBinary(table, _hash_dump_cb, &dump);
+	return dump.count;
 }

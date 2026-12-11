@@ -50,3 +50,57 @@ Decisión:
 Consecuencias:
 - La verificación con estado corre nativa en Windows (`cargo test`), sin WSL.
 - Cada unidad declara en su README qué patrón usa y qué quedó en C.
+
+## ADR-004: Ownership de VFS
+
+Estado: aceptada (2026-12-10)
+
+Contexto: `src/util/vfs.c` y sus backends (`vfs-file`, `vfs-mem`, `vfs-fd`, `vfs-fifo`,
+`vfs-dirent`, `vfs-zip`, `vfs-lzma`) modelan archivos y directorios con `struct VFile`/`VDir`
+llenos de punteros a función, flags `O_*`, offsets `off_t` y resultados por puntero. El core C
+los guarda como `VFile*` durante toda su vida y algunos se comparten (savestates, screenshots).
+
+Decisión:
+
+- La API pública Rust usa traits con ownership:
+  - `trait VFile: Read + Write + Seek` con `len`, `truncate`, `flush` y una operación de mapa
+    explícita donde haga falta.
+  - `trait Vfs` para abrir/crear, `trait VDir` para listar.
+  - Devolver `Box<dyn VFile>`/`Box<dyn VDir>`; la compartición es explícita con
+    `Arc<Mutex<T>>` solo donde el C comparte de verdad.
+- Errores con `std::io::Result`, no códigos `int`; modos con un enum (`Read`, `ReadWrite`,
+  `Create`, ...) en vez de `O_RDONLY|O_CREAT`; seek con `SeekFrom`.
+- Rutas como `&Path`/`OsStr`, no `char*`; la conversión vive en el shim de integración C.
+- El core C sigue con su VFS hasta que `src/core` esté portado. Los módulos nuevos exponen un
+  adaptador `extern "C"` solo en la frontera, nunca punteros crudos en la API Rust.
+- Orden de port: `vfs-mem` → `vfs-fifo` → `vfs-file`/`vfs-fd`/`vfs-dirent` → `zip`/`lzma`
+  (dependencias externas) al final.
+
+Consecuencias:
+
+- Un `VFile` Rust no puede quedar colgando: el dueño es el `Box`/`Arc`, no el llamador.
+- Los consumidores del core se migran de a uno; mientras tanto convive el VFS C.
+- Las funciones que dependen de mmap o de descriptores del sistema se prueban contra el C con
+  un oráculo y un directorio temporal.
+
+## ADR-005: bugs del C que el port corrige
+
+Estado: aceptada (2026-12-10)
+
+Contexto: al comparar los ports contra el C aparecieron comportamientos indefinidos o
+inconsistentes que no se pueden reproducir en Rust seguro:
+
+1. `utf8to16`/`utf16to8` calculan el tamaño del buffer con un solo `realloc` al duplicar; si el
+   total crece más que eso (por ejemplo un código de 1 unidad UTF-16 seguido de uno astral),
+   escriben fuera del buffer.
+2. `TableClear` y `HashTableClear` vacían las listas pero no ponen `table->size = 0`, así que
+   `TableSize` sigue devolviendo el tamaño anterior.
+3. `resize` positivo de los vectores expone memoria sin inicializar (calloc/realloc).
+
+Decisión: el port Rust usa la semántica correcta (crecimiento suficiente, `size = 0` al limpiar,
+slots inicializados). Los tests diferenciales no comparan esos caminos contra el C; los cubren
+con tests propios.
+
+Consecuencias: hay diferencias observables solo donde el C tenía UB o estado inconsistente. Se
+documentan aquí y en el README del crate. Cualquier consumidor que dependiera del bug recibe el
+comportamiento correcto.
