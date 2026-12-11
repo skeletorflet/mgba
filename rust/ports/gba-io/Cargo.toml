@@ -1,0 +1,25 @@
+[package]
+name = "gba-io"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GBA I/O register block, checked against the C original"
+
+[lib]
+name = "gba_io"
+
+[dependencies]
+
+[dev-dependencies]
+gba-audio = { path = "../gba-audio" }
+gba-dma = { path = "../gba-dma" }
+gba-sio = { path = "../gba-sio" }
+gba-timer = { path = "../gba-timer" }
+gba-video = { path = "../gba-video" }
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
