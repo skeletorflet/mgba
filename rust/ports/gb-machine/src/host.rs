@@ -852,6 +852,7 @@ impl IoHost for GbSystem {
         };
         video.process_dots(self, cycles_late);
         self.video = video;
+        self.flush_sgb_drain();
     }
 
     fn video_write_register(&mut self, address: u8, value: u8) -> u8 {
@@ -906,6 +907,9 @@ impl IoHost for GbSystem {
             core::mem::replace(&mut self.video, replacement)
         };
         video.write_sgb_packet(self, data);
+        if video.take_sgb_transfer_pending() {
+            self.sgb_transfer_pending = true;
+        }
         self.video = video;
     }
 
@@ -1132,9 +1136,11 @@ impl gb_overrides::Gb for GbSystem {
     fn reinitialize_renderer(&mut self) {
         let model = model_video(self.model);
         let borders = self.video.sgb_borders;
+        let sgb = &self.video.sgb;
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             renderer.deinit();
             renderer.init(model, borders);
+            renderer.sync_sgb_memory(sgb);
         }
     }
 

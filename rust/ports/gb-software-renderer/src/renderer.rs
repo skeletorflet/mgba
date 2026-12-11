@@ -122,6 +122,7 @@ pub struct Renderer<M: VideoMemory = crate::OwnedMemory> {
     sgb_command_header: u8,
     sgb_borders: bool,
     sgb_border_mask: [u32; 18],
+    sgb_transfer_dirty: bool,
 
     last_highlight_amount: u8,
 
@@ -182,6 +183,7 @@ impl<M: VideoMemory> Renderer<M> {
             sgb_command_header: 0,
             sgb_borders: false,
             sgb_border_mask: [0; 18],
+            sgb_transfer_dirty: false,
             last_highlight_amount: 0,
             disable_bg: false,
             disable_obj: false,
@@ -226,6 +228,7 @@ impl<M: VideoMemory> Renderer<M> {
 
         self.palette = [0; 192];
         self.sgb_border_mask = [0; 18];
+        self.sgb_transfer_dirty = false;
         self.last_highlight_amount = 0;
     }
 
@@ -663,6 +666,7 @@ impl<M: VideoMemory> Renderer<M> {
             return;
         }
         let mut i = 0;
+        let mut wrote = false;
         while i < GB_VIDEO_HORIZONTAL_PIXELS {
             if offset + (i << 1) + 1 >= 0x1000 {
                 break;
@@ -703,8 +707,27 @@ impl<M: VideoMemory> Renderer<M> {
                     self.memory.sgb_attribute_files_mut()[address + 1] = hi;
                 }
             }
+            wrote = true;
             i += 8;
         }
+        self.sgb_transfer_dirty |= wrote;
+    }
+
+    /// Whether an SGB transfer command is still capturing its RAM. The C renderer counts the
+    /// capture frames in `sgbTransfer` and clears `sgbCommandHeader` once the fifth frame ends.
+    #[must_use]
+    pub fn sgb_transfer_active(&self) -> bool {
+        self.sgb_command_header != 0
+            && matches!(
+                self.sgb_command_header >> 3,
+                sgb::PAL_TRN | sgb::CHR_TRN | sgb::PCT_TRN | sgb::ATTR_TRN
+            )
+    }
+
+    /// Reports and clears whether [`finish_scanline`](Self::finish_scanline) wrote SGB RAM since
+    /// the last call, so a machine that mirrors the renderer's buffers can copy only on change.
+    pub fn take_sgb_transfer_dirty(&mut self) -> bool {
+        core::mem::take(&mut self.sgb_transfer_dirty)
     }
 
     /// `finishFrame`.

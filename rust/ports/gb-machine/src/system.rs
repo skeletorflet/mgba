@@ -20,7 +20,9 @@ use gb_memory::{
 };
 use gb_peripherals::sio::Sio;
 use gb_peripherals::timer::{GB_DMG_DIV_PERIOD, Timer};
-use gb_video::{DummyRenderer, GB_VIDEO_TOTAL_LENGTH, GbModel as VideoModel, Video, VideoRenderer};
+use gb_video::{
+    DummyRenderer, GB_VIDEO_TOTAL_LENGTH, GbModel as VideoModel, SgbMemory, Video, VideoRenderer,
+};
 use sm83::{CpuState, ExecutionState, Flags};
 
 use crate::vfs::{File, SeekWhence, read_at};
@@ -329,6 +331,8 @@ pub trait Rumble {
 /// In C the renderer reaches `video.vram` and `video.oam` through raw pointers. Rust cannot alias
 /// them, so a renderer that keeps its own copy (the ported software renderer) is fed the machine's
 /// bytes through [`Renderer::sync_vram`], [`Renderer::sync_oam`] and [`Renderer::sync_memory`].
+/// The SGB blocks take the same route: [`Renderer::sync_sgb_memory`] seeds them at reset, and
+/// [`Renderer::drain_sgb_transfer`] collects what the renderer captured during an SGB transfer.
 /// A renderer that reads no machine memory (`DummyRenderer`) ignores them.
 pub trait Renderer: VideoRenderer {
     /// `renderer->getPixels`.
@@ -344,6 +348,20 @@ pub trait Renderer: VideoRenderer {
 
     /// The machine VRAM/OAM was replaced wholesale (`GBVideoReset`, `GBDeserialize`).
     fn sync_memory(&mut self, _vram: &[u8], _oam: &[u8]) {}
+
+    /// The machine SGB RAM was reset or restored (`GBVideoReset`, `GBDeserialize`).
+    ///
+    /// In C the renderer's `sgbCharRam`/`sgbMapRam`/`sgbPalRam`/`sgbAttributeFiles`/
+    /// `sgbAttributes` pointers are the machine's buffers. Here the renderer owns its copies, so
+    /// a renderer implementing the SGB paths mirrors the machine's blocks here.
+    fn sync_sgb_memory(&mut self, _sgb: &SgbMemory) {}
+
+    /// Copies the SGB RAM the renderer captured during a transfer into the machine's copy and
+    /// reports whether a transfer command is still capturing (`false` once the renderer has
+    /// completed its five-frame transfer cycle).
+    fn drain_sgb_transfer(&mut self, _sgb: &mut SgbMemory) -> bool {
+        false
+    }
 }
 
 impl Renderer for DummyRenderer {}
@@ -382,6 +400,21 @@ impl RendererProxy {
         if let Some(inner) = self.inner.borrow_mut().as_mut() {
             inner.sync_memory(vram, oam);
         }
+    }
+
+    /// Mirrors the machine's SGB RAM into the installed renderer.
+    pub fn sync_sgb_memory(&mut self, sgb: &SgbMemory) {
+        if let Some(inner) = self.inner.borrow_mut().as_mut() {
+            inner.sync_sgb_memory(sgb);
+        }
+    }
+
+    /// Copies the renderer's SGB transfer RAM into the machine's copy.
+    pub fn drain_sgb_transfer(&mut self, sgb: &mut SgbMemory) -> bool {
+        self.inner
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|inner| inner.drain_sgb_transfer(sgb))
     }
 }
 
@@ -540,6 +573,14 @@ pub struct GbSystem {
     /// `gb->sgbIncrement`.
     pub sgb_increment: bool,
 
+    /// A transfer command is in flight: [`Video`] dispatched it and the installed renderer is
+    /// still capturing the transferred RAM.
+    pub sgb_transfer_pending: bool,
+
+    /// A frame ended while the video unit was swapped out of [`GbSystem::video`]; the captured
+    /// SGB RAM is collected once the unit is back in place.
+    pub(crate) sgb_drain_pending: bool,
+
     /// `gb->coreCallbacks`.
     pub core_callbacks: Vec<CoreCallbacks>,
     /// `gb->stream`.
@@ -656,6 +697,8 @@ impl GbSystem {
             sgb_controllers: 0,
             sgb_current_controller: 0,
             sgb_increment: false,
+            sgb_transfer_pending: false,
+            sgb_drain_pending: false,
             core_callbacks: Vec::new(),
             stream: None,
             sync: None,
@@ -711,6 +754,7 @@ impl GbSystem {
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             renderer.init(model, borders);
             renderer.sync_memory(&self.vram, &self.oam);
+            renderer.sync_sgb_memory(&self.video.sgb);
         }
     }
 
@@ -718,6 +762,49 @@ impl GbSystem {
     pub(crate) fn sync_renderer_memory(&mut self) {
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             renderer.sync_memory(&self.vram, &self.oam);
+        }
+    }
+
+    /// Mirrors the machine's SGB RAM into the installed renderer (`GBVideoReset` allocates the C
+    /// renderer's blocks).
+    pub(crate) fn sync_renderer_sgb(&mut self) {
+        if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+            renderer.sync_sgb_memory(&self.video.sgb);
+        }
+    }
+
+    /// `frame_ended` runs while the video unit is swapped out of `self.video`, so the drain is
+    /// deferred until the unit is restored.
+    pub(crate) fn request_sgb_drain(&mut self) {
+        self.sgb_drain_pending = true;
+    }
+
+    /// Collects the deferred SGB transfer RAM, if any.
+    pub(crate) fn flush_sgb_drain(&mut self) {
+        if !self.sgb_drain_pending {
+            return;
+        }
+        self.sgb_drain_pending = false;
+        self.drain_renderer_sgb();
+    }
+
+    /// Collects SGB transfer RAM the renderer captured. Clears the in-flight flag once the
+    /// renderer has completed its five-frame transfer cycle.
+    pub(crate) fn drain_renderer_sgb(&mut self) {
+        if !self.sgb_transfer_pending {
+            return;
+        }
+        let mut sgb = core::mem::take(&mut self.video.sgb);
+        let (active, sgb) = {
+            let mut renderer_ref = self.renderer.borrow_mut();
+            let active = renderer_ref
+                .as_mut()
+                .is_some_and(|renderer| renderer.drain_sgb_transfer(&mut sgb));
+            (active, sgb)
+        };
+        self.video.sgb = sgb;
+        if !active {
+            self.sgb_transfer_pending = false;
         }
     }
 
@@ -816,6 +903,8 @@ impl GbSystem {
         self.sgb_current_controller = 0;
         self.current_sgb_bits = 0;
         self.sgb_increment = false;
+        self.sgb_transfer_pending = false;
+        self.sgb_drain_pending = false;
         self.sgb_packet = [0; 16];
 
         self.timing_clear();
@@ -855,6 +944,7 @@ impl GbSystem {
         self.video.deschedule_frame();
         self.with_video(|video, host| video.reset(host));
         self.sync_renderer_memory();
+        self.sync_renderer_sgb();
         self.timer.deschedule_update();
         self.timer.deschedule_irq();
         self.timer.reset();
@@ -1541,6 +1631,9 @@ impl GbSystem {
 
     /// `GBFrameEnded`.
     pub fn frame_ended(&mut self) {
+        if self.sgb_transfer_pending {
+            self.request_sgb_drain();
+        }
         self.sram_clean(self.video.frame_counter);
         let now = self.current_time();
         if let Some(rumble) = &mut self.rumble {
@@ -1941,6 +2034,7 @@ impl GbSystem {
         let mut video = core::mem::replace(&mut self.video, replacement);
         let result = f(&mut video, self);
         self.video = video;
+        self.flush_sgb_drain();
         result
     }
 

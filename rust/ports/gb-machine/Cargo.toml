@@ -20,6 +20,7 @@ gb-video = { path = "../gb-video" }
 sm83 = { path = "../sm83" }
 
 [dev-dependencies]
+gb-software-renderer = { path = "../gb-software-renderer" }
 
 [build-dependencies]
 cc = "1"

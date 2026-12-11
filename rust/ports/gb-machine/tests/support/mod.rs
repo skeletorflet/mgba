@@ -1,6 +1,8 @@
 //! FFI harness for the C machine oracle.
 
 #![allow(non_camel_case_types)]
+// Each test binary links this harness; not every one uses every oracle entry point.
+#![allow(dead_code)]
 
 use std::ffi::c_void;
 use std::fmt;

@@ -43,7 +43,7 @@ use gb_core::{
 };
 use gb_machine::{Renderer, RendererHandle};
 use gb_software_renderer as sw;
-use gb_video::{GbModel as VideoModel, VideoRenderer};
+use gb_video::{GbModel as VideoModel, SgbMemory, VideoRenderer};
 use rewind::{FNV_OFFSET_BASIS, FNV_PRIME, Ring, Snapshot};
 
 const SCREEN_WIDTH: usize = 160;
@@ -245,6 +245,52 @@ impl Renderer for SoftwareRenderer {
         memory.vram[..vram_len].copy_from_slice(&vram[..vram_len]);
         let oam_len = memory.oam.len().min(oam.len());
         memory.oam[..oam_len].copy_from_slice(&oam[..oam_len]);
+    }
+
+    fn sync_sgb_memory(&mut self, sgb: &SgbMemory) {
+        let memory = self.renderer.memory_mut();
+        copy_sgb_block(&mut memory.sgb_char_ram, sgb.char_ram.as_deref());
+        copy_sgb_block(&mut memory.sgb_map_ram, sgb.map_ram.as_deref());
+        copy_sgb_block(&mut memory.sgb_pal_ram, sgb.pal_ram.as_deref());
+        copy_sgb_block(
+            &mut memory.sgb_attribute_files,
+            sgb.attribute_files.as_deref(),
+        );
+        // `sgbAttributes` is the decoded attribute map, not a transfer target.
+        copy_sgb_block(&mut memory.sgb_attributes, sgb.attributes.as_deref());
+    }
+
+    fn drain_sgb_transfer(&mut self, sgb: &mut SgbMemory) -> bool {
+        let renderer = &mut self.renderer;
+        if renderer.take_sgb_transfer_dirty() {
+            let memory = renderer.memory();
+            store_sgb_block(&mut sgb.char_ram, &memory.sgb_char_ram);
+            store_sgb_block(&mut sgb.map_ram, &memory.sgb_map_ram);
+            store_sgb_block(&mut sgb.pal_ram, &memory.sgb_pal_ram);
+            store_sgb_block(&mut sgb.attribute_files, &memory.sgb_attribute_files);
+            store_sgb_block(&mut sgb.attributes, &memory.sgb_attributes);
+        }
+        renderer.sgb_transfer_active()
+    }
+}
+
+/// Mirrors one machine SGB block into the renderer's buffer, zero-filling a `None` block.
+fn copy_sgb_block(target: &mut [u8], source: Option<&[u8]>) {
+    match source {
+        Some(source) => {
+            let len = target.len().min(source.len());
+            target[..len].copy_from_slice(&source[..len]);
+            target[len..].fill(0);
+        }
+        None => target.fill(0),
+    }
+}
+
+/// Mirrors one renderer SGB buffer back into the machine's block.
+fn store_sgb_block(target: &mut Option<Vec<u8>>, source: &[u8]) {
+    match target {
+        Some(block) if block.len() == source.len() => block.copy_from_slice(source),
+        _ => *target = Some(source.to_vec()),
     }
 }
 
@@ -598,6 +644,7 @@ fn gb_sync_renderer(
         return Err("no renderer installed".to_owned());
     };
     renderer.sync_memory(&system.vram, &system.oam);
+    renderer.sync_sgb_memory(&system.video.sgb);
     Ok(())
 }
 

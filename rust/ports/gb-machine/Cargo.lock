@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "cache-set"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "map-cache",
+ "mgba-bitmap-cache",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -50,6 +59,7 @@ dependencies = [
  "gb-memory",
  "gb-overrides",
  "gb-peripherals",
+ "gb-software-renderer",
  "gb-video",
  "sm83",
 ]
@@ -84,7 +94,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gb-software-renderer"
+version = "0.1.0"
+dependencies = [
+ "cache-set",
+ "cc",
+ "map-cache",
+]
+
+[[package]]
 name = "gb-video"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "map-cache"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "mgba-bitmap-cache"
 version = "0.1.0"
 dependencies = [
  "cc",

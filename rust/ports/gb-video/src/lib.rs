@@ -25,7 +25,9 @@
 //!   only place it appears in `video.c`, and the differential oracle keeps it `NULL`.
 //! - SGB character/map/palette/attribute RAM lives in [`SgbMemory`] instead of the C renderer
 //!   struct, because the renderer seam here is a value. Its reset contents, offsets and command
-//!   handling match `GBVideoReset` and `GBVideoWriteSGBPacket`.
+//!   handling match `GBVideoReset` and `GBVideoWriteSGBPacket`. [`Video::write_sgb_packet`] raises
+//!   [`Video::sgb_transfer_pending`] for transfer commands so the machine can mirror the renderer's
+//!   captured RAM back into [`Video::sgb`]; in C both units share the same buffers.
 //! - Pixel output is only observable where the C renderer is deterministic: the dummy renderer
 //!   draws nothing, so the differential tests compare the exact `drawRange`/`finishScanline`/
 //!   `finishFrame` call stream rather than pixels.
@@ -607,6 +609,13 @@ pub struct Video<R = DummyRenderer> {
     /// `video->sgbBorders`.
     pub sgb_borders: bool,
 
+    /// Set when an SGB transfer command (`PAL_TRN`, `CHR_TRN`, `PCT_TRN` or `ATTR_TRN`) has been
+    /// assembled and handed to the renderer, whose scanlines capture the transferred RAM. The
+    /// machine drains the renderer's copy and clears the flag through
+    /// [`Video::take_sgb_transfer_pending`]. In C the video unit and the renderer share the same
+    /// buffers, so this handshake has no C counterpart.
+    pub sgb_transfer_pending: bool,
+
     /// `video->frameCounter`.
     pub frame_counter: u32,
     /// `video->frameskip`.
@@ -652,6 +661,7 @@ impl<R: VideoRenderer> Video<R> {
             ],
             palette: [0; GB_VIDEO_PALETTE_ENTRIES],
             sgb_borders: true,
+            sgb_transfer_pending: false,
             frame_counter: 0,
             frameskip: 0,
             frameskip_counter: 0,
@@ -674,6 +684,29 @@ impl<R: VideoRenderer> Video<R> {
     /// The renderer.
     pub fn renderer(&self) -> &R {
         &self.renderer
+    }
+
+    /// The SGB character/map/palette/attribute RAM the machine and the renderer mirror.
+    #[must_use]
+    pub fn sgb(&self) -> &SgbMemory {
+        &self.sgb
+    }
+
+    /// The SGB RAM, mutably, for a renderer that captured a transfer.
+    pub fn sgb_mut(&mut self) -> &mut SgbMemory {
+        &mut self.sgb
+    }
+
+    /// Whether an SGB transfer command was dispatched and its captured RAM is still unread.
+    #[must_use]
+    pub fn sgb_transfer_pending(&self) -> bool {
+        self.sgb_transfer_pending
+    }
+
+    /// Consumes the transfer-command flag, exactly as the machine does once it has drained the
+    /// renderer's SGB RAM.
+    pub fn take_sgb_transfer_pending(&mut self) -> bool {
+        core::mem::take(&mut self.sgb_transfer_pending)
     }
 
     /// The installed `modeEvent.callback`.
@@ -838,6 +871,7 @@ impl<R: VideoRenderer> Video<R> {
         } else {
             self.sgb.clear();
         }
+        self.sgb_transfer_pending = false;
 
         self.palette[0..4].copy_from_slice(&self.dmg_palette[0..4]);
         self.palette[8 * 4..8 * 4 + 4].copy_from_slice(&self.dmg_palette[4..8]);
@@ -1351,7 +1385,8 @@ impl<R: VideoRenderer> Video<R> {
                 self.sgb.render_mode = i32::from(self.sgb_packet_buffer[1] & 0x3);
                 self.renderer.set_sgb_render_mode(self.sgb.render_mode);
             }
-            4 | 5 | 6 | 7 | 11 | 12 | 19 | 20 | 21 | 22 => {}
+            11 | 19 | 20 | 21 => self.sgb_transfer_pending = true,
+            4 | 5 | 6 | 7 | 12 | 22 => {}
             _ => return,
         }
         self.renderer.write_sgb_packet(&self.sgb_packet_buffer);
@@ -1510,6 +1545,7 @@ impl<R: VideoRenderer> Video<R> {
 
         self.renderer.deinit();
         self.renderer.init(host.model(), self.sgb_borders);
+        self.sgb_transfer_pending = false;
 
         self.palette = state.palette;
         for (index, &entry) in self.palette.iter().enumerate() {

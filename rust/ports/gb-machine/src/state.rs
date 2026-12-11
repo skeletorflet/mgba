@@ -546,6 +546,9 @@ impl GbSystem {
             self.sio = sio;
         }
         self.sync_renderer_memory();
+        self.sync_renderer_sgb();
+        self.sgb_transfer_pending = false;
+        self.sgb_drain_pending = false;
         Ok(())
     }
 }
