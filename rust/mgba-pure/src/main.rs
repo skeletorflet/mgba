@@ -394,12 +394,14 @@ struct Args {
     rom: String,
     frames: u32,
     hashes: bool,
+    ppm: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut rom = None;
     let mut frames = 60u32;
     let mut hashes = false;
+    let mut ppm = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -410,6 +412,12 @@ fn parse_args() -> Result<Args, String> {
                 frames = value
                     .parse()
                     .map_err(|_| format!("invalid frame count: {value}"))?;
+            }
+            "--ppm" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--ppm needs a path".to_owned())?;
+                ppm = Some(value);
             }
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
@@ -423,9 +431,12 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        rom: rom.ok_or_else(|| "usage: mgba-pure <rom> [--frames N] [--hash]".to_owned())?,
+        rom: rom.ok_or_else(|| {
+            "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH]".to_owned()
+        })?,
         frames,
         hashes,
+        ppm,
     })
 }
 
@@ -452,7 +463,18 @@ fn main() -> ExitCode {
     let rom_len = rom.len();
 
     if gba::is_gba_rom(&rom) {
-        return gba::run(&args.rom, rom, args.frames, args.hashes);
+        return gba::run(
+            &args.rom,
+            rom,
+            args.frames,
+            args.hashes,
+            args.ppm.as_deref(),
+        );
+    }
+
+    if args.ppm.is_some() {
+        eprintln!("mgba-pure: --ppm is only supported for Game Boy Advance ROMs");
+        return ExitCode::FAILURE;
     }
 
     let mut core = GbCore::with_platform(Box::new(MemoryPlatform));

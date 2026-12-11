@@ -19,6 +19,7 @@ gb-video = { path = "../ports/gb-video" }
 gba-bios = { path = "../ports/gba-bios" }
 gba-core = { path = "../ports/gba-core" }
 gba-memory = { path = "../ports/gba-memory" }
+gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
 sm83 = { path = "../ports/sm83" }
 

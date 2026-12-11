@@ -6,11 +6,11 @@
 //! [`gba_core::CpuExecutor`]; [`GbaExecutor`] implements that seam with [`arm_isa::Cpu`] over the
 //! board's bus, and services the SWIs with the ported HLE BIOS layer ([`gba_bios::Bios`]).
 //!
-//! The port does not include a software scanline renderer, so a frame is captured as the
-//! deterministic hash of the visible state (palette RAM, VRAM, OAM and the display/blend
-//! registers) after each [`gba_core::GbaCore::run_frame`]. The renderer object the video unit
-//! drives ([`gba_core::SoftwareRenderer`]) is read back for its frame counter, proving the PPU
-//! reached it.
+//! Pixels come from the ported rasterizer: [`SoftwareSink`] drives
+//! [`gba_software_renderer::Renderer`] from the video unit's scanline callbacks, sampling the
+//! board's VRAM, palette RAM and OAM through [`gba_core::VideoMemory`]. The frame hash printed by
+//! `--hash` still covers the post-frame machine state, and `--ppm` writes the finished
+//! 240x160 framebuffer.
 
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
@@ -22,8 +22,9 @@ use arm_core::{
 };
 use arm_isa::{ArmMemory, Cpu};
 use gba_bios::{Bios, ExecutionMode as BiosMode, Gba as BiosGba};
-use gba_core::{CoreOptions, GbaCore, GbaSystem, SystemHost, VecFile};
+use gba_core::{CoreOptions, GbaCore, GbaSystem, SystemHost, VecFile, VideoMemory, VideoSink};
 use gba_memory::{LsmDirection as MemoryLsmDirection, MemoryHost as _};
+use gba_software_renderer::{Renderer, RendererHost};
 use gba_video::VideoRenderer as _;
 
 const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
@@ -57,6 +58,93 @@ const REG_IME: usize = 0x208 >> 1;
 /// stopped). A frame's worth of instructions is far below this.
 const MAX_STEPS_PER_RUN_LOOP: u32 = 1 << 20;
 
+/// The video memory the board hands a [`VideoSink`], as the rasterizer's host seam.
+struct VideoMemoryHost<'a, 'b> {
+    memory: &'a VideoMemory<'b>,
+}
+
+impl RendererHost for VideoMemoryHost<'_, '_> {
+    fn vram(&self) -> &[u8] {
+        self.memory.vram
+    }
+
+    fn palette(&self) -> &[u16] {
+        self.memory.palette
+    }
+
+    fn oam(&self) -> &[u16] {
+        self.memory.oam
+    }
+}
+
+/// The ported rasterizer, driven by the video unit's scanline callbacks.
+///
+/// The renderer is shared (`Rc<RefCell<_>>`) so the runner can read the finished framebuffer
+/// after the frame loop; [`RendererHost`] needs the palette and OAM as halfwords, which is what
+/// [`gba_core::VideoMemory`] exposes.
+struct SoftwareSink {
+    renderer: Rc<RefCell<Renderer>>,
+}
+
+impl VideoSink for SoftwareSink {
+    fn reset(&mut self, memory: &VideoMemory<'_>) {
+        let host = VideoMemoryHost { memory };
+        self.renderer.borrow_mut().reset(&host);
+    }
+
+    fn write_video_register(&mut self, address: u16, value: u16) -> u16 {
+        self.renderer
+            .borrow_mut()
+            .write_video_register(u32::from(address), value)
+    }
+
+    fn draw_scanline(&mut self, memory: &VideoMemory<'_>, y: i32) {
+        let host = VideoMemoryHost { memory };
+        self.renderer.borrow_mut().draw_scanline(&host, y);
+    }
+
+    fn finish_frame(&mut self) {
+        self.renderer.borrow_mut().finish_frame();
+    }
+
+    fn write_vram(&mut self, address: u32) {
+        self.renderer.borrow_mut().write_vram(address);
+    }
+
+    fn write_palette(&mut self, address: u32, value: u16) {
+        self.renderer.borrow_mut().write_palette(address, value);
+    }
+
+    fn write_oam(&mut self, index: u32) {
+        self.renderer.borrow_mut().write_oam(index);
+    }
+}
+
+/// Writes a native 240x160 frame as a binary PPM (`P6`).
+///
+/// The renderer's native colour is `0x00BBGGRR`, so the PPM channels are taken from the low
+/// three bytes in red, green, blue order.
+fn write_ppm(path: &str, stride: usize, pixels: &[u32]) -> Result<(), String> {
+    const WIDTH: usize = gba_core::GBA_VIDEO_HORIZONTAL_PIXELS as usize;
+    const HEIGHT: usize = gba_core::GBA_VIDEO_VERTICAL_PIXELS as usize;
+    if stride < WIDTH || pixels.len() < stride * HEIGHT {
+        return Err(format!(
+            "renderer frame is {} pixels with stride {stride}, expected {WIDTH}x{HEIGHT}",
+            pixels.len()
+        ));
+    }
+    let mut data = Vec::with_capacity(WIDTH * HEIGHT * 3 + 16);
+    data.extend_from_slice(b"P6\n240 160\n255\n");
+    for row in pixels.chunks_exact(stride).take(HEIGHT) {
+        for &pixel in &row[..WIDTH] {
+            data.push((pixel & 0xFF) as u8);
+            data.push(((pixel >> 8) & 0xFF) as u8);
+            data.push(((pixel >> 16) & 0xFF) as u8);
+        }
+    }
+    std::fs::write(path, &data).map_err(|error| format!("cannot write {path}: {error}"))
+}
+
 /// Whether `bytes` is a GBA cartridge (the `GBAIsROM` header check).
 #[must_use]
 pub fn is_gba_rom(bytes: &[u8]) -> bool {
@@ -73,8 +161,8 @@ pub fn is_gba_rom(bytes: &[u8]) -> bool {
 }
 
 /// Runs a GBA ROM, printing the same style of summary as the Game Boy path.
-pub fn run(rom_path: &str, rom: Vec<u8>, frames: u32, hashes: bool) -> ExitCode {
-    match run_inner(rom_path, rom, frames, hashes) {
+pub fn run(rom_path: &str, rom: Vec<u8>, frames: u32, hashes: bool, ppm: Option<&str>) -> ExitCode {
+    match run_inner(rom_path, rom, frames, hashes, ppm) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("mgba-pure: {message}");
@@ -83,7 +171,13 @@ pub fn run(rom_path: &str, rom: Vec<u8>, frames: u32, hashes: bool) -> ExitCode 
     }
 }
 
-fn run_inner(rom_path: &str, rom: Vec<u8>, frames: u32, hashes: bool) -> Result<(), String> {
+fn run_inner(
+    rom_path: &str,
+    rom: Vec<u8>,
+    frames: u32,
+    hashes: bool,
+    ppm: Option<&str>,
+) -> Result<(), String> {
     let rom_len = rom.len();
     let mut core = GbaCore::new();
     core.set_options(CoreOptions {
@@ -96,6 +190,23 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, frames: u32, hashes: bool) -> Result<
     if !core.load_rom(&mut VecFile::new(rom)) {
         return Err(format!("failed to load GBA ROM {rom_path}"));
     }
+
+    let renderer = Rc::new(RefCell::new(Renderer::new()));
+    {
+        let system = core
+            .system_mut()
+            .ok_or_else(|| "GBA core has no machine to install the renderer on".to_owned())?;
+        let host = system.host_mut();
+        let mut units = host.units.borrow_mut();
+        let video = units
+            .video
+            .as_mut()
+            .ok_or_else(|| "GBA machine has no video unit".to_owned())?;
+        video.renderer_mut().set_sink(Box::new(SoftwareSink {
+            renderer: Rc::clone(&renderer),
+        }));
+    }
+
     core.reset();
 
     let instruction_count;
@@ -178,6 +289,12 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, frames: u32, hashes: bool) -> Result<
     );
     println!("summary: {summary:016x}");
     println!("renderer: software, {rendered} frames presented");
+    if let Some(path) = ppm {
+        let rasterizer = renderer.borrow();
+        let (stride, pixels) = rasterizer.get_pixels();
+        write_ppm(path, stride, pixels)?;
+        println!("ppm: {path}");
+    }
     Ok(())
 }
 

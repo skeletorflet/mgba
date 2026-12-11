@@ -247,6 +247,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-software-renderer"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "gba-timer"
 version = "0.1.0"
 dependencies = [
@@ -273,6 +280,7 @@ dependencies = [
  "gba-bios",
  "gba-core",
  "gba-memory",
+ "gba-software-renderer",
  "gba-video",
  "sm83",
 ]

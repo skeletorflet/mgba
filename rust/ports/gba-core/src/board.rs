@@ -22,7 +22,7 @@ use gba_sio::{Sio, SioHost, SioRegister};
 use gba_timer::{TimerHost, TimerRegister, Timers};
 use gba_video::{Video, VideoHost};
 
-use crate::renderer::SoftwareRenderer;
+use crate::renderer::{SoftwareRenderer, VideoMemoryUpdates};
 use crate::util::{crc32, popcount32, to_pow2};
 use crate::vfs::File;
 
@@ -253,6 +253,8 @@ pub struct SystemHost {
     pub vram: Vec<u8>,
     /// `video.oam.raw`.
     pub oam: Vec<u8>,
+    /// Video-memory writes the renderer has not observed yet.
+    pub renderer_updates: VideoMemoryUpdates,
     /// `memory.rom`.
     pub rom: Vec<u8>,
     /// `memory.romSize`.
@@ -357,8 +359,11 @@ impl SystemHost {
     /// Fills a zeroed `struct GBA` with the HLE BIOS and the `GBAMemoryInit` defaults.
     #[must_use]
     pub fn new() -> Self {
+        let renderer_updates = VideoMemoryUpdates::new();
         let units = Units {
-            video: Some(Video::new(SoftwareRenderer::default())),
+            video: Some(Video::new(SoftwareRenderer::with_updates(
+                renderer_updates.clone(),
+            ))),
             audio: Some(Audio::new(gba_audio::GBA_AUDIO_SAMPLES)),
             timers: Some(Timers::new()),
             dma: Some(Dma::new()),
@@ -374,6 +379,7 @@ impl SystemHost {
             pram: vec![0; GBA_SIZE_PALETTE_RAM],
             vram: vec![0; GBA_SIZE_VRAM_BACKING],
             oam: vec![0; GBA_SIZE_OAM],
+            renderer_updates,
             rom: Vec::new(),
             rom_size: 0,
             rom_mask: 0,
@@ -1730,9 +1736,25 @@ impl MemoryHost for SystemHost {
             .as_ref()
             .map_or(i32::MAX, |video| video.next_event_time(self))
     }
-    fn write_vram(&mut self, _address: u32) {}
-    fn write_palette(&mut self, _address: u32, _value: u16) {}
-    fn write_oam(&mut self, _index: u32) {}
+    fn write_vram(&mut self, address: u32) {
+        // The bus notifies once per stored halfword: 8/16-bit stores report the aligned
+        // halfword, while a 32-bit store reports `offset` and `offset + 2`. Copy the whole
+        // halfword so the renderer mirror sees every byte the store wrote.
+        let offset = address as usize & (GBA_SIZE_VRAM_BACKING - 2);
+        let bytes = u16::from_le_bytes([self.vram[offset], self.vram[offset + 1]]).to_le_bytes();
+        self.renderer_updates.record_vram(offset as u32, bytes[0]);
+        self.renderer_updates
+            .record_vram(offset as u32 + 1, bytes[1]);
+    }
+    fn write_palette(&mut self, address: u32, value: u16) {
+        self.renderer_updates
+            .record_palette(address & (GBA_SIZE_PALETTE_RAM as u32 - 2), value);
+    }
+    fn write_oam(&mut self, index: u32) {
+        let offset = ((index as usize) << 1) & (GBA_SIZE_OAM - 1);
+        let value = u16::from_le_bytes([self.oam[offset], self.oam[offset + 1]]);
+        self.renderer_updates.record_oam(index, value);
+    }
 
     fn pc(&self) -> u32 {
         self.cpu.state.regs.gprs[arm_core::ARM_PC] as u32
@@ -2118,19 +2140,29 @@ impl VideoHost for SystemHost {
         self.vram[(address as usize) & (GBA_SIZE_VRAM_BACKING - 1)]
     }
     fn write_vram(&mut self, address: u32, value: u8) {
-        self.vram[(address as usize) & (GBA_SIZE_VRAM_BACKING - 1)] = value;
+        let index = address as usize & (GBA_SIZE_VRAM_BACKING - 1);
+        self.vram[index] = value;
+        self.renderer_updates.record_vram(address, value);
     }
     fn read_pram(&self, address: u32) -> u8 {
         self.pram[(address as usize) & (GBA_SIZE_PALETTE_RAM - 1)]
     }
     fn write_pram(&mut self, address: u32, value: u8) {
-        self.pram[(address as usize) & (GBA_SIZE_PALETTE_RAM - 1)] = value;
+        let address = address & (GBA_SIZE_PALETTE_RAM as u32 - 1);
+        self.pram[address as usize] = value;
+        let pair = address as usize & !1;
+        let value = u16::from_le_bytes([self.pram[pair], self.pram[pair + 1]]);
+        self.renderer_updates.record_palette(pair as u32, value);
     }
     fn read_oam(&self, address: u32) -> u8 {
         self.oam[(address as usize) & (GBA_SIZE_OAM - 1)]
     }
     fn write_oam(&mut self, address: u32, value: u8) {
-        self.oam[(address as usize) & (GBA_SIZE_OAM - 1)] = value;
+        let address = address & (GBA_SIZE_OAM as u32 - 1);
+        self.oam[address as usize] = value;
+        let pair = address as usize & !1;
+        let value = u16::from_le_bytes([self.oam[pair], self.oam[pair + 1]]);
+        self.renderer_updates.record_oam((pair >> 1) as u32, value);
     }
     fn full_bios(&self) -> bool {
         self.bios_loaded

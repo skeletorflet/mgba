@@ -71,7 +71,10 @@ pub use core::{
 };
 pub use gba_overrides::Override;
 pub use patch::{IpsPatch, Patch, UpsPatch};
-pub use renderer::{RendererKind, RendererState, SoftwareRenderer};
+pub use renderer::{
+    MemoryUpdate, RendererKind, RendererState, SoftwareRenderer, VideoMemory, VideoMemoryUpdates,
+    VideoSink,
+};
 pub use state::{GbaStateView, StateError, deserialize_system, serialize_system};
 pub use util::crc32;
 pub use vfs::{File, MemoryFile, Seek, VecFile};
