@@ -1,0 +1,19 @@
+[package]
+name = "arm-isa"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's ARM and Thumb instruction sets (src/arm/isa-arm.c, src/arm/isa-thumb.c)"
+
+[lib]
+name = "arm_isa"
+
+[dependencies]
+arm-core = { path = "../arm-core" }
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
