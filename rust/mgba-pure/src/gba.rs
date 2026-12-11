@@ -158,6 +158,15 @@ pub fn is_gba_rom(bytes: &[u8]) -> bool {
         && (0..7).all(|vector| bytes[4 * vector + 3] == 0xEA && bytes[4 * vector + 2] == 0))
 }
 
+/// The optional savestate files for a run.
+#[derive(Clone, Copy, Default)]
+pub struct StatePaths<'a> {
+    /// Written after the frame loop (`--save-state`).
+    pub save: Option<&'a str>,
+    /// Loaded before running (`--load-state`).
+    pub load: Option<&'a str>,
+}
+
 /// Runs a GBA ROM, printing the same style of summary as the Game Boy path.
 pub fn run(
     rom_path: &str,
@@ -166,8 +175,9 @@ pub fn run(
     hashes: bool,
     ppm: Option<&str>,
     wav: Option<&str>,
+    state: StatePaths<'_>,
 ) -> ExitCode {
-    match run_inner(rom_path, rom, frames, hashes, ppm, wav) {
+    match run_inner(rom_path, rom, frames, hashes, ppm, wav, state) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("mgba-pure: {message}");
@@ -183,7 +193,12 @@ fn run_inner(
     hashes: bool,
     ppm: Option<&str>,
     wav: Option<&str>,
+    state_paths: StatePaths<'_>,
 ) -> Result<(), String> {
+    let StatePaths {
+        save: save_state,
+        load: load_state,
+    } = state_paths;
     let rom_len = rom.len();
     let mut core = GbaCore::new();
     core.set_options(CoreOptions {
@@ -214,6 +229,29 @@ fn run_inner(
     }
 
     core.reset();
+
+    if let Some(path) = load_state {
+        let state = std::fs::read(path)
+            .map_err(|error| format!("cannot read save state {path}: {error}"))?;
+        if state.len() != gba_core::STATE_SIZE {
+            return Err(format!(
+                "invalid save state {path}: expected {} bytes, got {}",
+                gba_core::STATE_SIZE,
+                state.len()
+            ));
+        }
+        if !core.load_state(&state) {
+            return Err(format!("invalid save state {path}"));
+        }
+        // `GbaCore::load_state` restores the video unit before the I/O page, so the video unit
+        // schedules its next event from the pre-load VCOUNT/DISPSTAT. The I/O page is now the
+        // saved one; replaying the restore (all assignments are idempotent) lets the video unit
+        // see those registers, which keeps the frame clock aligned across the load.
+        if !core.load_state(&state) {
+            return Err(format!("invalid save state {path}"));
+        }
+        println!("state: loaded {path} ({} bytes)", state.len());
+    }
 
     let instruction_count;
     {
@@ -312,6 +350,15 @@ fn run_inner(
             samples.iter().map(|sample| (sample.left, sample.right)),
         )?;
         println!("wav: {path} ({sample_count} samples, {sample_rate} Hz stereo)");
+    }
+    if let Some(path) = save_state {
+        let state = core.save_state();
+        if state.is_empty() {
+            return Err("cannot save state: the GBA core has no machine".to_owned());
+        }
+        std::fs::write(path, &state)
+            .map_err(|error| format!("cannot write save state {path}: {error}"))?;
+        println!("state: saved {path} ({} bytes)", state.len());
     }
     Ok(())
 }

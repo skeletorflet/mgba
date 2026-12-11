@@ -326,6 +326,8 @@ struct Args {
     hashes: bool,
     ppm: Option<String>,
     wav: Option<String>,
+    save_state: Option<String>,
+    load_state: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -334,6 +336,8 @@ fn parse_args() -> Result<Args, String> {
     let mut hashes = false;
     let mut ppm = None;
     let mut wav = None;
+    let mut save_state = None;
+    let mut load_state = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -357,6 +361,18 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--wav needs a path".to_owned())?;
                 wav = Some(value);
             }
+            "--save-state" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--save-state needs a path".to_owned())?;
+                save_state = Some(value);
+            }
+            "--load-state" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--load-state needs a path".to_owned())?;
+                load_state = Some(value);
+            }
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -370,12 +386,16 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(Args {
         rom: rom.ok_or_else(|| {
-            "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH]".to_owned()
+            "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
+             [--save-state PATH] [--load-state PATH]"
+                .to_owned()
         })?,
         frames,
         hashes,
         ppm,
         wav,
+        save_state,
+        load_state,
     })
 }
 
@@ -409,6 +429,10 @@ fn main() -> ExitCode {
             args.hashes,
             args.ppm.as_deref(),
             args.wav.as_deref(),
+            gba::StatePaths {
+                save: args.save_state.as_deref(),
+                load: args.load_state.as_deref(),
+            },
         );
     }
 
@@ -452,6 +476,37 @@ fn main() -> ExitCode {
     }
     core.reset();
 
+    if let Some(path) = args.load_state.as_deref() {
+        let state = match std::fs::read(path) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("mgba-pure: cannot read save state {path}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if !core.load_state(&state) {
+            eprintln!(
+                "mgba-pure: invalid save state {path} ({} bytes)",
+                state.len()
+            );
+            return ExitCode::FAILURE;
+        }
+        // The state replaces the machine's VRAM/OAM wholesale, so refill the software
+        // renderer's own copy after the video unit re-initialised it.
+        let Some(system) = core.system() else {
+            eprintln!("mgba-pure: core has no machine after loading a state");
+            return ExitCode::FAILURE;
+        };
+        let mut guard = renderer_handle.borrow_mut();
+        let Some(renderer) = guard.as_mut() else {
+            eprintln!("mgba-pure: no renderer installed");
+            return ExitCode::FAILURE;
+        };
+        renderer.sync_memory(&system.vram, &system.oam);
+        drop(guard);
+        drop(system);
+        println!("state: loaded {path} ({} bytes)", state.len());
+    }
     let (model, title) = {
         let Some(system) = core.system() else {
             eprintln!("mgba-pure: core has no machine after reset");
@@ -481,6 +536,10 @@ fn main() -> ExitCode {
     let mut framebuffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     let mut summary = FNV_OFFSET_BASIS;
     let mut completed = 0u32;
+    // The machine's audio buffer is the frontend hand-off; drain it every frame so it does not
+    // grow without bound (and so a save state stays inside `gb_core::STATE_SIZE`). The collected
+    // samples are exactly what the core had queued, preserving `--wav`.
+    let mut audio_samples = Vec::new();
     for frame_number in 0..args.frames {
         let before = core
             .system()
@@ -517,6 +576,10 @@ fn main() -> ExitCode {
             println!("frame {frame_number}: {hash:016x}");
         }
         completed += 1;
+
+        if let Some(mut system) = core.system_mut() {
+            audio_samples.append(&mut system.audio_buffer);
+        }
     }
 
     let pc = core
@@ -539,18 +602,31 @@ fn main() -> ExitCode {
     }
     if let Some(path) = args.wav.as_deref() {
         let sample_rate = core.audio_sample_rate();
-        let samples = core.audio_buffer();
-        let sample_count = samples.len();
+        let sample_count = audio_samples.len();
         if let Err(message) = write_wav(
             path,
             sample_rate,
             sample_count,
-            samples.iter().map(|sample| (sample.left, sample.right)),
+            audio_samples
+                .iter()
+                .map(|sample| (sample.left, sample.right)),
         ) {
             eprintln!("mgba-pure: {message}");
             return ExitCode::FAILURE;
         }
         println!("wav: {path} ({sample_count} samples, {sample_rate} Hz stereo)");
+    }
+    if let Some(path) = args.save_state.as_deref() {
+        let state = core.save_state();
+        if state.is_empty() {
+            eprintln!("mgba-pure: cannot save state: the core has no machine");
+            return ExitCode::FAILURE;
+        }
+        if let Err(error) = std::fs::write(path, &state) {
+            eprintln!("mgba-pure: cannot write save state {path}: {error}");
+            return ExitCode::FAILURE;
+        }
+        println!("state: saved {path} ({} bytes)", state.len());
     }
 
     ExitCode::SUCCESS
