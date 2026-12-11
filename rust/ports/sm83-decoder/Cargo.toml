@@ -1,0 +1,16 @@
+[package]
+name = "sm83-decoder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's SM83 instruction decoder (src/sm83/decoder.c)"
+
+[lib]
+name = "sm83_decoder"
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
