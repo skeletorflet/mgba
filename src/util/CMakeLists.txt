@@ -5,13 +5,16 @@ set(BASE_SOURCE_FILES
 	crc32.c
 	formatting.c
 	gbk-table.c
-	hash.c
 	md5.c
 	sha1.c
 	string.c
 	table.c
 	vector.c
 	vfs.c)
+
+if(NOT USE_RUST_HASH)
+	list(APPEND BASE_SOURCE_FILES hash.c)
+endif()
 
 set(SOURCE_FILES
 	${BASE_SOURCE_FILES}

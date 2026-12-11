@@ -28,6 +28,10 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=static=mgba");
 
+    let hash_dir = root.join("rust/hash-rs/target/release");
+    println!("cargo:rustc-link-search=native={}", hash_dir.display());
+    println!("cargo:rustc-link-lib=static=hash_rs");
+
     for lib in ["ws2_32", "shlwapi", "user32", "advapi32", "shell32", "ole32"] {
         println!("cargo:rustc-link-lib={lib}");
     }

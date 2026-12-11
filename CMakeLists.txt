@@ -855,6 +855,8 @@ add_subdirectory(src/core)
 add_subdirectory(src/gb)
 add_subdirectory(src/gba)
 add_subdirectory(src/sm83)
+option(USE_RUST_HASH "Use the Rust hash32 port instead of src/util/hash.c" OFF)
+
 add_subdirectory(src/util)
 
 list(APPEND GUI_SRC ${EXTRA_GUI_SRC})
