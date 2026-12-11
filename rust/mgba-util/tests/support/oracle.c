@@ -6,6 +6,8 @@
 #include <mgba-util/string.h>
 #include <mgba-util/vector.h>
 #include <mgba-util/table.h>
+#include <mgba-util/formatting.h>
+#include <mgba-util/configuration.h>
 #include <mgba-util/vfs.h>
 
 #include <stdint.h>
@@ -537,10 +539,22 @@ size_t oracle_hash_dump(void* table, uint8_t* keys, size_t keyStride, size_t* ke
 /* VFS: memory chunk and FIFO */
 
 ssize_t VFileReadline(struct VFile* vf, char* buffer, size_t size) {
-	UNUSED(vf);
-	UNUSED(buffer);
-	UNUSED(size);
-	return -1;
+	if (!size) {
+		return -1;
+	}
+	size_t i = 0;
+	while (i + 1 < size) {
+		char c;
+		if (vf->read(vf, &c, 1) <= 0) {
+			break;
+		}
+		buffer[i++] = c;
+		if (c == '\n') {
+			break;
+		}
+	}
+	buffer[i] = 0;
+	return i ? (ssize_t) i : -1;
 }
 
 void* oracle_vfs_mem_new(const void* data, size_t len) {
@@ -596,4 +610,121 @@ void* oracle_vfs_fifo_file(void* context) {
 
 void* oracle_vfs_fd_create(const char* path) {
 	return VFileOpenFD(path, O_RDWR | O_CREAT | O_TRUNC);
+}
+
+int oracle_ftostr_u(float value, char* out, size_t cap) {
+	return ftostr_u(out, cap, value);
+}
+
+/* Configuration */
+
+void* oracle_config_new(void) {
+	struct Configuration* config = malloc(sizeof(*config));
+	ConfigurationInit(config);
+	return config;
+}
+
+void oracle_config_free(void* config) {
+	ConfigurationDeinit(config);
+	free(config);
+}
+
+void oracle_config_set(void* config, const char* section, const char* key, const char* value) {
+	ConfigurationSetValue(config, section, key, value);
+}
+
+int oracle_config_get(void* config, const char* section, const char* key, char* out, size_t cap) {
+	const char* value = ConfigurationGetValue(config, section, key);
+	if (!value) {
+		return 0;
+	}
+	size_t len = strlen(value);
+	if (len > cap) {
+		len = cap;
+	}
+	memcpy(out, value, len);
+	out[len] = '\0';
+	return 1;
+}
+
+void oracle_config_set_int(void* config, const char* section, const char* key, int value) {
+	ConfigurationSetIntValue(config, section, key, value);
+}
+
+void oracle_config_set_uint(void* config, const char* section, const char* key, unsigned value) {
+	ConfigurationSetUIntValue(config, section, key, value);
+}
+
+void oracle_config_set_float(void* config, const char* section, const char* key, float value) {
+	ConfigurationSetFloatValue(config, section, key, value);
+}
+
+int oracle_config_has_section(void* config, const char* section) {
+	return ConfigurationHasSection(config, section);
+}
+
+void oracle_config_delete_section(void* config, const char* section) {
+	ConfigurationDeleteSection(config, section);
+}
+
+void oracle_config_clear_value(void* config, const char* section, const char* key) {
+	ConfigurationClearValue(config, section, key);
+}
+
+struct ConfigDump {
+	char* out;
+	size_t capacity;
+	size_t length;
+};
+
+static void _config_key_cb(const char* key, const char* value, void* user) {
+	struct ConfigDump* dump = user;
+	size_t keyLen = strlen(key) + 1;
+	size_t valueLen = strlen(value) + 1;
+	if (dump->length + keyLen + valueLen <= dump->capacity) {
+		memcpy(dump->out + dump->length, key, keyLen);
+		memcpy(dump->out + dump->length + keyLen, value, valueLen);
+	}
+	dump->length += keyLen + valueLen;
+}
+
+size_t oracle_config_dump(void* config, const char* section, char* out, size_t capacity) {
+	struct ConfigDump dump = { out, capacity, 0 };
+	ConfigurationEnumerate(config, section, _config_key_cb, &dump);
+	return dump.length;
+}
+
+static void _config_section_cb(const char* section, void* user) {
+	struct ConfigDump* dump = user;
+	size_t len = strlen(section) + 1;
+	if (dump->length + len <= dump->capacity) {
+		memcpy(dump->out + dump->length, section, len);
+	}
+	dump->length += len;
+}
+
+size_t oracle_config_dump_sections(void* config, char* out, size_t capacity) {
+	struct ConfigDump dump = { out, capacity, 0 };
+	ConfigurationEnumerateSections(config, _config_section_cb, &dump);
+	return dump.length;
+}
+
+int oracle_config_read(void* config, const char* text, size_t len) {
+	struct VFile* vf = VFileMemChunk(text, len);
+	bool ok = ConfigurationReadVFile(config, vf);
+	vf->close(vf);
+	return ok;
+}
+
+int oracle_config_write(void* config, char* out, size_t capacity, size_t* outlen) {
+	struct VFile* vf = VFileMemChunk(NULL, 0);
+	bool ok = ConfigurationWriteVFile(config, vf);
+	ssize_t size = vf->size(vf);
+	*outlen = 0;
+	if (ok && size >= 0 && (size_t) size <= capacity) {
+		vf->seek(vf, 0, SEEK_SET);
+		*outlen = vf->read(vf, out, (size_t) size);
+	}
+	vf->close(vf);
+	return ok;
 }

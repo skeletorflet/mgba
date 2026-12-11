@@ -6,7 +6,9 @@
 
 pub mod audio_buffer;
 pub mod circle_buffer;
+pub mod configuration;
 pub mod disk;
+pub mod formatting;
 pub mod md5;
 pub mod ring_fifo;
 pub mod sha1;

@@ -26,15 +26,17 @@ fn main() {
         "src/util/vfs/vfs-mem.c",
         "src/util/vfs/vfs-fifo.c",
         "src/util/vfs/vfs-fd.c",
+        "src/util/formatting.c",
+        "src/util/configuration.c",
+        "src/third-party/inih/ini.c",
         "src/util/gbk-table.c",
     ];
 
     let mut build = cc::Build::new();
     build
         .include(&include)
+        .include(root.join("src"))
         .define("ENABLE_VFS_FD", None)
-        .define("ENABLE_VFS", None)
-        .define("ENABLE_DIRECTORIES", None)
         .file(manifest.join("tests/support/oracle.c"))
         .warnings(false);
     for source in sources {

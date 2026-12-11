@@ -13,7 +13,7 @@ Decisiones de arquitectura en [`rust/DECISIONS.md`](rust/DECISIONS.md).
 | Fork | `skeletorflet/mgba`, upstream `mgba-emu/mgba` |
 | Análisis `rust-anything analyze --lang c --whole-app` | `PLAN.md`: 383 unidades |
 | Módulos C verificados con `rust-anything gate` | `src/util/crc32.c` (205 casos), `src/util/hash.c` (213 casos) |
-| `mgba-util` (Rust idiomático, verificado contra C) | `md5`, `sha1`, buffers, `string`, `vector`, `table`/`HashTable`, `vfs` mem/fifo/fd — 29 tests diferenciales en verde |
+| `mgba-util` (Rust idiomático, verificado contra C) | `md5`, `sha1`, buffers, `string`, `vector`, `table`/`HashTable`, `vfs` mem/fifo/fd, `formatting`, `configuration` — 34 tests diferenciales en verde |
 | Build Windows | DLLs de los crates C-ABI; `cargo test` de `mgba-util` con MSVC |
 | **Primer build de la app** | `mgba-app`: ventana Rust, input, audio y frame loop; core C por ahora. Corre GBA, GB y GBC (ROMs de `cinema/`) |
 | Toolchain de verificación C | WSL Ubuntu + Rust 1.100 + `zig cc` + `rust-anything` 5.3.1 |
@@ -77,7 +77,7 @@ las fases siguientes sustituyen el shim por los módulos portados.
 
 | Fase | Módulos | Líneas C aprox. | Riesgo |
 | --- | --- | ---: | --- |
-| 0 | `src/util/`: crc32, hash, md5, sha1, buffers, string, vector, table, vfs mem/fifo/fd (hechos); vfs dirent/file/zip (pendiente) | 17.5k | medio: punteros, ownership |
+| 0 | `src/util/`: crc32, hash, md5, sha1, buffers, string, vector, table, vfs mem/fifo/fd, formatting, configuration (hechos); vfs dirent/file/zip (pendiente) | 17.5k | medio: punteros, ownership |
 | 1 | `src/core/`: core, config, log, input, bitmap, directories | 9.3k | alto: estado global y callbacks |
 | 2 | `src/gba/`: io, memory, dma, timer, video, audio, cart/, serialize | 24.2k | alto: ciclos y precisión |
 | 3 | `src/arm/`: CPU ARM7TDMI, decoder-*, isa-* | 3.9k | muy alto: timing, flags, JIT |

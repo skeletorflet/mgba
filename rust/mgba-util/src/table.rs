@@ -195,6 +195,16 @@ impl<V> HashTable<V> {
             })
     }
 
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
+        let hash = hash32(key, self.seed);
+        let bucket = self.bucket(hash);
+        self.buckets[bucket]
+            .iter_mut()
+            .find_map(|(stored_hash, stored_key, value)| {
+                (*stored_hash == hash && stored_key.as_ref() == key).then_some(value)
+            })
+    }
+
     pub fn insert(&mut self, key: &[u8], value: V) {
         let mut hash = hash32(key, self.seed);
         if self.size >= self.buckets.len() * REBALANCE_THRESHOLD {

@@ -14,6 +14,8 @@ compila en `build.rs` con `cc` (MSVC en Windows) y se enlaza solo en los tests d
 | `vector` | `src/util/vector.c` | `Vector<T>` con append/resize/shift/unshift/copy | 4000 operaciones aleatorias contra `IntList` |
 | `table` | `src/util/table.c` | `Table<V>` (u32) y `HashTable<V>` (bytes) | 3000 operaciones por tabla, incluido orden de iteración |
 | `vfs` | `vfs-mem.c`, `vfs-fifo.c`, `vfs-fd.c` | `MemoryFile`, `FifoFile`, `DiskFile` con el trait `VFile` | 4000 operaciones por backend contra el C (mem, fifo, fd) |
+| `formatting` | `src/util/formatting.c` | `format_g` (`%.6g` en locale C) | 20.000 floats aleatorios contra `ftostr_u` |
+| `configuration` | `src/util/configuration.c` + inih | `Configuration` (get/set/enumerate, INI read/write) | 1500 ops + lectura/escritura byte a byte contra el C |
 
 ```sh
 cargo test --manifest-path rust/mgba-util/Cargo.toml
