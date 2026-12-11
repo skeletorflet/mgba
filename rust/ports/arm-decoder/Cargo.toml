@@ -1,0 +1,16 @@
+[package]
+name = "arm-decoder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's ARM and Thumb instruction decoder, checked against the C original"
+
+[lib]
+name = "arm_decoder"
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
