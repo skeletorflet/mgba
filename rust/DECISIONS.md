@@ -9,15 +9,15 @@ Rust para Windows; mantener Qt obliga a un límite C++/Rust permanente, a compar
 FFI y a dos toolchains.
 
 Decisión: el producto final usa un frontend Rust: `winit` para ventana e input, `wgpu` para el
-framebuffer (escalado y shaders), `cpal` para audio, `egui` para menús/configuración/debugger y
-`rfd` para diálogos. Qt no se enlaza en el binario final; durante el desarrollo se usa la app Qt
-original solo como oráculo de comportamiento.
+framebuffer (escalado y shaders; el primer build usa `softbuffer` por simplicidad), `cpal` para
+audio, `egui` para menús/configuración/debugger y `rfd` para diálogos. Qt no se enlaza en el
+binario final; durante el desarrollo se usa la app Qt original solo como oráculo de comportamiento.
 
 Consecuencias:
 - Un solo lenguaje y toolchain; el mismo core puede compilar para otras plataformas después.
 - Hay que reescribir la funcionalidad de UI (menús, ajustes, estados, cheats, debugger, rewind).
-- El frontend no se empieza hasta que el core entregue framebuffer y audio; antes no hay nada
-  que mostrar.
+- El bootstrap (`rust/mgba-app`) ya compila con el core C detrás del shim: permite probar la
+  ventana, el input, el audio y el frame loop desde ahora mientras el core se porta.
 - `src/platform/windows` (209 líneas) se sustituye por el frontend Rust.
 
 ## ADR-002: Alcance GBA + GB + GBC

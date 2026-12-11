@@ -15,6 +15,7 @@ Decisiones de arquitectura en [`rust/DECISIONS.md`](rust/DECISIONS.md).
 | Módulos C verificados con `rust-anything gate` | `src/util/crc32.c` (205 casos), `src/util/hash.c` (213 casos) |
 | `mgba-util` (Rust idiomático, verificado contra C) | `md5`, `sha1` — 4 tests diferenciales en verde |
 | Build Windows | DLLs de los crates C-ABI; `cargo test` de `mgba-util` con MSVC |
+| **Primer build de la app** | `mgba-app`: ventana Rust, input, audio y frame loop; core C por ahora. Corre GBA, GB y GBC (ROMs de `cinema/`) |
 | Toolchain de verificación C | WSL Ubuntu + Rust 1.100 + `zig cc` + `rust-anything` 5.3.1 |
 
 Tamaño real del objetivo (sin `src/third-party`):
@@ -35,8 +36,8 @@ que lo hace viable.
 2. **API Rust idiomática cuando hay estado.** `md5`/`sha1` usan structs con ownership
    (`Md5::new/update/finalize`) en vez de punteros a contexto. Se verifican con tests
    diferenciales que compilan el C original como oráculo (`cc` + `build.rs`).
-3. **Frontend nativo Rust, no Qt.** Stack: `winit` (ventana/input), `wgpu` (framebuffer,
-   escalado y shaders), `cpal` (audio), `egui` (menús/config/debugger) y `rfd` (diálogos). Qt se
+3. **Frontend nativo Rust, no Qt.** Stack: `winit` (ventana/input), `softbuffer` (framebuffer,
+   escalado; `wgpu` llegará para shaders), `cpal` (audio), `egui` (menús/config/debugger) y `rfd` (diálogos). Qt se
    queda solo como oráculo de comportamiento hasta la paridad; no se enlaza en el producto final.
    Motivo: un solo toolchain, sin FFI C++ ni ownership compartido con Qt, y el mismo core sirve
    para Windows y (más adelante) otras plataformas.
@@ -45,6 +46,32 @@ que lo hace viable.
 5. **Una unidad, una prueba.** Cambios planos: `rust-anything record → diff → gate` (200+ casos,
    `fmt`, `clippy -D warnings`, tests, sin `unsafe` en `port.rs`). Cambios con estado: tests
    diferenciales `cargo test` contra el C compilado. Sin una de las dos, la unidad no está portada.
+
+## Primer build (probarlo)
+
+`rust/mgba-app` es una app nativa Rust: `winit` (ventana/input), `softbuffer` (framebuffer
+escalado) y `cpal` (audio). El core emulado sigue siendo el C de mGBA durante la migración;
+`rust/mgba-app/src/shim.c` es la única frontera C que llama la app.
+
+```powershell
+pwsh -File rust/tools/build-core.ps1                  # build-win/Release/mgba.lib
+cargo build --release --manifest-path rust/mgba-app/Cargo.toml
+rust/mgba-app/target/release/mgba-app.exe <rom.gba|rom.gb|rom.gbc>
+```
+
+Controles: `Z`=A, `X`=B, `Backspace`=Select, `Enter`=Start, flechas=D-pad, `A`=L, `S`=R,
+`Esc`=salir. Probado con los ROMs de prueba del repo:
+
+| ROM | Resultado |
+| --- | --- |
+| `cinema/gba/blend/disabled-bg-semitrans-blend/test.gba` | renderiza, frame loop estable |
+| `cinema/gb/acid/dmg-acid2/test.gb` | renderiza |
+| `cinema/gb/acid/cgb-acid2/test.gbc` | renderiza |
+| cierre de ventana | el proceso termina sin crash |
+
+Límites de este build: core C (todavía no es un emulador Rust), audio con remuestreo lineal,
+sin menús/savestates/cheats. La app existe para que el frontend y el core se prueben desde ya;
+las fases siguientes sustituyen el shim por los módulos portados.
 
 ## Orden de port (por dependencia, no por tamaño)
 
@@ -56,7 +83,7 @@ que lo hace viable.
 | 3 | `src/arm/`: CPU ARM7TDMI, decoder-*, isa-* | 3.9k | muy alto: timing, flags, JIT |
 | 4 | `src/gb/` + `src/sm83/`: GB/GBC completo | 18.0k | alto |
 | 5 | `src/debugger/`, `src/feature/` | 11.7k | medio |
-| 6 | Frontend `mgba-app`: winit + wgpu + cpal + egui | — | alto: 38.8k de Qt a reescribir |
+| 6 | Frontend `mgba-app`: winit + softbuffer + cpal + egui (wgpu para shaders) | — | alto: 38.8k de Qt a reescribir |
 
 Las funciones que reciben `struct` opacos o punteros con ownership (p. ej. `fileCrc32(struct
 VFile*)`) no entran por el bridge C; se portan con API Rust propia y tests diferenciales, o se
