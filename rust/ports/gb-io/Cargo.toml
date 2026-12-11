@@ -1,0 +1,23 @@
+[package]
+name = "gb-io"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GB I/O register block, checked against the C original"
+
+[lib]
+name = "gb_io"
+
+[dependencies]
+
+[dev-dependencies]
+gb-audio = { path = "../gb-audio" }
+gb-video = { path = "../gb-video" }
+gb-peripherals = { path = "../gb-peripherals" }
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
