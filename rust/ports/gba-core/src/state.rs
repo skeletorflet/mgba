@@ -419,16 +419,18 @@ impl RestoreTarget for GbaSystem {
 
     fn invalidate_active_region(&mut self) {
         // `memory.activeRegion = -1`; the ported bus selects a region on the next access, and
-        // `select_active_region` below establishes the saved one.
-        self.host_mut().active_mask = 0;
+        // `set_active_region` below establishes the saved one.
+        let host = self.host_mut();
+        host.active_mask = 0;
+        host.active_region = -1;
     }
 
     fn set_active_region(&mut self, pc: u32) {
-        self.memory_mut().select_active_region(pc);
+        let _ = self.bus().set_active_region(pc);
     }
 
     fn set_bios_prefetch(&mut self, value: u32) {
-        let _ = value;
+        self.memory_mut().set_bios_prefetch(value);
     }
 
     fn set_last_prefetched_pc(&mut self, value: u32) {

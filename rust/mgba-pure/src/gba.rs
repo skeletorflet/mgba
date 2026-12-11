@@ -30,9 +30,6 @@ use gba_video::VideoRenderer as _;
 const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
 
-/// `GBA_SIZE_BIOS`.
-const GBA_BIOS_SIZE: u32 = 0x4000;
-
 /// `REG_DISPCNT >> 1`.
 const REG_DISPCNT: usize = 0x000 >> 1;
 /// `REG_DISPSTAT >> 1`.
@@ -329,16 +326,14 @@ fn hash_visible_state(host: &SystemHost) -> u64 {
 ///
 /// The C core receives the machine as `cpu->master`; this struct keeps the same pointer while a
 /// CPU step runs. The pointer is installed by [`GbaExecutor`] around the step and cleared
-/// afterwards.
+/// afterwards. Every callback forwards to [`gba_core::BusMemory`], which resolves the active
+/// region, the ROM geometry, the BIOS prefetch latch and the waitstates against the ported bus,
+/// so no access has to be intercepted here.
 #[derive(Default)]
 struct BoardBridge {
     system: Option<*mut GbaSystem>,
-    region: i32,
-    mask: u32,
-    cycles: [i32; 4],
-    thumb: bool,
-    access_source: ArmAccessSource,
-    bios_prefetch: u32,
+    /// The register mask of an in-flight `loadMultiple`, whose loaded values the bus wrote into
+    /// the board's CPU frame (the executing core owns a separate register file).
     pending_load_mask: Option<u32>,
 }
 
@@ -351,119 +346,37 @@ unsafe fn machine<'a>(ptr: *mut GbaSystem) -> &'a mut GbaSystem {
     unsafe { &mut *ptr }
 }
 
-fn read_word(bytes: &[u8], address: u32) -> u32 {
-    let Some(rest) = bytes.get(address as usize..) else {
-        return 0;
-    };
-    match rest.first_chunk::<4>() {
-        Some(chunk) => u32::from_le_bytes(*chunk),
-        None => 0,
-    }
-}
-
-fn read_half(bytes: &[u8], address: u32) -> u32 {
-    let Some(rest) = bytes.get(address as usize..) else {
-        return 0;
-    };
-    match rest.first_chunk::<2>() {
-        Some(chunk) => u32::from(u16::from_le_bytes(*chunk)),
-        None => 0,
-    }
-}
-
 impl BoardBridge {
     fn with_system<R>(&mut self, f: impl FnOnce(&mut GbaSystem) -> R) -> Option<R> {
         let ptr = self.system?;
         Some(f(unsafe { machine(ptr) }))
     }
 
-    /// Reads a word from the cartridge window, honouring the ROM size the board loaded and
-    /// applying the ARM unaligned rotation the bus performs.
-    fn rom_word(&self, address: u32) -> Option<u32> {
-        let ptr = self.system?;
-        let host = unsafe { (*ptr).host() };
-        let offset = address & (gba_core::GBA_ROM_WINDOW as u32 - 4);
-        ((offset as usize) < host.rom_size)
-            .then(|| read_word(&host.rom, offset).rotate_right((address & 3) << 3))
-    }
-
-    fn rom_half(&self, address: u32) -> Option<u32> {
-        let ptr = self.system?;
-        let host = unsafe { (*ptr).host() };
-        let offset = address & (gba_core::GBA_ROM_WINDOW as u32 - 2);
-        ((offset as usize) < host.rom_size)
-            .then(|| read_half(&host.rom, offset).rotate_right((address & 1) << 3))
-    }
-
-    fn rom_byte(&self, address: u32) -> Option<u32> {
-        let ptr = self.system?;
-        let host = unsafe { (*ptr).host() };
-        let offset = address & (gba_core::GBA_ROM_WINDOW as u32 - 1);
-        ((offset as usize) < host.rom_size)
-            .then(|| host.rom.get(offset as usize).copied().map(u32::from))
-            .flatten()
-    }
-
-    fn write_host_gpr(&mut self, register: usize, value: u32) {
-        if let Some(ptr) = self.system {
-            unsafe {
-                (*ptr).host_mut().cpu.state.regs.gprs[register] = value as i32;
-            }
-        }
-    }
-
     fn load32(&mut self, address: u32, cycles: Option<&mut i32>) -> u32 {
-        if address < GBA_BIOS_SIZE && self.region != 0 {
-            return self.bios_prefetch;
-        }
-        let rom = (8..=12)
-            .contains(&(address >> 24))
-            .then(|| self.rom_word(address))
-            .flatten();
-        let bus = self
-            .with_system(|system| system.memory_mut().load32(address, cycles))
-            .unwrap_or(0);
-        rom.unwrap_or(bus)
+        self.with_system(|system| system.bus().load32(address, cycles))
+            .unwrap_or(0)
     }
 
     fn load16(&mut self, address: u32, cycles: Option<&mut i32>) -> u32 {
-        if address < GBA_BIOS_SIZE && self.region != 0 {
-            return self.bios_prefetch & 0xFFFF;
-        }
-        let rom = (8..=12)
-            .contains(&(address >> 24))
-            .then(|| self.rom_half(address))
-            .flatten();
-        let bus = self
-            .with_system(|system| system.memory_mut().load16(address, cycles))
-            .unwrap_or(0);
-        rom.unwrap_or(bus)
+        self.with_system(|system| system.bus().load16(address, cycles))
+            .unwrap_or(0)
     }
 
     fn load8(&mut self, address: u32, cycles: Option<&mut i32>) -> u32 {
-        if address < GBA_BIOS_SIZE && self.region != 0 {
-            return (self.bios_prefetch >> ((address & 3) * 8)) & 0xFF;
-        }
-        let rom = (8..=12)
-            .contains(&(address >> 24))
-            .then(|| self.rom_byte(address))
-            .flatten();
-        let bus = self
-            .with_system(|system| system.memory_mut().load8(address, cycles))
-            .unwrap_or(0);
-        rom.unwrap_or(bus)
+        self.with_system(|system| system.bus().load8(address, cycles))
+            .unwrap_or(0)
     }
 
     fn store32(&mut self, address: u32, value: u32, cycles: Option<&mut i32>) {
-        self.with_system(|system| system.memory_mut().store32(address, value, cycles));
+        self.with_system(|system| system.bus().store32(address, value, cycles));
     }
 
     fn store16(&mut self, address: u32, value: u16, cycles: Option<&mut i32>) {
-        self.with_system(|system| system.memory_mut().store16(address, value, cycles));
+        self.with_system(|system| system.bus().store16(address, value, cycles));
     }
 
     fn store8(&mut self, address: u32, value: u8, cycles: Option<&mut i32>) {
-        self.with_system(|system| system.memory_mut().store8(address, value, cycles));
+        self.with_system(|system| system.bus().store8(address, value, cycles));
     }
 
     fn load_multiple(
@@ -474,53 +387,8 @@ impl BoardBridge {
         cycles: Option<&mut i32>,
     ) -> u32 {
         self.pending_load_mask = Some(mask as u32 & 0xFFFF);
-        if !(8..=13).contains(&(address >> 24)) {
-            return self
-                .with_system(|system| {
-                    system.memory_mut().load_multiple(
-                        address,
-                        mask as u32,
-                        MemoryLsmDirection(direction as u32),
-                        cycles,
-                    )
-                })
-                .unwrap_or(0);
-        }
-        // The bus's ROM size is still unset, so walk a cartridge transfer itself.
-        let direction = MemoryLsmDirection(direction as u32);
-        let mut offset: u32 = 4;
-        let mut address = address;
-        let mut popcount = 0u32;
-        if direction.is_decrement() {
-            offset = (-4i32) as u32;
-            popcount = (mask as u32).count_ones();
-            address = address.wrapping_sub((popcount << 2).wrapping_sub(4));
-        }
-        if direction.is_before() {
-            address = address.wrapping_add(offset);
-        }
-        let misalign = address & 3;
-        address &= !3;
-        let mut counter = cycles;
-        if mask == 0 {
-            let value = self.load32(address, counter.as_deref_mut());
-            self.write_host_gpr(ARM_PC, value);
-            address = address.wrapping_add(64);
-        }
-        for register in 0..16 {
-            if mask & (1 << register) != 0 {
-                let value = self.load32(address, counter.as_deref_mut());
-                self.write_host_gpr(register, value);
-                address = address.wrapping_add(4);
-            }
-        }
-        if direction.is_before() {
-            address = address.wrapping_sub(offset);
-        }
-        if direction.is_decrement() {
-            address = address.wrapping_sub((popcount << 2).wrapping_add(4));
-        }
-        address | misalign
+        self.with_system(|system| system.bus().load_multiple(address, mask, direction, cycles))
+            .unwrap_or(0)
     }
 
     fn store_multiple(
@@ -531,109 +399,85 @@ impl BoardBridge {
         cycles: Option<&mut i32>,
     ) -> u32 {
         self.with_system(|system| {
-            system.memory_mut().store_multiple(
-                address,
-                mask as u32,
-                MemoryLsmDirection(direction as u32),
-                cycles,
-            )
+            system
+                .bus()
+                .store_multiple(address, mask, direction, cycles)
         })
         .unwrap_or(0)
     }
 
+    fn active_mask(&self) -> u32 {
+        self.system
+            .map(|ptr| unsafe { (*ptr).host().active_mask })
+            .unwrap_or(0)
+    }
+
+    fn active_cycles(&self) -> [u32; 4] {
+        self.system
+            .map(|ptr| unsafe {
+                let host = (*ptr).host();
+                [
+                    host.active_cycles[0] as u32,
+                    host.active_cycles[1] as u32,
+                    host.active_cycles[2] as u32,
+                    host.active_cycles[3] as u32,
+                ]
+            })
+            .unwrap_or([0; 4])
+    }
+
     fn set_active_region(&mut self, address: u32) {
-        let thumb = self.thumb;
-        let Some(ptr) = self.system else {
-            self.region = -1;
-            self.mask = 0;
-            return;
-        };
-        let system = unsafe { machine(ptr) };
-        system.memory_mut().select_active_region(address);
-        let rom_size = system.host().rom_size as u32;
-        let rom_mask = system.host().rom_mask;
-        let region = (address >> 24) as i32;
-        let (valid, base_mask) = match region {
-            0 => (true, GBA_BIOS_SIZE - 1),
-            2 => (true, gba_core::GBA_SIZE_EWRAM as u32 - 1),
-            3 => (true, gba_core::GBA_SIZE_IWRAM as u32 - 1),
-            5 => (true, gba_core::GBA_SIZE_PALETTE_RAM as u32 - 1),
-            6 => (
-                true,
-                if address & 0x1_0000 != 0 {
-                    0x7FFF
-                } else {
-                    0xFFFF
-                },
-            ),
-            7 => (true, gba_core::GBA_SIZE_OAM as u32 - 1),
-            8..=13 => ((address & 0x1FF_FFFF) < rom_size, rom_mask),
-            _ => (false, 0),
-        };
-        if valid {
-            let bus = system.memory();
-            self.cycles = [
-                bus.waitstates_seq32(region as usize),
-                bus.waitstates_seq16(region as usize),
-                bus.waitstates_nonseq32(region as usize),
-                bus.waitstates_nonseq16(region as usize),
-            ];
-        }
-        if valid {
-            self.region = region;
-            self.mask = base_mask & if thumb { !1u32 } else { !3u32 };
-        } else {
-            self.region = -1;
-            self.mask = 0;
-        }
+        self.with_system(|system| {
+            let _ = system.bus().set_active_region(address);
+        });
     }
 
-    fn load_active32(&self, address: u32) -> u32 {
-        let Some(ptr) = self.system else {
-            return 0;
-        };
-        let host = unsafe { (*ptr).host() };
-        match self.region {
-            0 => read_word(&host.bios, address),
-            2 => read_word(&host.wram, address),
-            3 => read_word(&host.iwram, address),
-            5 => read_word(&host.pram, address),
-            6 => read_word(&host.vram, address),
-            7 => read_word(&host.oam, address),
-            8..=13 => read_word(&host.rom, address),
-            _ => 0,
-        }
+    fn load_active32(&mut self, address: u32) -> u32 {
+        self.with_system(|system| system.bus().load_active32(address))
+            .unwrap_or(0)
     }
 
-    fn load_active16(&self, address: u32) -> u32 {
-        let Some(ptr) = self.system else {
-            return 0;
-        };
-        let host = unsafe { (*ptr).host() };
-        match self.region {
-            0 => read_half(&host.bios, address),
-            2 => read_half(&host.wram, address),
-            3 => read_half(&host.iwram, address),
-            5 => read_half(&host.pram, address),
-            6 => read_half(&host.vram, address),
-            7 => read_half(&host.oam, address),
-            8..=13 => read_half(&host.rom, address),
-            _ => 0,
-        }
+    fn load_active16(&mut self, address: u32) -> u32 {
+        self.with_system(|system| system.bus().load_active16(address))
+            .unwrap_or(0)
     }
 
     fn set_thumb_mode(&mut self, thumb: bool) {
-        self.thumb = thumb;
-        if thumb {
-            self.mask |= 2;
-        } else {
-            self.mask &= !2;
-        }
+        self.with_system(|system| system.bus().set_thumb_mode(thumb));
     }
 
     fn stall(&mut self, wait: i32) -> i32 {
-        self.with_system(|system| system.memory_mut().memory_stall(wait))
+        self.with_system(|system| system.bus().stall(wait))
             .unwrap_or(wait)
+    }
+
+    fn access_source(&self) -> ArmAccessSource {
+        self.system
+            .map(|ptr| {
+                let host = unsafe { (*ptr).host() };
+                match host.access_source {
+                    gba_memory::AccessSource::Unknown => ArmAccessSource::Unknown,
+                    gba_memory::AccessSource::Program => ArmAccessSource::Program,
+                    gba_memory::AccessSource::Dma => ArmAccessSource::Dma,
+                    gba_memory::AccessSource::System => ArmAccessSource::System,
+                    gba_memory::AccessSource::Decompress => ArmAccessSource::Decompress,
+                    gba_memory::AccessSource::Copy => ArmAccessSource::Copy,
+                }
+            })
+            .unwrap_or(ArmAccessSource::Unknown)
+    }
+
+    fn set_access_source(&mut self, source: ArmAccessSource) {
+        self.with_system(|system| {
+            system.host_mut().access_source = match source {
+                ArmAccessSource::Unknown => gba_memory::AccessSource::Unknown,
+                ArmAccessSource::Program => gba_memory::AccessSource::Program,
+                ArmAccessSource::Dma => gba_memory::AccessSource::Dma,
+                ArmAccessSource::System => gba_memory::AccessSource::System,
+                ArmAccessSource::Decompress => gba_memory::AccessSource::Decompress,
+                ArmAccessSource::Copy => gba_memory::AccessSource::Copy,
+            };
+        });
     }
 }
 
@@ -695,23 +539,23 @@ impl ArmMemory for BusHandle {
     }
 
     fn active_mask(&self) -> u32 {
-        self.0.borrow().mask
+        self.0.borrow().active_mask()
     }
 
     fn active_seq_cycles32(&self) -> u32 {
-        self.0.borrow().cycles[0] as u32
+        self.0.borrow().active_cycles()[0]
     }
 
     fn active_seq_cycles16(&self) -> u32 {
-        self.0.borrow().cycles[1] as u32
+        self.0.borrow().active_cycles()[1]
     }
 
     fn active_nonseq_cycles32(&self) -> u32 {
-        self.0.borrow().cycles[2] as u32
+        self.0.borrow().active_cycles()[2]
     }
 
     fn active_nonseq_cycles16(&self) -> u32 {
-        self.0.borrow().cycles[3] as u32
+        self.0.borrow().active_cycles()[3]
     }
 
     fn set_active_region(&mut self, address: u32) {
@@ -719,11 +563,11 @@ impl ArmMemory for BusHandle {
     }
 
     fn load_active32(&mut self, address: u32) -> u32 {
-        self.0.borrow().load_active32(address)
+        self.0.borrow_mut().load_active32(address)
     }
 
     fn load_active16(&mut self, address: u32) -> u32 {
-        self.0.borrow().load_active16(address)
+        self.0.borrow_mut().load_active16(address)
     }
 
     fn set_thumb_mode(&mut self, thumb: bool) {
@@ -735,11 +579,11 @@ impl ArmMemory for BusHandle {
     }
 
     fn access_source(&self) -> ArmAccessSource {
-        self.0.borrow().access_source
+        self.0.borrow().access_source()
     }
 
     fn set_access_source(&mut self, source: ArmAccessSource) {
-        self.0.borrow_mut().access_source = source;
+        self.0.borrow_mut().set_access_source(source);
     }
 }
 
@@ -897,7 +741,7 @@ impl BiosGba for BiosHost<'_> {
     }
 
     fn access_source(&self) -> gba_bios::AccessSource {
-        match self.bus.borrow().access_source {
+        match self.bus.borrow().access_source() {
             ArmAccessSource::Unknown => gba_bios::AccessSource::Unknown,
             ArmAccessSource::Program => gba_bios::AccessSource::Program,
             ArmAccessSource::Dma => gba_bios::AccessSource::Dma,
@@ -908,14 +752,16 @@ impl BiosGba for BiosHost<'_> {
     }
 
     fn set_access_source(&mut self, source: gba_bios::AccessSource) {
-        self.bus.borrow_mut().access_source = match source {
-            gba_bios::AccessSource::Unknown => ArmAccessSource::Unknown,
-            gba_bios::AccessSource::Program => ArmAccessSource::Program,
-            gba_bios::AccessSource::Dma => ArmAccessSource::Dma,
-            gba_bios::AccessSource::System => ArmAccessSource::System,
-            gba_bios::AccessSource::Decompress => ArmAccessSource::Decompress,
-            gba_bios::AccessSource::Copy => ArmAccessSource::Copy,
-        };
+        self.bus
+            .borrow_mut()
+            .set_access_source(match source {
+                gba_bios::AccessSource::Unknown => ArmAccessSource::Unknown,
+                gba_bios::AccessSource::Program => ArmAccessSource::Program,
+                gba_bios::AccessSource::Dma => ArmAccessSource::Dma,
+                gba_bios::AccessSource::System => ArmAccessSource::System,
+                gba_bios::AccessSource::Decompress => ArmAccessSource::Decompress,
+                gba_bios::AccessSource::Copy => ArmAccessSource::Copy,
+            });
     }
 
     fn active_region(&self) -> i32 {
@@ -923,9 +769,9 @@ impl BiosGba for BiosHost<'_> {
     }
 
     fn set_active_region(&mut self, region: i32) {
-        self.system
-            .memory_mut()
-            .select_active_region((region as u32) << 24);
+        // `gba->memory.activeRegion` selects the mapped region for the BIOS loaders; the CPU's
+        // fetch region is untouched, exactly like the direct C assignment.
+        let _ = self.system.select_active_region((region as u32) << 24);
     }
 
     fn io16(&self, index: usize) -> u16 {
@@ -991,7 +837,7 @@ impl BiosGba for BiosHost<'_> {
     }
 
     fn set_bios_prefetch(&mut self, value: u32) {
-        self.bus.borrow_mut().bios_prefetch = value;
+        self.system.memory_mut().set_bios_prefetch(value);
     }
 
     fn full_bios(&self) -> bool {
@@ -1064,36 +910,11 @@ impl GbaExecutor {
         };
         let ptr = system as *mut GbaSystem;
         executor.install(ptr);
+        // The board reset (`ARMReset`, `GBASkipBIOS`) fills the pipeline through the bus; adopt
+        // the resulting frame as the executing core's state.
         executor.cpu.core.state = unsafe { (*ptr).host().cpu.state };
-        // The board's standalone CPU frame has no memory, so `ARMReset`/`GBASkipBIOS` could not
-        // fill the prefetch pipeline. Rebuild it from the current PC through the real bus.
-        executor.reload_prefetch(ptr);
-        executor.publish_full(ptr);
         executor.uninstall();
         executor
-    }
-
-    /// Reloads `prefetch[0..2]` for the instruction at the current PC.
-    fn reload_prefetch(&mut self, system: *mut GbaSystem) {
-        self.publish(system);
-        let state = self.cpu.core.state;
-        let pc = state.regs.gprs[ARM_PC] as u32;
-        let thumb = state.execution_mode == CpuMode::Thumb;
-        self.bus.borrow_mut().thumb = thumb;
-        self.bus.borrow_mut().set_active_region(pc & !3);
-        let mask = self.bus.borrow().mask;
-        let prefetch = if thumb {
-            [
-                self.bus.borrow().load_active16(pc.wrapping_sub(2) & mask),
-                self.bus.borrow().load_active16(pc & mask),
-            ]
-        } else {
-            [
-                self.bus.borrow().load_active32(pc.wrapping_sub(4) & mask),
-                self.bus.borrow().load_active32(pc & mask),
-            ]
-        };
-        self.cpu.core.state.prefetch = prefetch;
     }
 
     fn install(&mut self, system: *mut GbaSystem) {
@@ -1102,11 +923,6 @@ impl GbaExecutor {
 
     fn uninstall(&mut self) {
         self.bus.borrow_mut().system = None;
-    }
-
-    fn set_bus_mode(&mut self) {
-        let thumb = self.cpu.core.state.execution_mode == CpuMode::Thumb;
-        self.bus.borrow_mut().thumb = thumb;
     }
 
     fn sync_clock(&mut self, system: *mut GbaSystem) {
@@ -1209,6 +1025,9 @@ impl GbaExecutor {
                 self.cpu.core.state.halted = 0;
             }
             if ime && irq_bits != 0 && !self.cpu.core.state.regs.cpsr.i() {
+                // The entry fetch runs against the bus, which latches the live prefetch word
+                // when it leaves the BIOS, so hand it the current frame first.
+                self.publish(system);
                 self.cpu.core.raise_irq();
             }
         }
@@ -1268,6 +1087,9 @@ impl GbaExecutor {
             }
         }
         if bits & (1 << ARM_PC) != 0 {
+            // `ARMWritePC` after a PC-loading LDM fetches through the bus and latches the word
+            // the core had prefetched, so the bus needs the live pipeline first.
+            self.publish(system);
             let cycles = match self.cpu.core.state.execution_mode {
                 CpuMode::Arm => self.cpu.core.arm_write_pc(),
                 CpuMode::Thumb => self.cpu.core.thumb_write_pc(),
@@ -1288,10 +1110,6 @@ impl GbaExecutor {
         self.install(system);
         self.cpu.core.state = unsafe { (*system).host().cpu.state };
         self.publish(system);
-        self.set_bus_mode();
-        self.bus
-            .borrow_mut()
-            .set_active_region(self.cpu.core.state.regs.gprs[ARM_PC] as u32);
         self.sync_clock(system);
     }
 

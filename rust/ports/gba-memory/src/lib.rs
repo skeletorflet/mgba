@@ -700,6 +700,12 @@ impl<H: MemoryHost> Memory<H> {
         self.bios_prefetch
     }
 
+    /// Assigns `memory.biosPrefetch`, as the HLE BIOS does after servicing a software interrupt
+    /// (`gba->memory.biosPrefetch = 0xE3A02004` in `src/gba/bios.c`).
+    pub fn set_bios_prefetch(&mut self, value: u32) {
+        self.bios_prefetch = value;
+    }
+
     /// `memory.romSize`.
     #[must_use]
     pub fn rom_size(&self) -> usize {
@@ -710,6 +716,13 @@ impl<H: MemoryHost> Memory<H> {
     #[must_use]
     pub fn rom_mask(&self) -> u32 {
         self.rom_mask
+    }
+
+    /// Assigns `memory.romSize`/`memory.romMask`, as `GBALoadROM`, `_GBACoreLoadPatch` and the
+    /// unlicensed-cart and AGB-print paths do before the next fetch.
+    pub fn set_rom_geometry(&mut self, rom_size: usize, rom_mask: u32) {
+        self.rom_size = rom_size;
+        self.rom_mask = rom_mask;
     }
 
     /// `memory.agbPrintProtect`.

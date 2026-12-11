@@ -1189,6 +1189,7 @@ impl GbaCore {
         host.rom_mask = crate::util::to_pow2(size as u32) - 1;
         host.is_pristine = false;
         host.rom_crc32 = crc32(&host.rom);
+        system.sync_rom_geometry();
         self.memory_block_type = -2;
         true
     }
@@ -1565,32 +1566,32 @@ impl GbaCore {
 
     /// `_GBACoreRawRead8`.
     pub fn raw_read8(&mut self, address: u32, _segment: i32) -> u8 {
-        self.board_mut().host_mut().view8(address)
+        self.board_mut().view8(address)
     }
 
     /// `_GBACoreRawRead16`.
     pub fn raw_read16(&mut self, address: u32, _segment: i32) -> u16 {
-        self.board_mut().host_mut().view16(address)
+        self.board_mut().view16(address)
     }
 
     /// `_GBACoreRawRead32`.
     pub fn raw_read32(&mut self, address: u32, _segment: i32) -> u32 {
-        self.board_mut().host_mut().view32(address)
+        self.board_mut().view32(address)
     }
 
     /// `_GBACoreRawWrite8`.
     pub fn raw_write8(&mut self, address: u32, _segment: i32, value: u8) {
-        self.board_mut().host_mut().patch8(address, value);
+        self.board_mut().patch8(address, value);
     }
 
     /// `_GBACoreRawWrite16`.
     pub fn raw_write16(&mut self, address: u32, _segment: i32, value: u16) {
-        self.board_mut().host_mut().patch16(address, value);
+        self.board_mut().patch16(address, value);
     }
 
     /// `_GBACoreRawWrite32`.
     pub fn raw_write32(&mut self, address: u32, _segment: i32, value: u32) {
-        self.board_mut().host_mut().patch32(address, value);
+        self.board_mut().patch32(address, value);
     }
 
     /// `_GBACoreListMemoryBlocks`.
@@ -1708,24 +1709,36 @@ impl GbaCore {
         if name.len() > 1 && starts_with_ignore_case(name, "r") {
             name = &name[1..];
         } else if name == "cpsr" {
-            let host = self.board_mut().host_mut();
-            let mode = host.cpu.state.execution_mode;
-            let pc = (host.cpu.state.regs.gprs[15] as u32) & !1;
-            host.cpu.state.regs.cpsr = arm_core::Psr::from_packed((value as u32) & 0xF000_00FF);
-            host.cpu.read_cpsr();
-            if mode != host.cpu.state.execution_mode {
-                let (address, width) =
-                    if host.cpu.state.execution_mode == arm_core::ExecutionMode::Arm {
-                        (pc & !3, 4)
-                    } else {
-                        (pc & !1, 2)
-                    };
-                let low = host.view32(address.wrapping_sub(width));
-                let high = host.view32(address);
-                if width == 4 {
-                    host.cpu.state.prefetch = [low, high];
+            let (changed, pc, thumb) = {
+                let host = self.board_mut().host_mut();
+                let mode = host.cpu.state.execution_mode;
+                let pc = (host.cpu.state.regs.gprs[15] as u32) & !1;
+                host.cpu.state.regs.cpsr = arm_core::Psr::from_packed((value as u32) & 0xF000_00FF);
+                host.cpu.read_cpsr();
+                let thumb = host.cpu.state.execution_mode == arm_core::ExecutionMode::Thumb;
+                (mode != host.cpu.state.execution_mode, pc, thumb)
+            };
+            if changed {
+                // `_ARMReadCPSR` flips the active mask bit with the mode; the fetch is a
+                // `LOAD_32`/`LOAD_16` from the CPU's active region, so it goes through the bus.
+                let board = self.board_mut();
+                board.set_thumb_mode(thumb);
+                let (low, high) = if thumb {
+                    (
+                        board.fetch_active16(pc.wrapping_sub(2)),
+                        board.fetch_active16(pc),
+                    )
                 } else {
+                    (
+                        board.fetch_active32(pc.wrapping_sub(4)),
+                        board.fetch_active32(pc),
+                    )
+                };
+                let host = self.board_mut().host_mut();
+                if thumb {
                     host.cpu.state.prefetch = [low & 0xFFFF, high & 0xFFFF];
+                } else {
+                    host.cpu.state.prefetch = [low, high];
                 }
             }
             return true;
@@ -1749,26 +1762,10 @@ impl GbaCore {
         if register > 15 {
             return false;
         }
-        let host = self.board_mut().host_mut();
-        host.cpu.state.regs.gprs[register] = value;
+        self.board_mut().host_mut().cpu.state.regs.gprs[register] = value;
         if register == 15 {
-            let thumb = host.cpu.state.regs.cpsr.t();
-            let (address, width) = if thumb {
-                ((value as u32) & !1, 2)
-            } else {
-                ((value as u32) & !3, 4)
-            };
-            if width == 2 {
-                let low = host.view16(address.wrapping_sub(2));
-                let high = host.view16(address);
-                host.cpu.state.prefetch = [u32::from(low), u32::from(high)];
-                host.cpu.state.regs.gprs[15] = address.wrapping_add(2) as i32;
-            } else {
-                let low = host.view32(address.wrapping_sub(4));
-                let high = host.view32(address);
-                host.cpu.state.prefetch = [low, high];
-                host.cpu.state.regs.gprs[15] = address.wrapping_add(4) as i32;
-            }
+            // `ARMWritePC`/`ThumbWritePC`, i.e. the region selection and pipeline fill.
+            self.board_mut().write_pc();
         }
         true
     }

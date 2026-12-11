@@ -50,6 +50,7 @@
 //! tables are not part of the GBA core; [`Debugger`] records the attach/detach calls.
 
 mod board;
+mod bus;
 pub mod config;
 mod core;
 mod patch;
@@ -63,6 +64,7 @@ pub use board::{
     GBA_SIZE_OAM, GBA_SIZE_PALETTE_RAM, GBA_SIZE_ROM0, GBA_SIZE_VRAM, GameInfo, GbaSystem,
     PeripheralHandle, SystemHost, is_bios, is_mb, is_rom,
 };
+pub use bus::BusMemory;
 pub use config::{CoreConfig, CoreOptions};
 pub use core::{
     AvStream, ChannelInfo, CheatHost, ChecksumType, CoreCallbacks, Debugger, DebuggerPlatform,
