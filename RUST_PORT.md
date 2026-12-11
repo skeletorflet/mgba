@@ -1,8 +1,10 @@
 # mGBA → Rust (Windows), plan de port
 
-Este fork (`skeletorflet/mgba`) arranca el port de mGBA a Rust. El objetivo de esta fase es
-**Windows x86_64** y un core escrito módulo a módulo en Rust, verificado contra el C original
-con casos grabados. El frontend Qt actual no se toca todavía.
+Este fork (`skeletorflet/mgba`) arranca el port de mGBA a Rust. Objetivo: **Windows x86_64,
+GBA + GB + GBC, y frontend nativo en Rust** (sin Qt en el producto final). El core se porta
+módulo a módulo, verificado contra el C original.
+
+Decisiones de arquitectura en [`rust/DECISIONS.md`](rust/DECISIONS.md).
 
 ## Estado
 
@@ -10,70 +12,70 @@ con casos grabados. El frontend Qt actual no se toca todavía.
 | --- | --- |
 | Fork | `skeletorflet/mgba`, upstream `mgba-emu/mgba` |
 | Análisis `rust-anything analyze --lang c --whole-app` | `PLAN.md`: 383 unidades |
-| Módulos portados y con `gate` en verde | `src/util/crc32.c` (205 casos), `src/util/hash.c` (213 casos) |
-| Build Windows de los crates | `cargo build --release` → `crc32_rs.dll`, `hash_rs.dll` |
+| Módulos C verificados con `rust-anything gate` | `src/util/crc32.c` (205 casos), `src/util/hash.c` (213 casos) |
+| `mgba-util` (Rust idiomático, verificado contra C) | `md5`, `sha1` — 4 tests diferenciales en verde |
+| Build Windows | DLLs de los crates C-ABI; `cargo test` de `mgba-util` con MSVC |
 | Toolchain de verificación C | WSL Ubuntu + Rust 1.100 + `zig cc` + `rust-anything` 5.3.1 |
 
 Tamaño real del objetivo (sin `src/third-party`):
 
 | Parte | Líneas |
 | --- | ---: |
-| C/H relevantes para Windows (core, util, debugger, soporte GB) | ~123,000 |
+| C/H relevantes para Windows (core GBA+GB, util, debugger) | ~123,000 |
 | Solo `.c`, mismos directorios | ~98,600 |
-| Frontend Qt (C++) | ~38,800 |
+| Frontend Qt (C++, a reemplazar) | ~38,800 |
 
 No es un port de una sesión: es un proyecto de varios meses. El orden y la verificación son lo
 que lo hace viable.
 
 ## Estrategia
 
-1. **C ABI por módulo.** Cada unidad se porta como crate Rust que exporta los mismos símbolos C
-   (`extern "C"`, mismos nombres y firmas). Se enlaza en lugar del objeto C y el resto de mGBA
-   sigue compilando igual. No hay "big bang".
-2. **El frontend Qt se queda.** Windows usa `src/platform/windows` (209 líneas) y el frontend Qt.
-   El core Rust se enlaza detrás del mismo ABI; después se decide si se escribe una UI nativa.
-3. **Fuera de alcance ahora:** 3DS, PSP2, Switch, Wii, SDL, libretro, Python, opengl, script/Lua.
-   Se excluyen del build hasta que exista una razón para portarlos.
-4. **Una unidad, un gate.** `rust-anything record → diff → gate` exige 200+ casos por función,
-   `fmt`, `clippy -D warnings`, tests, sin `unsafe` en `port.rs`, y comparación exacta. Una unidad
-   no se da por portada sin eso.
+1. **C ABI por módulo cuando la firma es plana.** `crc32`, `hash32` y similares se portan como
+   crate que exporta los mismos símbolos C; se enlazan en lugar del objeto original.
+2. **API Rust idiomática cuando hay estado.** `md5`/`sha1` usan structs con ownership
+   (`Md5::new/update/finalize`) en vez de punteros a contexto. Se verifican con tests
+   diferenciales que compilan el C original como oráculo (`cc` + `build.rs`).
+3. **Frontend nativo Rust, no Qt.** Stack: `winit` (ventana/input), `wgpu` (framebuffer,
+   escalado y shaders), `cpal` (audio), `egui` (menús/config/debugger) y `rfd` (diálogos). Qt se
+   queda solo como oráculo de comportamiento hasta la paridad; no se enlaza en el producto final.
+   Motivo: un solo toolchain, sin FFI C++ ni ownership compartido con Qt, y el mismo core sirve
+   para Windows y (más adelante) otras plataformas.
+4. **Alcance actual:** GBA + GB + GBC. Fuera: 3DS, PSP2, Switch, Wii, SDL, libretro, Python,
+   script/Lua. `src/platform/windows` (209 líneas) se reemplaza por el frontend Rust.
+5. **Una unidad, una prueba.** Cambios planos: `rust-anything record → diff → gate` (200+ casos,
+   `fmt`, `clippy -D warnings`, tests, sin `unsafe` en `port.rs`). Cambios con estado: tests
+   diferenciales `cargo test` contra el C compilado. Sin una de las dos, la unidad no está portada.
 
 ## Orden de port (por dependencia, no por tamaño)
 
 | Fase | Módulos | Líneas C aprox. | Riesgo |
 | --- | --- | ---: | --- |
-| 0 | `src/util/`: crc32, hash (hechos), md5, sha1, string, vector, table, vfs | 17.5k | medio: punteros, ownership |
+| 0 | `src/util/`: crc32, hash, md5, sha1 (hechos); string, vector, table, vfs | 17.5k | medio: punteros, ownership |
 | 1 | `src/core/`: core, config, log, input, bitmap, directories | 9.3k | alto: estado global y callbacks |
 | 2 | `src/gba/`: io, memory, dma, timer, video, audio, cart/, serialize | 24.2k | alto: ciclos y precisión |
 | 3 | `src/arm/`: CPU ARM7TDMI, decoder-*, isa-* | 3.9k | muy alto: timing, flags, JIT |
-| 4 | `src/gb/` + `src/sm83/` (si se mantiene GB) | 18.0k | alto |
+| 4 | `src/gb/` + `src/sm83/`: GB/GBC completo | 18.0k | alto |
 | 5 | `src/debugger/`, `src/feature/` | 11.7k | medio |
-| 6 | Frontend Windows nativo (opcional) | — | decisión de producto |
+| 6 | Frontend `mgba-app`: winit + wgpu + cpal + egui | — | alto: 38.8k de Qt a reescribir |
 
-`src/util/md5.c`, `sha1.c`, `string.c` y `vector.c` son el siguiente lote natural. Las funciones
-que reciben `struct` opacos o punteros con ownership (p. ej. `fileCrc32(struct VFile*)`) quedan en
-C hasta diseñar su API Rust; `rust-anything` las lista en `rust/<crate>/README.md` como "Kept in C".
+Las funciones que reciben `struct` opacos o punteros con ownership (p. ej. `fileCrc32(struct
+VFile*)`) no entran por el bridge C; se portan con API Rust propia y tests diferenciales, o se
+quedan en C hasta que su dueño esté portado. `rust-anything` las lista en
+`rust/<crate>/README.md` como "Kept in C".
 
-## Verificación en esta máquina
+## Verificación
 
-`rust-anything` graba y compara unidades C solo en Linux/macOS (necesita `fork`), así que Windows
-usa WSL como entorno de verificación; el código Rust compila igual para Windows con MSVC.
+Dos vías, según la forma de la API:
 
-Ya instalado en WSL:
+1. **Unidades C planas** (`rust-anything`, solo Linux/macOS por `fork`; en Windows se usa WSL):
+   compila el `.c` original a `.so`, graba 200+ casos y compara. El grabador compila todo el
+   árbol C de golpe, así que se acota con [`rust/tools/cc-mgba.sh`](rust/tools/cc-mgba.sh)
+   (`MGBA_KEEP` + defines del core).
+2. **Unidades con estado** (`cargo test` nativo en Windows): `build.rs` compila el C original con
+   `cc` (MSVC) y los tests comparan Rust contra C con entradas fijas y aleatorias. Es el patrón de
+   `rust/mgba-util/tests/oracle.rs`.
 
-```sh
-rustup (1.100.1) + clippy + rustfmt
-zig 0.17.1 como `cc` (no hay gcc ni root):
-  ~/.local/bin/cc -> zig cc
-rust-anything 5.3.1 (binario Linux en ~/.local/bin)
-```
-
-El grabador de `rust-anything` compila **todo** el árbol C de golpe; mGBA selecciona fuentes por
-plataforma en CMake, así que hay que acotarlo. El wrapper está en
-[`rust/tools/cc-mgba.sh`](rust/tools/cc-mgba.sh): conserva solo el `.c` de la unidad
-(`MGBA_KEEP`) y añade los defines del core.
-
-Reproducir un módulo:
+Reproducir una unidad plana:
 
 ```sh
 # en WSL, con PATH que incluya ~/.local/bin y ~/.cargo/bin
@@ -86,35 +88,36 @@ rust-anything bridge "$MGBA_ROOT" src/util/hash.c
 rust-anything record "$MGBA_ROOT/rust/hash-rs"
 rust-anything build  "$MGBA_ROOT/rust/hash-rs"
 rust-anything diff   "$MGBA_ROOT/rust/hash-rs"
-# cargo fmt --manifest-path ...
 rust-anything gate   "$MGBA_ROOT/rust/hash-rs"
 ```
 
-En Windows:
+Reproducir una unidad con estado:
 
 ```sh
-cargo build --release --manifest-path rust/hash-rs/Cargo.toml
+cargo test --manifest-path rust/mgba-util/Cargo.toml
 ```
 
 ## Riesgos que hay que resolver antes de la fase 2
 
-- **Ownership de punteros**: `VFile`, `struct Table`, callbacks y ciclos. El bridge C los deja en C
-  a propósito; hay que decidir si el port usa `Box`/`Arc` o mantiene esos tipos en C.
-- **Semántica C**: `-fwrapv` (enteros con overflow definido), lecturas no alineadas, unions,
-  bitfields y layout de structs. Los casos grabados cubren valores, no UB.
-- **Timing**: el core GBA corre a 16.78 MHz; un intérprete Rust debe medirse contra mGBA, no
-  asumirse más rápido. `rust-anything bench` solo compara la unidad aislada.
+- **Ownership de punteros**: `VFile`, `struct Table`, callbacks y ciclos. Cada tipo se decide una
+  vez (`Box`/`Arc`/índice en arena) antes de portar a sus consumidores.
+- **Semántica C**: `-fwrapv` (overflow definido), lecturas no alineadas, unions, bitfields y
+  layout de structs. Los casos grabados cubren valores, no UB.
+- **Timing**: el core GBA corre a 16.78 MHz; el intérprete Rust debe medirse contra mGBA. Los
+  tests diferenciales no miden rendimiento.
 - **ROMs**: el repo no trae ROMs. La equivalencia de la app completa necesita test ROMs o
   savestates legales que aporte el usuario; los casos de unidad no los necesitan.
-- **Rendimiento del grabador C**: compila el árbol una vez por `record` (~20 s con el wrapper
-  acotado). No ejecutar `record` en CI sobre todo el repo.
+- **Frontend**: reescribir 38.8k líneas de Qt es trabajo de producto, no solo de core. Se empieza
+  cuando exista un framebuffer y audio del core; antes no hay nada que mostrar.
 
 ## Siguiente paso recomendado
 
-1. Cerrar la fase 0 en `src/util/` (md5, sha1, string, vector, table, vfs) con gates individuales.
-2. Escribir `mgba-core` como crate que reexporta los ports y sustituye los objetos C uno por uno
-   en el build de Windows (CMake), midiendo con los test de mGBA.
-3. Solo entonces entrar en `src/core/` y `src/gba/`.
+1. Cerrar `src/util/` con los dos patrones ya probados: `string`, `vector`, `table`, `vfs`
+   (API Rust + oráculo C) y las funciones planas que admitan bridge.
+2. Crear `mgba-core` como fachada que reúne los ports y sustituye objetos C uno por uno en el
+   build de Windows, midiendo con los tests de mGBA.
+3. Entrar en `src/core/` y `src/gba/`; después `src/gb/` + `src/sm83/`.
+4. Construir `mgba-app` cuando exista framebuffer + audio del core.
 
-Los crates generados, los casos grabados (`cases.jsonl`) y el `rust-anything.json` de cada unidad
-están versionados: cualquiera puede repetir `diff`/`gate` y obtener el mismo resultado.
+Los crates, los casos grabados (`cases.jsonl`) y el `rust-anything.json` de cada unidad están
+versionados: cualquiera puede repetir `diff`/`gate`/`cargo test` y obtener el mismo resultado.

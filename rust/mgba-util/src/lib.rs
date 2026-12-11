@@ -1,0 +1,8 @@
+#![forbid(unsafe_code)]
+//! Idiomatic Rust ports of mGBA's utility modules.
+//!
+//! Each module replaces a C unit but exposes a Rust API instead of the C ABI; integration tests
+//! link the C original as an oracle and compare results on fixed and generated inputs.
+
+pub mod md5;
+pub mod sha1;
