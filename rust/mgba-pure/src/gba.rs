@@ -167,17 +167,25 @@ pub struct StatePaths<'a> {
     pub load: Option<&'a str>,
 }
 
+/// Everything a GBA run needs besides the ROM.
+pub struct RunOptions<'a> {
+    /// Number of frames to execute.
+    pub frames: u32,
+    /// Print per-frame hashes.
+    pub hashes: bool,
+    /// Write the final frame as a PPM.
+    pub ppm: Option<&'a str>,
+    /// Write the captured audio as a WAV.
+    pub wav: Option<&'a str>,
+    /// Savestate paths.
+    pub state: StatePaths<'a>,
+    /// Cheat codes to decode and apply every frame.
+    pub cheats: &'a [String],
+}
+
 /// Runs a GBA ROM, printing the same style of summary as the Game Boy path.
-pub fn run(
-    rom_path: &str,
-    rom: Vec<u8>,
-    frames: u32,
-    hashes: bool,
-    ppm: Option<&str>,
-    wav: Option<&str>,
-    state: StatePaths<'_>,
-) -> ExitCode {
-    match run_inner(rom_path, rom, frames, hashes, ppm, wav, state) {
+pub fn run(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> ExitCode {
+    match run_inner(rom_path, rom, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("mgba-pure: {message}");
@@ -186,15 +194,15 @@ pub fn run(
     }
 }
 
-fn run_inner(
-    rom_path: &str,
-    rom: Vec<u8>,
-    frames: u32,
-    hashes: bool,
-    ppm: Option<&str>,
-    wav: Option<&str>,
-    state_paths: StatePaths<'_>,
-) -> Result<(), String> {
+fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<(), String> {
+    let RunOptions {
+        frames,
+        hashes,
+        ppm,
+        wav,
+        state: state_paths,
+        cheats: cheat_codes,
+    } = options;
     let StatePaths {
         save: save_state,
         load: load_state,
@@ -280,21 +288,33 @@ fn run_inner(
     }
     println!("savestate: {} bytes", gba_core::STATE_SIZE);
 
+    let mut cheats = crate::cheat::GbaCheats::parse(cheat_codes, &mut core)?;
+    if let Some(cheats) = &cheats {
+        print!("{}", cheats.report());
+    }
+
     let mut summary = FNV_OFFSET_BASIS;
     let mut completed = 0u32;
     for frame_number in 0..frames {
         let before = core.system().map_or(0, GbaSystem::frame_counter);
         core.run_frame();
-        let system = core
+        let after = core
             .system()
-            .ok_or_else(|| "GBA core has no machine while running".to_owned())?;
-        let after = system.frame_counter();
+            .ok_or_else(|| "GBA core has no machine while running".to_owned())?
+            .frame_counter();
         if after == before {
             return Err(format!(
                 "the machine did not advance a frame at frame {frame_number}"
             ));
         }
 
+        if let Some(cheats) = cheats.as_mut() {
+            cheats.apply(&mut core);
+        }
+
+        let system = core
+            .system()
+            .ok_or_else(|| "GBA core has no machine while running".to_owned())?;
         let hash = hash_visible_state(system.host());
         for byte in hash.to_le_bytes() {
             summary ^= u64::from(byte);

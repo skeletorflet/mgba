@@ -17,6 +17,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::rc::Rc;
 
+mod cheat;
 mod gba;
 
 use gb_core::{
@@ -328,6 +329,8 @@ struct Args {
     wav: Option<String>,
     save_state: Option<String>,
     load_state: Option<String>,
+    cheats: Vec<String>,
+    cheat_file: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -338,6 +341,8 @@ fn parse_args() -> Result<Args, String> {
     let mut wav = None;
     let mut save_state = None;
     let mut load_state = None;
+    let mut cheats = Vec::new();
+    let mut cheat_file = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -373,6 +378,18 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--load-state needs a path".to_owned())?;
                 load_state = Some(value);
             }
+            "--cheat" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--cheat needs a code".to_owned())?;
+                cheats.push(value);
+            }
+            "--cheat-file" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--cheat-file needs a path".to_owned())?;
+                cheat_file = Some(value);
+            }
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -387,7 +404,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         rom: rom.ok_or_else(|| {
             "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
-             [--save-state PATH] [--load-state PATH]"
+             [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH]"
                 .to_owned()
         })?,
         frames,
@@ -396,7 +413,33 @@ fn parse_args() -> Result<Args, String> {
         wav,
         save_state,
         load_state,
+        cheats,
+        cheat_file,
     })
+}
+
+/// Collects `--cheat` codes and the non-empty, non-comment lines of `--cheat-file`.
+fn collect_cheats(args: &Args) -> Result<Vec<String>, String> {
+    let mut codes = args.cheats.clone();
+    let Some(path) = args.cheat_file.as_deref() else {
+        return Ok(codes);
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read cheat file {path}: {error}"))?;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.split_whitespace().nth(2).is_some() {
+            return Err(format!(
+                "invalid cheat file {path}:{}: expected one code per line",
+                index + 1
+            ));
+        }
+        codes.push(line.to_owned());
+    }
+    Ok(codes)
 }
 
 fn program_counter(cpu: &sm83::CpuState) -> u16 {
@@ -420,18 +463,28 @@ fn main() -> ExitCode {
         }
     };
     let rom_len = rom.len();
+    let cheat_codes = match collect_cheats(&args) {
+        Ok(codes) => codes,
+        Err(message) => {
+            eprintln!("mgba-pure: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     if gba::is_gba_rom(&rom) {
         return gba::run(
             &args.rom,
             rom,
-            args.frames,
-            args.hashes,
-            args.ppm.as_deref(),
-            args.wav.as_deref(),
-            gba::StatePaths {
-                save: args.save_state.as_deref(),
-                load: args.load_state.as_deref(),
+            gba::RunOptions {
+                frames: args.frames,
+                hashes: args.hashes,
+                ppm: args.ppm.as_deref(),
+                wav: args.wav.as_deref(),
+                state: gba::StatePaths {
+                    save: args.save_state.as_deref(),
+                    load: args.load_state.as_deref(),
+                },
+                cheats: &cheat_codes,
             },
         );
     }
@@ -475,6 +528,14 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     core.reset();
+
+    let mut cheats = match cheat::GbCheats::parse(&cheat_codes) {
+        Ok(cheats) => cheats,
+        Err(message) => {
+            eprintln!("mgba-pure: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     if let Some(path) = args.load_state.as_deref() {
         let state = match std::fs::read(path) {
@@ -532,6 +593,9 @@ fn main() -> ExitCode {
         println!("title: {title}");
     }
     println!("savestate: {} bytes", gb_serialize::STATE_SIZE);
+    if let Some(cheats) = &cheats {
+        print!("{}", cheats.report());
+    }
 
     let mut framebuffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     let mut summary = FNV_OFFSET_BASIS;
@@ -551,6 +615,10 @@ fn main() -> ExitCode {
         if after == before {
             eprintln!("mgba-pure: the machine did not advance a frame at frame {frame_number}");
             return ExitCode::FAILURE;
+        }
+
+        if let Some(cheats) = cheats.as_mut() {
+            cheats.apply(&mut core);
         }
 
         {
