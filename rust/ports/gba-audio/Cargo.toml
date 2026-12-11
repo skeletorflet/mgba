@@ -1,0 +1,16 @@
+[package]
+name = "gba-audio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GBA audio unit (GBA wave/FIFO front end and the GB PSG core)"
+
+[lib]
+name = "gba_audio"
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
