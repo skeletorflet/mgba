@@ -21,6 +21,8 @@
 //! * `emu:read8/16/32`, `readRange`, `write8/16/32`, `readRegister`,
 //!   `writeRegister`, keys, `runFrame`, `step`, `reset`, savestates and
 //!   screenshots.
+//! * `emu:frameCount`/`emu:cycleCount` are aliases for `emu:currentFrame` and
+//!   `emu:currentCycle`.
 //! * `emu.memory.<domain>` with `read8/16/32`, `readRange`, `write8/16/32`,
 //!   `base`, `bound`, `size`, `name`; segment translation is the C macro pair.
 //! * `emu:setBreakpoint`, `setWatchpoint`, `setRangeWatchpoint`,

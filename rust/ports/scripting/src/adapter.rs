@@ -390,6 +390,7 @@ impl UserData for AdapterHandle {
         methods.add_method("currentFrame", |_, this, ()| {
             Ok(this.0.core.frame_counter())
         });
+        methods.add_method("frameCount", |_, this, ()| Ok(this.0.core.frame_counter()));
         methods.add_method("frameCycles", |_, this, ()| Ok(this.0.core.frame_cycles()));
         methods.add_method("frequency", |_, this, ()| Ok(this.0.core.frequency()));
         methods.add_method("getGameTitle", |_, this, ()| {
@@ -567,6 +568,7 @@ impl UserData for AdapterHandle {
         methods.add_method("currentCycle", |_, this, ()| {
             Ok(this.0.core.current_cycle())
         });
+        methods.add_method("cycleCount", |_, this, ()| Ok(this.0.core.current_cycle()));
         methods.add_method(
             "setBreakpoint",
             |_, this, (callback, address, segment): (Function, u32, Option<i32>)| {

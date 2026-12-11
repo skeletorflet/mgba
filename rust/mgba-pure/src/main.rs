@@ -10,7 +10,9 @@
 //! writes, VRAM/OAM mirrors, partial scanline ranges (`draw_range`), scanline ends and frame ends,
 //! exactly the callbacks `src/gb/renderers/software.c` receives. `--ppm` writes the renderer's
 //! finished 160x144 framebuffer and `--wav` writes the stereo 16-bit PCM the audio unit produced
-//! during the run.
+//! during the run. `--model` forces the Game Boy model (`dmg`, `mgb`, `sgb`, `cgb` or `agb`);
+//! `--sgb-border` returns the whole 256x224 buffer an SGB model composes instead of the usual
+//! 160x144 crop.
 //!
 //! `--window` presents each frame in a live window (minifb) sized to the native framebuffer times
 //! `--scale`, paced to 60 fps; keyboard input feeds the emulated keys and Esc or closing the
@@ -52,9 +54,6 @@ use gb_machine::{Renderer, RendererHandle};
 use gb_software_renderer as sw;
 use gb_video::{GbModel as VideoModel, SgbMemory, VideoRenderer};
 use rewind::{FNV_OFFSET_BASIS, FNV_PRIME, Ring, Snapshot};
-
-const SCREEN_WIDTH: usize = 160;
-const SCREEN_HEIGHT: usize = 144;
 
 /// `struct VFile` backed by a byte vector.
 struct VecFile {
@@ -301,29 +300,30 @@ fn store_sgb_block(target: &mut Option<Vec<u8>>, source: &[u8]) {
     }
 }
 
-/// Crops the renderer's top-left 160x144 screen out of its 256x224 (SGB-sized) buffer.
-fn copy_screen(pixels: &[u32], stride: usize, output: &mut [u32]) {
-    for y in 0..SCREEN_HEIGHT {
+/// Crops `width`x`height` pixels from the top-left of `pixels` (whose rows are `stride` long).
+fn copy_frame(pixels: &[u32], stride: usize, output: &mut [u32], width: usize, height: usize) {
+    for y in 0..height {
         let row = y * stride;
-        let source = &pixels[row..row + SCREEN_WIDTH];
-        output[y * SCREEN_WIDTH..][..SCREEN_WIDTH].copy_from_slice(source);
+        let source = &pixels[row..row + width];
+        output[y * width..][..width].copy_from_slice(source);
     }
 }
 
-/// Writes the 160x144 frame as a binary PPM (`P6`).
+/// Writes a `width`x`height` frame as a binary PPM (`P6`).
 ///
 /// The software renderer packs colours as `0x00BBGGRR` (`mColor` in the 32-bit build), so the PPM
 /// channels are taken from the low three bytes in red, green, blue order.
-fn write_ppm(path: &str, frame: &[u32]) -> Result<(), String> {
-    if frame.len() < SCREEN_WIDTH * SCREEN_HEIGHT {
+fn write_ppm(path: &str, frame: &[u32], width: usize, height: usize) -> Result<(), String> {
+    let expected = width * height;
+    if frame.len() < expected {
         return Err(format!(
-            "framebuffer is {} pixels, expected {SCREEN_WIDTH}x{SCREEN_HEIGHT}",
+            "framebuffer is {} pixels, expected {width}x{height}",
             frame.len()
         ));
     }
-    let mut data = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 3 + 16);
-    data.extend_from_slice(b"P6\n160 144\n255\n");
-    for &pixel in &frame[..SCREEN_WIDTH * SCREEN_HEIGHT] {
+    let mut data = Vec::with_capacity(expected * 3 + 16);
+    data.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for &pixel in &frame[..expected] {
         data.push((pixel & 0xFF) as u8);
         data.push(((pixel >> 8) & 0xFF) as u8);
         data.push(((pixel >> 16) & 0xFF) as u8);
@@ -390,6 +390,41 @@ fn hash_frame(frame: &[u32]) -> u64 {
     hash
 }
 
+/// A Game Boy model forced with `--model`; kept separate from the ROM header so the
+/// determinism of auto-detection is unchanged when the flag is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelArg {
+    Dmg,
+    Mgb,
+    Sgb,
+    Cgb,
+    Agb,
+}
+
+impl ModelArg {
+    /// The spelling tables use to read a model name.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Dmg => "DMG",
+            Self::Mgb => "MGB",
+            Self::Sgb => "SGB",
+            Self::Cgb => "CGB",
+            Self::Agb => "AGB",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "dmg" => Some(Self::Dmg),
+            "mgb" => Some(Self::Mgb),
+            "sgb" => Some(Self::Sgb),
+            "cgb" => Some(Self::Cgb),
+            "agb" => Some(Self::Agb),
+            _ => None,
+        }
+    }
+}
+
 struct Args {
     rom: String,
     frames: u32,
@@ -409,6 +444,8 @@ struct Args {
     rewind_max: usize,
     rewind_to: Option<u32>,
     script: Option<String>,
+    model: Option<ModelArg>,
+    sgb_border: bool,
 }
 
 impl Args {
@@ -444,6 +481,8 @@ fn parse_args() -> Result<Args, String> {
     let mut rewind_max_given = false;
     let mut rewind_to = None;
     let mut script = None;
+    let mut model = None;
+    let mut sgb_border = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -539,6 +578,15 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| "--script needs a path".to_owned())?;
                 script = Some(value);
             }
+            "--model" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--model needs a value".to_owned())?;
+                model = Some(ModelArg::parse(&value).ok_or_else(|| {
+                    format!("invalid model: {value} (expected dmg, mgb, sgb, cgb or agb)")
+                })?);
+            }
+            "--sgb-border" => sgb_border = true,
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -579,6 +627,7 @@ fn parse_args() -> Result<Args, String> {
         rom: rom.ok_or_else(|| {
             "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
              [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
+             [--model dmg|mgb|sgb|cgb|agb] [--sgb-border] \
              [--window [--scale N] [--audio] [--rewind [--rewind-max N]]] \
              [--window-dry-run [--scale N] [--audio-dry-run] [--rewind [--rewind-max N]]] \
              [--audio-dry-run] [--rewind-to FRAME] [--script PATH]"
@@ -601,6 +650,8 @@ fn parse_args() -> Result<Args, String> {
         rewind_max,
         rewind_to,
         script,
+        model,
+        sgb_border,
     })
 }
 
@@ -676,20 +727,22 @@ fn gb_restore_state(
     gb_sync_renderer(core, renderer_handle)
 }
 
-/// Copies the renderer's visible 160x144 screen into `framebuffer`.
+/// Copies the renderer's visible `width`x`height` screen into `framebuffer`.
 fn gb_capture_frame(
     renderer_handle: &RendererHandle,
     framebuffer: &mut [u32],
+    width: usize,
+    height: usize,
 ) -> Result<(), String> {
     let guard = renderer_handle.borrow();
     let Some(renderer) = guard.as_ref() else {
         return Err("no renderer installed".to_owned());
     };
     let (stride, pixels) = renderer.get_pixels();
-    if stride == 0 || pixels.len() < stride * SCREEN_HEIGHT {
+    if stride < width || pixels.len() < stride * height {
         return Err("the renderer produced no framebuffer".to_owned());
     }
-    copy_screen(pixels, stride, framebuffer);
+    copy_frame(pixels, stride, framebuffer, width, height);
     Ok(())
 }
 
@@ -704,6 +757,8 @@ fn gb_rewind_to(
     ring: &Ring,
     framebuffer: &mut [u32],
     target: u32,
+    width: usize,
+    height: usize,
 ) -> Result<(), String> {
     let target_state = ring
         .get(target)
@@ -724,8 +779,34 @@ fn gb_rewind_to(
     if let Some(mut system) = core.system_mut() {
         system.audio_buffer.clear();
     }
-    gb_capture_frame(renderer_handle, framebuffer)?;
+    gb_capture_frame(renderer_handle, framebuffer, width, height)?;
     gb_restore_state(core, renderer_handle, &target_state.state)
+}
+
+/// Forwards `--model` to every per-class model key [`GbCore::reset`] consults.
+///
+/// The core picks one key from the ROM header's valid models, so writing all five makes the
+/// choice take effect regardless of which class the cartridge advertises.
+fn force_gb_model(core: &mut GbCore, model: ModelArg) {
+    let name = model.name();
+    for key in [
+        "gb.model",
+        "sgb.model",
+        "cgb.model",
+        "cgb.hybridModel",
+        "cgb.sgbModel",
+    ] {
+        core.config_mut().set_value(key, Some(name));
+    }
+}
+
+/// Turns on SGB border composition in the machine and its renderer.
+fn enable_sgb_border(core: &mut GbCore) {
+    let Some(mut system) = core.system_mut() else {
+        return;
+    };
+    system.video.sgb_borders = true;
+    system.video.renderer_mut().enable_sgb_border(true);
 }
 
 fn main() -> ExitCode {
@@ -770,6 +851,10 @@ fn main() -> ExitCode {
     };
 
     if gba::is_gba_rom(&rom) {
+        if args.model.is_some() || args.sgb_border {
+            eprintln!("mgba-pure: --model and --sgb-border are Game Boy options");
+            return ExitCode::FAILURE;
+        }
         return gba::run(
             &args.rom,
             rom,
@@ -805,6 +890,9 @@ fn main() -> ExitCode {
         skip_bios: true,
         ..CoreOptions::default()
     });
+    if let Some(model) = args.model {
+        force_gb_model(&mut core, model);
+    }
     if !core.init() {
         eprintln!("mgba-pure: core initialisation failed");
         return ExitCode::FAILURE;
@@ -863,6 +951,9 @@ fn main() -> ExitCode {
         }
         println!("state: loaded {path} ({} bytes)", state.len());
     }
+    if args.sgb_border {
+        enable_sgb_border(&mut core);
+    }
     let (model, title) = {
         let Some(system) = core.system() else {
             eprintln!("mgba-pure: core has no machine after reset");
@@ -881,6 +972,15 @@ fn main() -> ExitCode {
             .collect::<String>();
         (model, title)
     };
+    // The machine composes an SGB border whenever the model is SGB; the frontend keeps its
+    // existing 160x144 crop unless `--sgb-border` asks for the whole 256x224 buffer.
+    let sgb_border = args.sgb_border && core.current_video_size() == (256, 224);
+    let (screen_width, screen_height) = if sgb_border { (256, 224) } else { (160, 144) };
+    if args.sgb_border && !sgb_border {
+        eprintln!(
+            "mgba-pure: --sgb-border has no effect: model {model} does not compose an SGB border"
+        );
+    }
 
     println!("ROM: {} ({rom_len} bytes)", args.rom);
     println!("model: {model}");
@@ -900,9 +1000,9 @@ fn main() -> ExitCode {
             let Some(path) = path else {
                 return Ok(());
             };
-            let mut frame = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
-            gb_capture_frame(&screenshot_handle, &mut frame)?;
-            write_ppm(path, &frame)
+            let mut frame = vec![0u32; screen_width * screen_height];
+            gb_capture_frame(&screenshot_handle, &mut frame, screen_width, screen_height)?;
+            write_ppm(path, &frame, screen_width, screen_height)
         });
         let hook_core = Rc::clone(&core);
         let hook_handle = renderer_handle.clone();
@@ -917,7 +1017,7 @@ fn main() -> ExitCode {
             path,
             screenshot,
             Some(state_loaded),
-            (SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32),
+            (screen_width as u32, screen_height as u32),
         ) {
             Ok(runtime) => {
                 println!(
@@ -937,8 +1037,8 @@ fn main() -> ExitCode {
     let mut presentation = if args.window {
         match present::Presentation::new(
             "mgba-pure",
-            SCREEN_WIDTH,
-            SCREEN_HEIGHT,
+            screen_width,
+            screen_height,
             present::PresentOptions {
                 scale: args.scale,
                 dry_run: args.window_dry_run,
@@ -985,7 +1085,7 @@ fn main() -> ExitCode {
     }
     let mut frame_hashes: Vec<u64> = Vec::new();
 
-    let mut framebuffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut framebuffer = vec![0u32; screen_width * screen_height];
     let mut summary = FNV_OFFSET_BASIS;
     let mut position = 0u32;
     // The machine's audio buffer is the frontend hand-off; drain it every frame so it does not
@@ -1018,6 +1118,8 @@ fn main() -> ExitCode {
                 ring,
                 &mut framebuffer,
                 target,
+                screen_width,
+                screen_height,
             ) {
                 eprintln!("mgba-pure: {message}");
                 return ExitCode::FAILURE;
@@ -1030,7 +1132,7 @@ fn main() -> ExitCode {
             let Some(presentation) = presentation.as_mut() else {
                 continue;
             };
-            if let Err(message) = presentation.present(&framebuffer, SCREEN_WIDTH) {
+            if let Err(message) = presentation.present(&framebuffer, screen_width) {
                 eprintln!("mgba-pure: {message}");
                 return ExitCode::FAILURE;
             }
@@ -1066,7 +1168,12 @@ fn main() -> ExitCode {
             cheats.apply(&mut core.borrow_mut());
         }
 
-        if let Err(message) = gb_capture_frame(&renderer_handle, &mut framebuffer) {
+        if let Err(message) = gb_capture_frame(
+            &renderer_handle,
+            &mut framebuffer,
+            screen_width,
+            screen_height,
+        ) {
             eprintln!("mgba-pure: {message}");
             return ExitCode::FAILURE;
         }
@@ -1086,7 +1193,7 @@ fn main() -> ExitCode {
 
         let mut keep_running = true;
         if let Some(presentation) = presentation.as_mut() {
-            match presentation.present(&framebuffer, SCREEN_WIDTH) {
+            match presentation.present(&framebuffer, screen_width) {
                 Ok(open) => keep_running = open,
                 Err(message) => {
                     eprintln!("mgba-pure: {message}");
@@ -1140,6 +1247,8 @@ fn main() -> ExitCode {
             ring,
             &mut framebuffer,
             target,
+            screen_width,
+            screen_height,
         ) {
             eprintln!("mgba-pure: {message}");
             return ExitCode::FAILURE;
@@ -1181,7 +1290,7 @@ fn main() -> ExitCode {
         audio.report();
     }
     if let Some(path) = args.ppm.as_deref() {
-        if let Err(message) = write_ppm(path, &framebuffer) {
+        if let Err(message) = write_ppm(path, &framebuffer, screen_width, screen_height) {
             eprintln!("mgba-pure: {message}");
             return ExitCode::FAILURE;
         }

@@ -1,9 +1,10 @@
 //! Live window presentation for the runner.
 //!
 //! The window is a [`minifb`] window sized to an integer multiple of the native framebuffer
-//! (160x144 for Game Boy, 240x160 for Game Boy Advance). Every emulated frame is converted from
-//! the renderer's `0x00BBGGRR` pixels to minifb's `0RGB` layout and blitted; minifb's rate
-//! limiter paces the loop to 60 frames per second.
+//! (160x144 for Game Boy, 256x224 when the full SGB border is presented, 240x160 for Game Boy
+//! Advance). Every emulated frame is converted from the renderer's `0x00BBGGRR` pixels to
+//! minifb's `0RGB` layout and blitted; minifb's rate limiter paces the loop to 60 frames per
+//! second.
 //!
 //! [`Presentation::keys`] reports the currently pressed emulator buttons, using the bit layout of
 //! `enum GBKey` / `enum GBAKey` (active high). Game Boy uses the low eight bits and reads them

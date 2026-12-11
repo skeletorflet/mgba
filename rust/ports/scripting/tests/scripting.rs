@@ -566,6 +566,27 @@ fn keys_registers_and_info() {
 }
 
 #[test]
+fn frame_count_reports_advanced_frames() {
+    let harness = harness();
+    run(
+        &harness,
+        "frame_count.lua",
+        r#"
+        assert(emu:frameCount() == 0)
+        assert(emu:currentFrame() == 0)
+        assert(emu:cycleCount() == emu:currentCycle())
+        emu:runFrame()
+        emu:runFrame()
+        emu:runFrame()
+        assert(emu:frameCount() == 3)
+        assert(emu:frameCount() == emu:currentFrame())
+        assert(emu:cycleCount() == emu:currentCycle())
+        "#,
+    );
+    assert_eq!(harness.core.state.borrow().frame, 3);
+}
+
+#[test]
 fn frame_advance_events_and_callbacks() {
     let harness = harness();
     run(
