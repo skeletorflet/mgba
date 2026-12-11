@@ -14,6 +14,11 @@
 //! run. `--audio` (or the `--window` default) resamples the audio unit's 32768 Hz output to the
 //! default output device and plays it from a bounded ring buffer; the audio buffer is drained
 //! every frame so it never grows without bound.
+//!
+//! `--rewind` / `--rewind-to` keep a ring of savestates (via [`crate::rewind`]). Restoring one
+//! also replays the saved display registers into the rasterizer, because `video.restore` resets
+//! it; the frame before the target is replayed from its captured state so a rewound PPM/WAV
+//! matches a direct run of that many frames.
 
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
@@ -28,10 +33,9 @@ use gba_bios::{Bios, ExecutionMode as BiosMode, Gba as BiosGba};
 use gba_core::{CoreOptions, GbaCore, GbaSystem, SystemHost, VecFile, VideoMemory, VideoSink};
 use gba_memory::{LsmDirection as MemoryLsmDirection, MemoryHost as _};
 use gba_software_renderer::{Renderer, RendererHost};
-use gba_video::VideoRenderer as _;
+use gba_video::{VideoHost as _, VideoRenderer as _};
 
-const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+use crate::rewind::{FNV_OFFSET_BASIS, FNV_PRIME, Ring, Snapshot};
 
 /// `REG_DISPCNT >> 1`.
 const REG_DISPCNT: usize = 0x000 >> 1;
@@ -187,6 +191,8 @@ pub struct RunOptions<'a> {
     pub present: Option<crate::present::PresentOptions>,
     /// Live audio settings; `None` keeps the headless path.
     pub audio: Option<crate::audio::Request>,
+    /// Rewind ring settings; `None` disables capture.
+    pub rewind: Option<crate::rewind::Options>,
 }
 
 /// Runs a GBA ROM, printing the same style of summary as the Game Boy path.
@@ -210,6 +216,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         cheats: cheat_codes,
         present: present_options,
         audio: audio_request,
+        rewind,
     } = options;
     let StatePaths {
         save: save_state,
@@ -328,12 +335,68 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     let capture_audio = wav.is_some() || audio.is_some();
     let mut wav_samples = Vec::new();
 
-    let mut summary = FNV_OFFSET_BASIS;
-    let mut completed = 0u32;
-    for frame_number in 0..frames {
-        if let Some(presentation) = presentation.as_ref() {
-            core.set_keys(u32::from(presentation.keys()));
+    let defer_hashes = rewind.is_some_and(|options| options.target.is_some());
+    let mut ring = rewind.map(|options| Ring::new(options.max_frames));
+    // A rewind to frame 0 has no frame to redraw; keep the rasterizer's initial buffer instead.
+    let mut initial_pixels = (0usize, Vec::new());
+    if let Some(ring) = ring.as_mut() {
+        {
+            let rasterizer = renderer.borrow();
+            let (stride, pixels) = rasterizer.get_pixels();
+            initial_pixels = (stride, pixels.to_vec());
         }
+        ring.push(Snapshot {
+            position: 0,
+            state: core.save_state(),
+            hash: 0,
+            keys: 0,
+            audio_len: 0,
+        });
+    }
+    let mut frame_hashes: Vec<u64> = Vec::new();
+    let mut summary = FNV_OFFSET_BASIS;
+    let mut position = 0u32;
+    let mut executions = 0u32;
+    while executions < frames {
+        executions += 1;
+
+        // Backspace (or the dry-run script) steps the timeline back one frame. The restored
+        // position needs a captured predecessor to replay the pixels that were on screen then.
+        let rewind_requested = match (presentation.as_mut(), rewind) {
+            (Some(presentation), Some(options)) if options.interactive => {
+                presentation.rewind_pressed()
+            }
+            _ => false,
+        };
+        if rewind_requested
+            && let Some(ring) = ring.as_mut()
+            && position > 0
+            && (position == 1 || ring.get(position - 2).is_some())
+        {
+            let target = position - 1;
+            let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
+            let hash = ring.get(target).map_or(0, |snapshot| snapshot.hash);
+            gba_rewind_to(&mut core, &renderer, ring, &initial_pixels, target)?;
+            ring.truncate_after(target);
+            position = target;
+            wav_samples.truncate(audio_len);
+            frame_hashes.truncate(target as usize);
+            println!("rewind: frame {target} ({hash:016x})");
+            if let Some(presentation) = presentation.as_mut() {
+                let rasterizer = renderer.borrow();
+                let (stride, pixels) = rasterizer.get_pixels();
+                presentation.present(pixels, stride)?;
+            }
+            continue;
+        }
+
+        let keys = if let Some(presentation) = presentation.as_ref() {
+            let keys = presentation.keys();
+            core.set_keys(u32::from(keys));
+            keys
+        } else {
+            0
+        };
         let before = core.system().map_or(0, GbaSystem::frame_counter);
         core.run_frame();
         let after = core
@@ -342,7 +405,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
             .frame_counter();
         if after == before {
             return Err(format!(
-                "the machine did not advance a frame at frame {frame_number}"
+                "the machine did not advance a frame at frame {executions}"
             ));
         }
 
@@ -361,18 +424,33 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
             }
         }
 
-        let system = core
-            .system()
-            .ok_or_else(|| "GBA core has no machine while running".to_owned())?;
-        let hash = hash_visible_state(system.host());
-        for byte in hash.to_le_bytes() {
-            summary ^= u64::from(byte);
-            summary = summary.wrapping_mul(FNV_PRIME);
+        let hash = {
+            let system = core
+                .system()
+                .ok_or_else(|| "GBA core has no machine while running".to_owned())?;
+            hash_visible_state(system.host())
+        };
+        if ring.is_some() {
+            frame_hashes.push(hash);
+        } else {
+            for byte in hash.to_le_bytes() {
+                summary ^= u64::from(byte);
+                summary = summary.wrapping_mul(FNV_PRIME);
+            }
         }
-        if hashes {
-            println!("frame {frame_number}: {hash:016x}");
+        if hashes && !defer_hashes {
+            println!("frame {position}: {hash:016x}");
         }
-        completed += 1;
+        if let Some(ring) = ring.as_mut() {
+            ring.push(Snapshot {
+                position: position + 1,
+                state: core.save_state(),
+                hash,
+                keys,
+                audio_len: wav_samples.len(),
+            });
+        }
+        position += 1;
 
         let open = if let Some(presentation) = presentation.as_mut() {
             let rasterizer = renderer.borrow();
@@ -384,6 +462,33 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         if !open {
             break;
         }
+    }
+
+    if let Some(target) = rewind.and_then(|options| options.target) {
+        let ring = ring.as_mut().expect("rewind options create a ring");
+        if ring.get(target).is_none() {
+            return Err(format!(
+                "cannot rewind to frame {target}: the ring holds {}",
+                ring.span().map_or_else(
+                    || "nothing".to_owned(),
+                    |(first, last)| format!("frames {first}..={last}")
+                )
+            ));
+        }
+        let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
+        gba_rewind_to(&mut core, &renderer, ring, &initial_pixels, target)?;
+        position = target;
+        wav_samples.truncate(audio_len);
+        frame_hashes.truncate(target as usize);
+        ring.truncate_after(target);
+        if hashes {
+            for (number, hash) in frame_hashes.iter().enumerate() {
+                println!("frame {number}: {hash:016x}");
+            }
+        }
+    }
+    if ring.is_some() {
+        summary = crate::rewind::summary(&frame_hashes);
     }
 
     let system = core
@@ -403,7 +508,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
         .as_ref()
         .map_or(0, |video| video.renderer().frames_presented);
 
-    println!("frames: {completed}");
+    println!("frames: {position}");
     println!("pc: 0x{pc:08X}");
     println!("mode: {mode}");
     println!("clock: {} cycles", system.host().clock.global_cycles);
@@ -413,6 +518,9 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     );
     println!("summary: {summary:016x}");
     println!("renderer: software, {rendered} frames presented");
+    if let Some(ring) = &ring {
+        println!("{}", ring.report());
+    }
     if let Some(presentation) = &presentation {
         crate::report_window(presentation);
     }
@@ -473,6 +581,81 @@ fn hash_visible_state(host: &SystemHost) -> u64 {
         feed(&host.io.io()[index].to_le_bytes());
     }
     hash
+}
+
+/// Loads a Game Boy Advance savestate.
+///
+/// `load_state` restores the video unit before the I/O page, so the video unit schedules its
+/// next event from the pre-load VCOUNT/DISPSTAT; replaying the restore (all assignments are
+/// idempotent) lets it see the saved registers, which keeps the frame clock aligned.
+fn gba_restore_state(core: &mut GbaCore, state: &[u8]) -> Result<(), String> {
+    if !core.load_state(state) || !core.load_state(state) {
+        return Err(format!("invalid save state ({} bytes)", state.len()));
+    }
+    // `video.restore` resets the renderer, which clears its latched display registers. Replaying
+    // the restored I/O page the way `GBAVideoAssociateRenderer` does puts the rasterizer back in
+    // the state the saved frame was drawn with, so a replayed frame draws matching pixels.
+    let Some(system) = core.system_mut() else {
+        return Err("GBA core has no machine after loading a state".to_owned());
+    };
+    let host = system.host_mut();
+    let mut units = host.units.borrow_mut();
+    let Some(video) = units.video.as_mut() else {
+        return Err("GBA machine has no video unit".to_owned());
+    };
+    let renderer = video.renderer_mut();
+    renderer.write_video_register(
+        gba_video::reg::DISPCNT,
+        host.read_io(gba_video::reg::DISPCNT),
+    );
+    renderer.write_video_register(
+        gba_video::reg::STEREOCNT,
+        host.read_io(gba_video::reg::STEREOCNT),
+    );
+    let mut address = gba_video::reg::BG0CNT;
+    while address < 0x56 {
+        // `video.c` skips the reserved halfword at 0x4E.
+        if address != 0x4E {
+            renderer.write_video_register(address, host.read_io(address));
+        }
+        address += 2;
+    }
+    Ok(())
+}
+
+/// Restores `target` and rebuilds the last frame it drew in the rasterizer's output buffer.
+///
+/// The pixels are not part of a savestate, so the frame before the target is replayed from its
+/// own captured state with the keys held during it; the target state is restored afterwards.
+fn gba_rewind_to(
+    core: &mut GbaCore,
+    renderer: &Rc<RefCell<Renderer>>,
+    ring: &Ring,
+    initial_pixels: &(usize, Vec<u32>),
+    target: u32,
+) -> Result<(), String> {
+    let target_state = ring
+        .get(target)
+        .ok_or_else(|| format!("frame {target} is no longer in the rewind ring"))?;
+    gba_restore_state(core, &target_state.state)?;
+    if target == 0 {
+        // A direct `--frames 0` run leaves the freshly created rasterizer buffer in place.
+        renderer
+            .borrow_mut()
+            .put_pixels(initial_pixels.0, &initial_pixels.1);
+        return Ok(());
+    }
+    let Some(previous) = ring.get(target - 1) else {
+        return Ok(());
+    };
+    let keys = ring.get(target).map_or(0, |snapshot| snapshot.keys);
+    gba_restore_state(core, &previous.state)?;
+    core.set_keys(u32::from(keys));
+    core.run_frame();
+    if let Some(system) = core.system_mut() {
+        system.host_mut().audio_buffer.clear();
+    }
+    gba_restore_state(core, &target_state.state)
 }
 
 /// `arm-core`'s memory seam over the board.

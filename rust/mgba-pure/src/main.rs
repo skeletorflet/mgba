@@ -20,6 +20,12 @@
 //! pipeline with a simulated consumer, for headless smoke tests. A missing output device is fatal
 //! (exit code 1) only for an explicit `--audio`; the `--window` default warns and continues
 //! silently, so the run still exits 0.
+//!
+//! `--rewind` keeps a bounded ring of savestates (`--rewind-max`, default 600 frames) and makes
+//! Backspace step the live window back one frame; `--rewind-to N` finishes a headless run at
+//! frame N after executing `--frames`, restoring the exact captured state, frame hash and pixels.
+//! Both cores capture every frame (see [`rewind`]), which is what makes the restored state
+//! byte-identical to a direct run of N frames.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -30,6 +36,7 @@ mod audio;
 mod cheat;
 mod gba;
 mod present;
+mod rewind;
 
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
@@ -37,12 +44,10 @@ use gb_core::{
 use gb_machine::{Renderer, RendererHandle};
 use gb_software_renderer as sw;
 use gb_video::{GbModel as VideoModel, VideoRenderer};
+use rewind::{FNV_OFFSET_BASIS, FNV_PRIME, Ring, Snapshot};
 
 const SCREEN_WIDTH: usize = 160;
 const SCREEN_HEIGHT: usize = 144;
-
-const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
 
 /// `struct VFile` backed by a byte vector.
 struct VecFile {
@@ -347,6 +352,21 @@ struct Args {
     window_dry_run: bool,
     audio: bool,
     audio_dry_run: bool,
+    rewind: bool,
+    rewind_max: usize,
+    rewind_to: Option<u32>,
+}
+
+impl Args {
+    /// The ring settings for this run; `None` leaves rewind capture disabled.
+    #[must_use]
+    fn rewind_options(&self) -> Option<rewind::Options> {
+        (self.rewind || self.rewind_to.is_some()).then_some(rewind::Options {
+            interactive: self.rewind,
+            max_frames: self.rewind_max,
+            target: self.rewind_to,
+        })
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -365,6 +385,10 @@ fn parse_args() -> Result<Args, String> {
     let mut window_dry_run = false;
     let mut audio = false;
     let mut audio_dry_run = false;
+    let mut rewind = false;
+    let mut rewind_max = 600usize;
+    let mut rewind_max_given = false;
+    let mut rewind_to = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -431,6 +455,29 @@ fn parse_args() -> Result<Args, String> {
             }
             "--audio" => audio = true,
             "--audio-dry-run" => audio_dry_run = true,
+            "--rewind" => rewind = true,
+            "--rewind-max" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--rewind-max needs a value".to_owned())?;
+                rewind_max = value
+                    .parse()
+                    .map_err(|_| format!("invalid rewind history: {value}"))?;
+                if rewind_max == 0 {
+                    return Err("rewind history must be at least 1 frame".to_owned());
+                }
+                rewind_max_given = true;
+            }
+            "--rewind-to" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--rewind-to needs a frame".to_owned())?;
+                rewind_to = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("invalid rewind frame: {value}"))?,
+                );
+            }
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -454,12 +501,26 @@ fn parse_args() -> Result<Args, String> {
     if audio && window_dry_run {
         return Err("--audio requires a real window; use --audio-dry-run".to_owned());
     }
+    if rewind_max_given && !rewind && rewind_to.is_none() {
+        return Err("--rewind-max requires --rewind or --rewind-to".to_owned());
+    }
+    if rewind_to.is_some() && window {
+        return Err("--rewind-to is a headless flag; it cannot be combined with --window".to_owned());
+    }
+    if let Some(target) = rewind_to
+        && target > frames
+    {
+        return Err(format!(
+            "--rewind-to {target} is beyond the {frames}-frame run"
+        ));
+    }
     Ok(Args {
         rom: rom.ok_or_else(|| {
             "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
              [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
-             [--window [--scale N] [--audio]] [--window-dry-run [--scale N] [--audio-dry-run]] \
-             [--audio-dry-run]"
+             [--window [--scale N] [--audio] [--rewind [--rewind-max N]]] \
+             [--window-dry-run [--scale N] [--audio-dry-run] [--rewind [--rewind-max N]]] \
+             [--audio-dry-run] [--rewind-to FRAME]"
                 .to_owned()
         })?,
         frames,
@@ -475,6 +536,9 @@ fn parse_args() -> Result<Args, String> {
         window_dry_run,
         audio,
         audio_dry_run,
+        rewind,
+        rewind_max,
+        rewind_to,
     })
 }
 
@@ -515,6 +579,90 @@ fn report_window(presentation: &present::Presentation) {
 
 fn program_counter(cpu: &sm83::CpuState) -> u16 {
     cpu.regs.pc
+}
+
+/// Refills the software renderer's VRAM/OAM mirrors from the machine after a state load.
+///
+/// Loading a state re-initialises the video unit, which clears the renderer's private copy of
+/// VRAM and OAM; the state replaces the machine's memory wholesale, so the mirrors are synced
+/// from the restored machine afterwards.
+fn gb_sync_renderer(
+    core: &GbCore,
+    renderer_handle: &RendererHandle,
+) -> Result<(), String> {
+    let Some(system) = core.system() else {
+        return Err("core has no machine after loading a state".to_owned());
+    };
+    let mut guard = renderer_handle.borrow_mut();
+    let Some(renderer) = guard.as_mut() else {
+        return Err("no renderer installed".to_owned());
+    };
+    renderer.sync_memory(&system.vram, &system.oam);
+    Ok(())
+}
+
+/// Restores a Game Boy savestate and refills the software renderer's VRAM/OAM mirrors.
+fn gb_restore_state(
+    core: &mut GbCore,
+    renderer_handle: &RendererHandle,
+    state: &[u8],
+) -> Result<(), String> {
+    if !core.load_state(state) {
+        return Err(format!("invalid save state ({} bytes)", state.len()));
+    }
+    gb_sync_renderer(core, renderer_handle)
+}
+
+/// Copies the renderer's visible 160x144 screen into `framebuffer`.
+fn gb_capture_frame(
+    renderer_handle: &RendererHandle,
+    framebuffer: &mut [u32],
+) -> Result<(), String> {
+    let guard = renderer_handle.borrow();
+    let Some(renderer) = guard.as_ref() else {
+        return Err("no renderer installed".to_owned());
+    };
+    let (stride, pixels) = renderer.get_pixels();
+    if stride == 0 || pixels.len() < stride * SCREEN_HEIGHT {
+        return Err("the renderer produced no framebuffer".to_owned());
+    }
+    copy_screen(pixels, stride, framebuffer);
+    Ok(())
+}
+
+/// Restores `target` and rebuilds the last frame it drew (`F(target - 1)`) into `framebuffer`.
+///
+/// The pixels are not part of a savestate, so the frame before the target is replayed from its
+/// own captured state with the keys that were held during it. The target state is restored
+/// afterwards, which leaves the machine exactly at the requested frame.
+fn gb_rewind_to(
+    core: &mut GbCore,
+    renderer_handle: &RendererHandle,
+    ring: &Ring,
+    framebuffer: &mut [u32],
+    target: u32,
+) -> Result<(), String> {
+    let target_state = ring
+        .get(target)
+        .ok_or_else(|| format!("frame {target} is no longer in the rewind ring"))?;
+    gb_restore_state(core, renderer_handle, &target_state.state)?;
+    if target == 0 {
+        // A direct `--frames 0` run never draws; its `--ppm` is the zeroed hand-off buffer.
+        framebuffer.fill(0);
+        return Ok(());
+    }
+    let Some(previous) = ring.get(target - 1) else {
+        return Ok(());
+    };
+    let keys = ring.get(target).map_or(0, |snapshot| snapshot.keys);
+    gb_restore_state(core, renderer_handle, &previous.state)?;
+    core.set_keys(u32::from(keys & 0xFF));
+    core.run_frame();
+    if let Some(mut system) = core.system_mut() {
+        system.audio_buffer.clear();
+    }
+    gb_capture_frame(renderer_handle, framebuffer)?;
+    gb_restore_state(core, renderer_handle, &target_state.state)
 }
 
 fn main() -> ExitCode {
@@ -577,6 +725,7 @@ fn main() -> ExitCode {
                     dry_run: args.window_dry_run,
                 }),
                 audio: audio_request,
+                rewind: args.rewind_options(),
             },
         );
     }
@@ -644,20 +793,10 @@ fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        // The state replaces the machine's VRAM/OAM wholesale, so refill the software
-        // renderer's own copy after the video unit re-initialised it.
-        let Some(system) = core.system() else {
-            eprintln!("mgba-pure: core has no machine after loading a state");
+        if let Err(message) = gb_sync_renderer(&core, &renderer_handle) {
+            eprintln!("mgba-pure: {message}");
             return ExitCode::FAILURE;
-        };
-        let mut guard = renderer_handle.borrow_mut();
-        let Some(renderer) = guard.as_mut() else {
-            eprintln!("mgba-pure: no renderer installed");
-            return ExitCode::FAILURE;
-        };
-        renderer.sync_memory(&system.vram, &system.oam);
-        drop(guard);
-        drop(system);
+        }
         println!("state: loaded {path} ({} bytes)", state.len());
     }
     let (model, title) = {
@@ -724,17 +863,77 @@ fn main() -> ExitCode {
         },
     };
 
+    let rewind_options = args.rewind_options();
+    let defer_hashes = rewind_options.is_some_and(|options| options.target.is_some());
+    let mut ring = rewind_options.map(|options| Ring::new(options.max_frames));
+    if let Some(ring) = ring.as_mut() {
+        // Position 0 is the machine right after reset (or after `--load-state`), so a rewind to
+        // frame 0 can report its pc and savestate exactly like a `--frames 0` run.
+        ring.push(Snapshot {
+            position: 0,
+            state: core.save_state(),
+            hash: 0,
+            keys: 0,
+            audio_len: 0,
+        });
+    }
+    let mut frame_hashes: Vec<u64> = Vec::new();
+
     let mut framebuffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     let mut summary = FNV_OFFSET_BASIS;
-    let mut completed = 0u32;
+    let mut position = 0u32;
     // The machine's audio buffer is the frontend hand-off; drain it every frame so it does not
     // grow without bound (and so a save state stays inside `gb_core::STATE_SIZE`). The collected
     // samples are exactly what the core had queued, preserving `--wav`.
     let mut audio_samples = Vec::new();
-    for frame_number in 0..args.frames {
-        if let Some(presentation) = presentation.as_ref() {
-            core.set_keys(u32::from(presentation.keys() & 0xFF));
+    let mut executions = 0u32;
+    while executions < args.frames {
+        executions += 1;
+
+        // Backspace (or the dry-run script) steps the timeline back one frame. The restored
+        // position needs a captured predecessor to replay the pixels that were on screen then.
+        let rewind_requested = match (presentation.as_mut(), rewind_options) {
+            (Some(presentation), Some(options)) if options.interactive => {
+                presentation.rewind_pressed()
+            }
+            _ => false,
+        };
+        if rewind_requested
+            && let Some(ring) = ring.as_mut()
+            && position > 0
+            && (position == 1 || ring.get(position - 2).is_some())
+        {
+            let target = position - 1;
+            let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
+            let hash = ring.get(target).map_or(0, |snapshot| snapshot.hash);
+            if let Err(message) =
+                gb_rewind_to(&mut core, &renderer_handle, ring, &mut framebuffer, target)
+            {
+                eprintln!("mgba-pure: {message}");
+                return ExitCode::FAILURE;
+            }
+            ring.truncate_after(target);
+            position = target;
+            audio_samples.truncate(audio_len);
+            frame_hashes.truncate(target as usize);
+            println!("rewind: frame {target} ({hash:016x})");
+            let Some(presentation) = presentation.as_mut() else {
+                continue;
+            };
+            if let Err(message) = presentation.present(&framebuffer, SCREEN_WIDTH) {
+                eprintln!("mgba-pure: {message}");
+                return ExitCode::FAILURE;
+            }
+            continue;
         }
+
+        let keys = if let Some(presentation) = presentation.as_ref() {
+            let keys = presentation.keys() & 0xFF;
+            core.set_keys(u32::from(keys));
+            keys
+        } else {
+            0
+        };
         let before = core
             .system()
             .map_or(0, |system| system.frame_counter());
@@ -743,7 +942,7 @@ fn main() -> ExitCode {
             .system()
             .map_or(before, |system| system.frame_counter());
         if after == before {
-            eprintln!("mgba-pure: the machine did not advance a frame at frame {frame_number}");
+            eprintln!("mgba-pure: the machine did not advance a frame at frame {executions}");
             return ExitCode::FAILURE;
         }
 
@@ -751,29 +950,23 @@ fn main() -> ExitCode {
             cheats.apply(&mut core);
         }
 
-        {
-            let guard = renderer_handle.borrow();
-            let Some(renderer) = guard.as_ref() else {
-                eprintln!("mgba-pure: no renderer installed");
-                return ExitCode::FAILURE;
-            };
-            let (stride, pixels) = renderer.get_pixels();
-            if stride == 0 || pixels.len() < stride * SCREEN_HEIGHT {
-                eprintln!("mgba-pure: the renderer produced no framebuffer");
-                return ExitCode::FAILURE;
-            }
-            copy_screen(pixels, stride, &mut framebuffer);
+        if let Err(message) = gb_capture_frame(&renderer_handle, &mut framebuffer) {
+            eprintln!("mgba-pure: {message}");
+            return ExitCode::FAILURE;
         }
 
         let hash = hash_frame(&framebuffer);
-        for byte in hash.to_le_bytes() {
-            summary ^= u64::from(byte);
-            summary = summary.wrapping_mul(FNV_PRIME);
+        if ring.is_some() {
+            frame_hashes.push(hash);
+        } else {
+            for byte in hash.to_le_bytes() {
+                summary ^= u64::from(byte);
+                summary = summary.wrapping_mul(FNV_PRIME);
+            }
         }
-        if args.hashes {
-            println!("frame {frame_number}: {hash:016x}");
+        if args.hashes && !defer_hashes {
+            println!("frame {position}: {hash:016x}");
         }
-        completed += 1;
 
         let mut keep_running = true;
         if let Some(presentation) = presentation.as_mut() {
@@ -794,22 +987,69 @@ fn main() -> ExitCode {
                 audio.tick();
             }
         }
+        if let Some(ring) = ring.as_mut() {
+            ring.push(Snapshot {
+                position: position + 1,
+                state: core.save_state(),
+                hash,
+                keys,
+                audio_len: audio_samples.len(),
+            });
+        }
+        position += 1;
         if !keep_running {
             break;
         }
+    }
+
+    if let Some(target) = rewind_options.and_then(|options| options.target) {
+        let ring = ring.as_mut().expect("rewind options create a ring");
+        if ring.get(target).is_none() {
+            eprintln!(
+                "mgba-pure: cannot rewind to frame {target}: the ring holds {}",
+                ring.span().map_or_else(
+                    || "nothing".to_owned(),
+                    |(first, last)| format!("frames {first}..={last}")
+                )
+            );
+            return ExitCode::FAILURE;
+        }
+        let audio_len = ring.get(target).map_or(0, |snapshot| snapshot.audio_len);
+        if let Err(message) =
+            gb_rewind_to(&mut core, &renderer_handle, ring, &mut framebuffer, target)
+        {
+            eprintln!("mgba-pure: {message}");
+            return ExitCode::FAILURE;
+        }
+        position = target;
+        audio_samples.truncate(audio_len);
+        frame_hashes.truncate(target as usize);
+        ring.truncate_after(target);
+        if args.hashes {
+            for (number, hash) in frame_hashes.iter().enumerate() {
+                println!("frame {number}: {hash:016x}");
+            }
+        }
+    }
+    if ring.is_some() {
+        summary = rewind::summary(&frame_hashes);
     }
 
     let pc = core
         .system()
         .map_or(0, |system| program_counter(&system.cpu));
     let rendered = stats.borrow();
-    println!("frames: {completed}");
+    println!("frames: {position}");
     println!("pc: 0x{pc:04X}");
     println!("summary: {summary:016x}");
     println!(
         "renderer: {} frames, {} scanlines, {} draw ranges",
         rendered.frames, rendered.scanlines, rendered.draw_ranges
     );
+    drop(rendered);
+    if let Some(ring) = &ring {
+        println!("{}", ring.report());
+    }
     if let Some(presentation) = &presentation {
         report_window(presentation);
     }

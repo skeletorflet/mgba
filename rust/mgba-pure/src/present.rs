@@ -12,9 +12,10 @@
 //!
 //! A presentation can also run without a window (`dry_run`), which exercises the same framebuffer
 //! conversion and frame counting so the presentation path can be smoke-tested on a headless
-//! machine.
+//! machine. In dry-run mode a scripted Backspace press at two fixed polls drives the same rewind
+//! path a live window uses, so `--window-dry-run --rewind` covers it headlessly.
 
-use minifb::{Key, Scale, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
 
 /// Bit for `GBKey::A` / `GBAKey::A`.
 pub const KEY_A: u16 = 1 << 0;
@@ -68,6 +69,8 @@ pub struct Presentation {
     width: usize,
     height: usize,
     presented: u64,
+    /// Dry-run Backspace polls answered so far (the scripted rewind smoke test).
+    dry_run_polls: u32,
 }
 
 impl Presentation {
@@ -118,6 +121,7 @@ impl Presentation {
             width,
             height,
             presented: 0,
+            dry_run_polls: 0,
         })
     }
 
@@ -181,6 +185,21 @@ impl Presentation {
         press(Key::A, KEY_L);
         press(Key::S, KEY_R);
         keys
+    }
+
+    /// Whether a rewind step was requested.
+    ///
+    /// A live window reports Backspace presses (edge-triggered, so holding the key does not run
+    /// away); a dry run answers two scripted presses, which exercises the same rewind path and
+    /// still exits successfully. Poll this once per frame.
+    pub fn rewind_pressed(&mut self) -> bool {
+        match &self.backend {
+            Backend::Window(window) => window.is_key_pressed(Key::Backspace, KeyRepeat::No),
+            Backend::DryRun => {
+                self.dry_run_polls += 1;
+                self.dry_run_polls == 3 || self.dry_run_polls == 6
+            }
+        }
     }
 
     /// Frames presented so far (including dry-run frames).
