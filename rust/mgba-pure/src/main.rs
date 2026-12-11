@@ -9,7 +9,8 @@
 //! `gb_core::renderer`), so the framebuffer is composed here from the machine state the port
 //! exposes after each frame (`GbSystem::{vram, oam, io}` plus `Video::palette`).
 //! The [`Renderer`] implementation below is still the renderer the video unit calls; it records
-//! the draw callbacks so a run can prove the PPU produced scanlines.
+//! the draw callbacks so a run can prove the PPU produced scanlines, and `--ppm` writes the
+//! finished 160x144 framebuffer.
 
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -379,6 +380,27 @@ fn draw_sprites(
     }
 }
 
+/// Writes the composed 160x144 frame as a binary PPM (`P6`).
+///
+/// [`rgb5_to_rgb8`] packs colours as `0xAARRGGBB`, so the PPM channels are taken from the low
+/// three bytes in red, green, blue order.
+fn write_ppm(path: &str, frame: &[u32]) -> Result<(), String> {
+    if frame.len() < SCREEN_WIDTH * SCREEN_HEIGHT {
+        return Err(format!(
+            "framebuffer is {} pixels, expected {SCREEN_WIDTH}x{SCREEN_HEIGHT}",
+            frame.len()
+        ));
+    }
+    let mut data = Vec::with_capacity(SCREEN_WIDTH * SCREEN_HEIGHT * 3 + 16);
+    data.extend_from_slice(b"P6\n160 144\n255\n");
+    for &pixel in &frame[..SCREEN_WIDTH * SCREEN_HEIGHT] {
+        data.push(((pixel >> 16) & 0xFF) as u8);
+        data.push(((pixel >> 8) & 0xFF) as u8);
+        data.push((pixel & 0xFF) as u8);
+    }
+    std::fs::write(path, &data).map_err(|error| format!("cannot write {path}: {error}"))
+}
+
 fn hash_frame(frame: &[u32]) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     for pixel in frame {
@@ -470,11 +492,6 @@ fn main() -> ExitCode {
             args.hashes,
             args.ppm.as_deref(),
         );
-    }
-
-    if args.ppm.is_some() {
-        eprintln!("mgba-pure: --ppm is only supported for Game Boy Advance ROMs");
-        return ExitCode::FAILURE;
     }
 
     let mut core = GbCore::with_platform(Box::new(MemoryPlatform));
@@ -583,6 +600,13 @@ fn main() -> ExitCode {
         "renderer: {} frames, {} scanlines, {} draw ranges",
         rendered.frames, rendered.scanlines, rendered.draw_ranges
     );
+    if let Some(path) = args.ppm.as_deref() {
+        if let Err(message) = write_ppm(path, &framebuffer) {
+            eprintln!("mgba-pure: {message}");
+            return ExitCode::FAILURE;
+        }
+        println!("ppm: {path}");
+    }
 
     ExitCode::SUCCESS
 }
