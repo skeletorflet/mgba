@@ -56,8 +56,9 @@ cargo test --manifest-path rust/ports/gba-core/Cargo.toml
 
 ## Fuera de alcance
 
-- **FFmpeg** (`src/feature/ffmpeg`): el CLI está instalado, pero no las cabeceras de desarrollo
-  (`libavcodec`); el port queda bloqueado hasta instalar el SDK.
+- **FFmpeg** (`src/feature/ffmpeg`): encoder de vídeo, decoder y scaler portados y verificados
+  (FFV1/H.264, round-trips). Requiere el SDK LGPL en `rust/vendor/ffmpeg` (ignorado por git) y
+  `LIBCLANG_PATH` para bindgen. Las rutas de audio (AAC/FLAC/Vorbis, resampling) no están portadas.
 - **Frontends Qt/SDL/libretro**: UI alternativa; el producto usa el frontend Rust.
 - Plataformas no-Windows (3DS, Wii, Switch, PSP2, POSIX) y sus archivos de plataforma.
 
