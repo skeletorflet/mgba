@@ -1767,6 +1767,10 @@ uint32_t gcor_key_get(struct mCore* core) {
 	return core->getKeys(core);
 }
 
+void gcor_set_io(struct mCore* core, uint32_t address, uint16_t value) {
+	((struct GBA*) core->board)->memory.io[address >> 1] = value;
+}
+
 uint32_t gcor_frame_counter_core(struct mCore* core) {
 	return core->frameCounter(core);
 }

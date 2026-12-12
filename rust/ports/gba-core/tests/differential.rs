@@ -15,6 +15,7 @@ use gba_core::{
     ChecksumType, CoreConfig, CoreOptions, ExtraState, GbaCore, Override, PlatformKind,
     RegisterKind, StateExtdata, is_bios, is_mb, is_rom,
 };
+use gba_io::Io;
 use gba_overrides::SaveType;
 
 static ORACLE_LOCK: Mutex<()> = Mutex::new(());
@@ -129,6 +130,7 @@ unsafe extern "C" {
     fn gcor_key_add(core: *mut c_void, keys: u32);
     fn gcor_key_clear(core: *mut c_void, keys: u32);
     fn gcor_key_get(core: *mut c_void) -> u32;
+    fn gcor_set_io(core: *mut c_void, address: u32, value: u16);
 
     fn gcor_idle_optimization(core: *mut c_void) -> c_int;
     fn gcor_allow_opposing(core: *mut c_void) -> bool;
@@ -644,6 +646,47 @@ fn keys_match_c() {
             gcor_keys_last(core.ptr()),
             rust.system().unwrap().host().keys_last
         );
+    }
+}
+
+#[test]
+fn keypad_irq_matches_c() {
+    let _guard = ORACLE_LOCK.lock().expect("lock");
+    unsafe {
+        let core = CcCore::new();
+        let mut rust = rust_core();
+
+        // The keyirq test ROM drives KEYCNT in both OR and AND modes and checks the
+        // edge-triggered IRQ. Walk the same configurations and key transitions through both
+        // machines; `GBATestKeypadIRQ` owns `keysLast` and the IF bit.
+        for keycnt in [
+            0x4001u16, 0xC001, 0x4003, 0xC003, 0xC3FF, 0x0001, 0x4000, 0xC000,
+        ] {
+            gcor_set_io(core.ptr(), 0x132, keycnt);
+            rust.system_mut().unwrap().host_mut().io.io_mut()[0x132 >> 1] = keycnt;
+
+            for keys in [0u32, 1, 3, 2, 1, 0, 3, 0] {
+                gcor_key_set(core.ptr(), keys);
+                rust.set_keys(keys);
+
+                // A `KEYINPUT` read is state-neutral in `io.c`: it refreshes `keysActive` from
+                // the key callback and leaves `keysLast` to the keypad IRQ logic.
+                let value = Io::read(rust.system_mut().unwrap().host_mut(), 0x130);
+                assert_eq!(value, 0x3FF ^ keys as u16);
+
+                let host = rust.system().unwrap().host();
+                assert_eq!(
+                    gcor_keys_last(core.ptr()),
+                    host.keys_last,
+                    "keycnt={keycnt:#06X} keys={keys:#06X}"
+                );
+                assert_eq!(
+                    gcor_io(core.ptr(), 0x202),
+                    host.io.io()[0x202 >> 1],
+                    "keycnt={keycnt:#06X} keys={keys:#06X}"
+                );
+            }
+        }
     }
 }
 

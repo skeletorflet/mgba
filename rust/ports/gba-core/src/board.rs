@@ -67,8 +67,6 @@ const GBA_REG_IE: usize = 0x200 >> 1;
 const GBA_REG_IF: usize = 0x202 >> 1;
 const GBA_REG_IME: usize = 0x208 >> 1;
 const GBA_REG_POSTFLG: usize = 0x300 >> 1;
-const GBA_REG_KEYINPUT: usize = 0x130 >> 1;
-const GBA_REG_KEYCNT: usize = 0x132 >> 1;
 const GBA_REG_SOUNDCNT_X: usize = 0x084 >> 1;
 const GBA_REG_RCNT: usize = 0x134 >> 1;
 const GBA_REG_SIOCNT: usize = 0x128 >> 1;
@@ -843,22 +841,7 @@ impl SystemHost {
 
     /// `GBATestKeypadIRQ`.
     pub fn test_keypad_irq(&mut self) {
-        let keycnt = self.io.io()[GBA_REG_KEYCNT];
-        if keycnt & 0x4000 == 0 {
-            return;
-        }
-        let keys = self.keys_active;
-        let irq = if keycnt & 0x8000 != 0 {
-            // AND condition: all selected keys pressed.
-            let mask = keycnt & 0x3FF;
-            keys & mask == mask
-        } else {
-            // OR condition: any selected key pressed.
-            keys & (keycnt & 0x3FF) != 0
-        };
-        if irq {
-            self.raise_irq(0xC, 0);
-        }
+        Io::test_keypad_irq(self);
     }
 
     /// `GBAGetGameInfo`.
@@ -2203,7 +2186,9 @@ impl IoHost for SystemHost {
         self.io.io()[GBA_REG_RCNT]
     }
     fn read_keys(&mut self) {
-        self.keys_last = self.io.io()[GBA_REG_KEYINPUT];
+        // `GBAIORead` only refreshes `gba->keysActive` from the key callback; `gba->keysLast`
+        // belongs to `GBATestKeypadIRQ` and the `KEYCNT` merge. The port has no key callback
+        // here (keys arrive through `GbaCore::set_keys`), so a `KEYINPUT` read leaves it alone.
     }
     fn keys_active(&self) -> u16 {
         self.keys_active

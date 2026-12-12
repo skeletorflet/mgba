@@ -288,7 +288,7 @@ impl Io {
                     host.set_keys_last(keys_last & merged);
                 }
                 host.write_io(word_index(address), value);
-                test_keypad_irq(host);
+                Self::test_keypad_irq(host);
                 return;
             }
             WAITCNT => {
@@ -589,25 +589,28 @@ impl Io {
     }
 }
 
-/// `GBATestKeypadIRQ` from `gba.c`, called by the `KEYCNT` write.
-fn test_keypad_irq(host: &mut impl IoHost) {
-    let keys_last = host.keys_last();
-    let keys_active = host.keys_active();
-    let keycnt = host.read_io(word_index(KEYCNT));
-    if keycnt & 0x4000 == 0 {
-        return;
-    }
-    host.set_keys_last(keys_active);
-    let is_and = keycnt & 0x8000 != 0;
-    let keycnt = keycnt & 0x3FF;
-    if is_and && keycnt == (keys_active & keycnt) {
-        if keys_last == keys_active {
+impl Io {
+    /// `GBATestKeypadIRQ` from `gba.c`, called by the `KEYCNT` write and by
+    /// `_GBACoreSetKeys`/`_GBACoreAddKeys`/`_GBACoreClearKeys`.
+    pub fn test_keypad_irq(host: &mut impl IoHost) {
+        let keys_last = host.keys_last();
+        let keys_active = host.keys_active();
+        let keycnt = host.read_io(word_index(KEYCNT));
+        if keycnt & 0x4000 == 0 {
             return;
         }
-        host.raise_irq(GBA_IRQ_KEYPAD, 0);
-    } else if !is_and && (keys_active & keycnt) != 0 {
-        host.raise_irq(GBA_IRQ_KEYPAD, 0);
-    } else {
-        host.set_keys_last(0x400);
+        host.set_keys_last(keys_active);
+        let is_and = keycnt & 0x8000 != 0;
+        let keycnt = keycnt & 0x3FF;
+        if is_and && keycnt == (keys_active & keycnt) {
+            if keys_last == keys_active {
+                return;
+            }
+            host.raise_irq(GBA_IRQ_KEYPAD, 0);
+        } else if !is_and && (keys_active & keycnt) != 0 {
+            host.raise_irq(GBA_IRQ_KEYPAD, 0);
+        } else {
+            host.set_keys_last(0x400);
+        }
     }
 }
