@@ -1179,8 +1179,15 @@ impl GbaCore {
         let Some(system) = self.system.as_mut() else {
             return false;
         };
-        let rom = system.host().rom.clone();
-        let Some(patched) = patch.apply(&rom) else {
+        // `GBAApplyPatch` measures the patch against `pristineRomSize`; the loaded ROM buffer may
+        // be padded to the full 32 MiB window, which an IPS output size (16 MiB) cannot hold.
+        let input_size = system.host().pristine_size.min(system.host().rom.len());
+        let patched_size = patch.output_size(input_size);
+        if patched_size == 0 || patched_size > crate::board::GBA_SIZE_ROM0 {
+            return false;
+        }
+        let rom = &system.host().rom[..input_size];
+        let Some(patched) = patch.apply(rom) else {
             return false;
         };
         let size = patched.len();

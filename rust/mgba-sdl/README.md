@@ -28,7 +28,8 @@ mgba-sdl [options] ROM
 
 Standard `mArguments` options are the ported ones (`feature-cli`): `-b/--bios FILE`,
 `-c/--cheats FILE`, `-C/--config OPTION=VALUE`, `-t/--savestate FILE`, `-p/--patch FILE`
-(accepted; patch application is not ported), `-s/--frameskip N`, `-l/--log-level N`,
+(IPS/UPS/BPS through the ported `patch` crate, applied before the core starts), `-d/--debug`
+(command-line debugger), `-s/--frameskip N`, `-l/--log-level N`,
 `--version`, `-h/--help`, `-1`…`-8`/`--scale X` and `-f/--fullscreen`.
 
 Frontend additions:
@@ -36,6 +37,8 @@ Frontend additions:
 | Option | Meaning |
 | --- | --- |
 | `--frames N` | Run exactly `N` frames, then write the requested outputs and exit 0. Frame pacing is disabled, so the run is deterministic. |
+| `--rewind N` | After `--frames`, hold the rewind key for `N` frames (test seam for the backquote path). |
+| `--gl` | Select the OpenGL renderer for the GBA when SDL can create a context; fall back to software otherwise. |
 | `--screenshot PATH` | Write the final visible frame as a PNG (RGB565-quantised, matching the cinema recorder). |
 | `--save-state PATH` | Write a savestate when the run ends. |
 | `--cheat CODE` | Add one cheat code (repeatable); `-c FILE` reads one code per line, `#` comments ignored. |
@@ -55,7 +58,14 @@ Keyboard (from `mSDLInitBindingsGBA`, applied to GB and GBA):
 | D-pad | Arrow keys |
 
 Controller: A/B, shoulder buttons for L/R, Start/Back, D-pad; left stick maps to the D-pad with
-the same ±0x4000 dead zone as `sdl-events.c`.
+the same ±0x4000 dead zone as `sdl-events.c`. Controllers are opened at startup and on
+`SDL_CONTROLLERDEVICEADDED`; removal drops them (`SDL_CONTROLLERDEVICEREMOVED`).
+
+Tilt/gyro: `mPERIPH_ROTATION` is fed from the first controller's accel/gyro sensors when it has
+them, otherwise from raw axes 2/3 (tilt) and 0/1 (gyro angle), with the `_mSDLRotationSample`
+math. Rumble: `mPERIPH_RUMBLE` drives the first controller through the ported
+`RumbleIntegrator` (level threshold `1/128`, 67 ms). Game Boy rumble uses the same sink through
+`gb_machine::Rumble`.
 
 | Hotkey | Action |
 | --- | --- |
@@ -63,6 +73,8 @@ the same ±0x4000 dead zone as `sdl-events.c`.
 | Ctrl+P | Toggle pause |
 | Ctrl+N | Advance one frame while paused |
 | Ctrl+R | Reset |
+| Backquote (hold) | Rewind through the rewind buffer (`rewindEnable`, 600 frames, interval 1 by default) |
+| F11 | Enter the command-line debugger (also `-d` at startup) |
 | Backslash | Pause after the current frame |
 | F1–F9 / Shift+F1–F9 | Load / save slot `<ROM>.ssN` |
 | F12 | PNG screenshot next to the ROM |
@@ -76,6 +88,12 @@ The software renderer's `0x00BBGGRR` words are converted once per frame into a s
 texture sized for the machine's maximum frame (240x160 GBA, 256x224 GB with SGB border). The
 visible rectangle is copied through a logical-size renderer, which keeps the aspect ratio and
 enables integer scaling. Pause draws two bars over the last frame without involving the core.
+
+With `--gl`, a GBA machine uses the ported GL renderer (`gba-gl-renderer`) on an SDL OpenGL
+window; the final composite texture is blitted directly with a one-quad shader and
+`SDL_GL_SwapWindow`, so presentation matches `gl-sdl.c`. Game Boy always stays on the software
+renderer, as in C. When the context or a shader cannot be created the frontend falls back to the
+software window and reports why on stderr.
 
 Audio is queued with `SDL_QueueAudio` at the core sample rate (32768 Hz GBA, 131072 Hz GB). If the
 device rejects that rate the device is reopened at 48 kHz and the samples are linearly resampled;
@@ -92,6 +110,11 @@ RGB565 quantisation (0 differing pixels):
 * `cinema/gb/acid/dmg-acid2/test.gb`: `skip=15`, so `--frames 16` matches `baseline_0000.png`.
 * `cinema/gba/blend/disabled-bg-semitrans-blend/test.gba`: `skip=10`, so `--frames 11` matches.
 
+`tests/frontend.rs` covers `-p` (patched CRC and changed frame), `--rewind 3` after 11 frames
+(identical to `--frames 9`), `-d` with piped `status`/`next`/`quit`, and `--gl` against the
+software frame (skipped when no GL context exists). `tests/peripherals.rs` attaches SDL's virtual
+game controller and drives the hotplug handlers.
+
 ## C coverage and gaps
 
 Covered by this port: `main.c`'s argument/usage flow, core selection and reset, savestate load and
@@ -106,12 +129,15 @@ Not covered:
   SDL 1.2 APIs (`SDL_SetVideoMode`, `SDL_Surface`/`SDL_LockSurface`, `SDL_Flip`,
   `SDL_WM_SetCaption`). This frontend links SDL 2.32.10 (the same path that selects `sw-sdl2.c`),
   so the 1.2 code has no equivalent branch here.
-* OpenGL/GLES renderers (`gl-sdl.c`, `gles2-sdl.c`, `gl-common.c`): the port always uses the
-  software renderer.
-* `sdl-events.c`'s debugger (F11), rewind (backquote) and gyro/tilt/rumble plumbing; the frontend
-  is single-player and has no debugger or motion sensors.
-* Joystick hotplug (`mSDLUpdateJoysticks`): controllers are enumerated once at startup. A
-  controller plugged in later is not attached to the player.
-* `mArgumentsApplyFileLoads`: `-p/--patch` is accepted by the parser but not applied.
+* **GLES2** (`gles2-sdl.c`) is exercised through the same ported renderer: `gba-gl-renderer`
+  detects `OpenGL ES` from `GL_VERSION` and selects its ES shaders. No separate frontend file is
+  needed.
+* The CLI debugger has no breakpoint/watchpoint/trace platform: `gba-core`/`gb-core` expose
+  memory, register, step and reset but not the ARM/SM83 debugger hooks, so the CLI rejects those
+  commands. Registers, memory, `next`, `reset`, `status`, `help` and `quit` work.
+* Per-device custom sensor axes (`gba.input-profile.<GUID>.tiltAxisX`/`gyroAxisX`/...) are not
+  read; `_mSDLAttachPlayer`'s defaults are used.
+* `mArgumentsApplyFileLoads`'s automatic `.ips`/`.ups`/`.bps` next to the ROM is not ported;
+  only an explicit `-p` is applied.
 * `sdl-events.c`'s gamepad naming helpers (`mSDLButtonName`/`mSDLAxisName`) are UI-only and not
   needed by this frontend.

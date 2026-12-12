@@ -325,7 +325,14 @@ pub trait Platform {
 
 /// A rumble device (`struct mRumble`).
 pub trait Rumble {
-    /// `integrate`.
+    /// `mRumble::setRumble`: `enable` is the new motor state and `since_last` the cycles since
+    /// the previous report. The default folds the report into [`Self::integrate`], matching the
+    /// previous host behaviour; devices that need the enable state override it.
+    fn set_rumble(&mut self, enable: bool, since_last: u32) {
+        self.integrate(since_last.max(u32::from(enable)));
+    }
+
+    /// `mRumble::integrate`, called once per frame with the frame length in clock cycles.
     fn integrate(&mut self, _samples: u32) {}
 }
 

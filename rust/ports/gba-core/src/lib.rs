@@ -65,7 +65,7 @@ pub mod vfs;
 pub use board::{
     CpuExecutor, FrameEvent, GBA_ARM7TDMI_FREQUENCY, GBA_SIZE_BIOS, GBA_SIZE_EWRAM, GBA_SIZE_IWRAM,
     GBA_SIZE_OAM, GBA_SIZE_PALETTE_RAM, GBA_SIZE_ROM0, GBA_SIZE_VRAM, GameInfo, GbaSystem,
-    PeripheralHandle, SystemHost, is_bios, is_mb, is_rom,
+    PeripheralHandle, RotationSource, Rumble, SystemHost, is_bios, is_mb, is_rom,
 };
 pub use bus::BusMemory;
 pub use config::{CoreConfig, CoreOptions};

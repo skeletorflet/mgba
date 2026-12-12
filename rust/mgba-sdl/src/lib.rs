@@ -13,12 +13,25 @@
 pub mod audio;
 pub mod cheats;
 pub mod cli;
+pub mod debugger;
 pub mod gb;
 pub mod gba;
 pub mod input;
+pub mod players;
 pub mod video;
 
 use std::path::Path;
+
+/// The final composite texture of the GBA OpenGL renderer, for the GL presenter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlFrame {
+    /// The renderer's output texture (`RGB8`).
+    pub texture: glow::Texture,
+    /// Texture width in pixels.
+    pub width: u32,
+    /// Texture height in pixels.
+    pub height: u32,
+}
 
 /// Options the runners consume, resolved from the command line by [`cli`].
 #[derive(Clone, Debug)]
@@ -41,6 +54,12 @@ pub struct Options {
     pub frameskip: i32,
     /// `-C OPTION=VALUE` pairs, applied to the core configuration.
     pub overrides: Vec<(String, String)>,
+    /// `rewindEnable`; `main.c` enables the rewind buffer by default.
+    pub rewind_enable: bool,
+    /// `rewindBufferCapacity`, in frames.
+    pub rewind_buffer_capacity: i32,
+    /// `rewindBufferInterval`, in frames between snapshots.
+    pub rewind_buffer_interval: i32,
 }
 
 impl Default for Options {
@@ -55,6 +74,9 @@ impl Default for Options {
             mute: false,
             frameskip: 0,
             overrides: Vec::new(),
+            rewind_enable: true,
+            rewind_buffer_capacity: 600,
+            rewind_buffer_interval: 1,
         }
     }
 }
@@ -215,6 +237,221 @@ impl Core {
             Self::Gb(runner) => runner.cheat_reset(),
         }
     }
+
+    /// `_GBACoreLoadPatch`/`_GBCoreLoadPatch`: applies an IPS/UPS/BPS patch, then resets.
+    pub fn apply_patch(&mut self, bytes: Vec<u8>) -> bool {
+        match self {
+            Self::Gba(runner) => runner.apply_patch(bytes),
+            Self::Gb(runner) => runner.apply_patch(bytes),
+        }
+    }
+
+    /// `core->stateSize()`: the fixed savestate length of the loaded core.
+    #[must_use]
+    pub const fn state_size(&self) -> usize {
+        match self {
+            Self::Gba(runner) => runner.state_size(),
+            Self::Gb(runner) => runner.state_size(),
+        }
+    }
+
+    /// `core->checksum(mCHECKSUM_CRC32)` as a host-endian word.
+    pub fn crc32(&mut self) -> u32 {
+        match self {
+            Self::Gba(runner) => runner.crc32(),
+            Self::Gb(runner) => runner.crc32(),
+        }
+    }
+
+    /// The GBA GL output texture, when the GL renderer is installed.
+    #[must_use]
+    pub fn gl_frame(&self) -> Option<GlFrame> {
+        match self {
+            Self::Gba(runner) => runner.gl_frame(),
+            Self::Gb(_) => None,
+        }
+    }
+
+    /// Installs the ported GBA OpenGL renderer. Game Boy stays on the software renderer, as the
+    /// C SDL frontend does.
+    pub fn enable_gl(&mut self, gl: &'static glow::Context) -> Result<String, String> {
+        match self {
+            Self::Gba(runner) => runner.enable_gl(gl),
+            Self::Gb(_) => Err("the GL renderer only covers Game Boy Advance".to_owned()),
+        }
+    }
+
+    /// Releases the GL renderer's objects while its context is current.
+    pub fn disable_gl(&mut self) {
+        if let Self::Gba(runner) = self {
+            runner.disable_gl();
+        }
+    }
+
+    /// `core->busRead8` for the CLI debugger.
+    pub fn bus_read8(&mut self, address: u32) -> u8 {
+        match self {
+            Self::Gba(runner) => runner.bus_read8(address) as u8,
+            Self::Gb(runner) => runner.bus_read8(address) as u8,
+        }
+    }
+
+    pub fn bus_read16(&mut self, address: u32) -> u16 {
+        match self {
+            Self::Gba(runner) => runner.bus_read16(address) as u16,
+            Self::Gb(runner) => runner.bus_read16(address) as u16,
+        }
+    }
+
+    pub fn bus_read32(&mut self, address: u32) -> u32 {
+        match self {
+            Self::Gba(runner) => runner.bus_read32(address),
+            Self::Gb(runner) => runner.bus_read32(address),
+        }
+    }
+
+    pub fn bus_write8(&mut self, address: u32, value: u8) {
+        match self {
+            Self::Gba(runner) => runner.bus_write8(address, u32::from(value)),
+            Self::Gb(runner) => runner.bus_write8(address, u32::from(value)),
+        }
+    }
+
+    pub fn bus_write16(&mut self, address: u32, value: u16) {
+        match self {
+            Self::Gba(runner) => runner.bus_write16(address, u32::from(value)),
+            Self::Gb(runner) => runner.bus_write16(address, u32::from(value)),
+        }
+    }
+
+    pub fn bus_write32(&mut self, address: u32, value: u32) {
+        match self {
+            Self::Gba(runner) => runner.bus_write32(address, value),
+            Self::Gb(runner) => runner.bus_write32(address, value),
+        }
+    }
+
+    pub fn raw_read8(&mut self, address: u32, segment: i32) -> u8 {
+        match self {
+            Self::Gba(runner) => runner.raw_read8(address, segment) as u8,
+            Self::Gb(runner) => runner.raw_read8(address, segment) as u8,
+        }
+    }
+
+    pub fn raw_read16(&mut self, address: u32, segment: i32) -> u16 {
+        match self {
+            Self::Gba(runner) => runner.raw_read16(address, segment) as u16,
+            Self::Gb(runner) => runner.raw_read16(address, segment) as u16,
+        }
+    }
+
+    pub fn raw_read32(&mut self, address: u32, segment: i32) -> u32 {
+        match self {
+            Self::Gba(runner) => runner.raw_read32(address, segment),
+            Self::Gb(runner) => runner.raw_read32(address, segment),
+        }
+    }
+
+    pub fn raw_write8(&mut self, address: u32, segment: i32, value: u8) {
+        match self {
+            Self::Gba(runner) => runner.raw_write8(address, segment, u32::from(value)),
+            Self::Gb(runner) => runner.raw_write8(address, segment, u32::from(value)),
+        }
+    }
+
+    pub fn raw_write16(&mut self, address: u32, segment: i32, value: u16) {
+        match self {
+            Self::Gba(runner) => runner.raw_write16(address, segment, u32::from(value)),
+            Self::Gb(runner) => runner.raw_write16(address, segment, u32::from(value)),
+        }
+    }
+
+    pub fn raw_write32(&mut self, address: u32, segment: i32, value: u32) {
+        match self {
+            Self::Gba(runner) => runner.raw_write32(address, segment, value),
+            Self::Gb(runner) => runner.raw_write32(address, segment, value),
+        }
+    }
+
+    /// `core->step`: one instruction.
+    pub fn step(&mut self) {
+        match self {
+            Self::Gba(runner) => runner.step(),
+            Self::Gb(runner) => runner.step(),
+        }
+    }
+
+    pub fn read_register(&mut self, name: &str) -> Option<i32> {
+        match self {
+            Self::Gba(runner) => runner.read_register(name),
+            Self::Gb(runner) => runner.read_register(name),
+        }
+    }
+
+    pub fn write_register(&mut self, name: &str, value: i32) -> bool {
+        match self {
+            Self::Gba(runner) => runner.write_register(name, value),
+            Self::Gb(runner) => runner.write_register(name, value),
+        }
+    }
+
+    /// Installs the tilt/gyro source on the GBA core.
+    pub fn set_rotation_source(&mut self, source: Option<Box<dyn gba_core::RotationSource>>) {
+        if let Self::Gba(runner) = self {
+            runner.set_rotation_source(source);
+        }
+    }
+
+    /// Installs the rumble sink on the loaded core.
+    pub fn set_rumble(&mut self, sink: crate::RumbleSinkKind) {
+        match (self, sink) {
+            (Self::Gba(runner), crate::RumbleSinkKind::Gba(sink)) => {
+                runner.set_rumble(Some(sink));
+            }
+            (Self::Gb(runner), crate::RumbleSinkKind::Gb(sink)) => {
+                runner.set_rumble(Some(sink));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The core-specific rumble sinks `mgba-sdl` can install.
+pub enum RumbleSinkKind {
+    /// A Game Boy Advance sink (`gba_core::Rumble`).
+    Gba(Box<dyn gba_core::Rumble>),
+    /// A Game Boy sink (`gb_machine::Rumble`).
+    Gb(Box<dyn gb_machine::Rumble>),
+}
+
+impl rewind::CoreState for Core {
+    fn state_size(&self) -> usize {
+        Core::state_size(self)
+    }
+
+    fn save_state(&mut self, state: &mut [u8]) {
+        let bytes = Core::save_state(self);
+        let count = bytes.len().min(state.len());
+        state[..count].copy_from_slice(&bytes[..count]);
+        state[count..].fill(0);
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        Core::load_state(self, state)
+    }
+}
+
+/// Applies an IPS/UPS/BPS patch to a ROM image through the ported `patch` crate.
+///
+/// This is `mArgumentsApplyFileLoads`'s `core->loadPatch` step, done before the machine is
+/// created so the ROM geometry is initialised from the patched image.
+pub fn apply_patch(rom: Vec<u8>, patch_bytes: &[u8]) -> Result<Vec<u8>, patch::PatchError> {
+    let patch = patch::Patch::load(patch_bytes)?;
+    let output_size = patch.output_size(rom.len());
+    if output_size == 0 {
+        return Err(patch::PatchError::SizeMismatch);
+    }
+    patch.apply(&rom, output_size)
 }
 
 /// Quantises one `0x00BBGGRR` renderer pixel to RGB565 and expands it back to 8-bit channels.

@@ -127,6 +127,10 @@ pub enum KeyAction {
     AudioHold(bool),
     /// Backslash: pause after the current frame (the C `_pauseAfterFrame`).
     PauseAfterFrame,
+    /// Backquote held: rewind through the core's rewind buffer (`mCoreThreadSetRewinding`).
+    Rewind(bool),
+    /// F11: enter the command-line debugger (`mDebuggerEnter(DEBUGGER_ENTER_MANUAL)`).
+    Debugger,
 }
 
 /// Maps one key event to a game input or a frontend action.
@@ -148,6 +152,9 @@ pub fn classify(
 
     if keycode == Keycode::TAB {
         return Some(KeyAction::AudioHold(pressed));
+    }
+    if keycode == Keycode::BACKQUOTE {
+        return Some(KeyAction::Rewind(pressed));
     }
     if !pressed {
         return None;
@@ -185,6 +192,7 @@ pub fn classify(
 
     Some(match keycode {
         Keycode::BACKSLASH => KeyAction::PauseAfterFrame,
+        Keycode::F11 => KeyAction::Debugger,
         Keycode::F12 => KeyAction::Screenshot,
         Keycode::M => KeyAction::ToggleMute,
         Keycode::EQUALS | Keycode::KP_PLUS => KeyAction::SpeedUp,
@@ -277,6 +285,18 @@ mod tests {
         assert_eq!(
             action(Keycode::F12, Mod::NOMOD, true),
             Some(KeyAction::Screenshot)
+        );
+        assert_eq!(
+            action(Keycode::F11, Mod::NOMOD, true),
+            Some(KeyAction::Debugger)
+        );
+        assert_eq!(
+            action(Keycode::BACKQUOTE, Mod::NOMOD, true),
+            Some(KeyAction::Rewind(true))
+        );
+        assert_eq!(
+            action(Keycode::BACKQUOTE, Mod::NOMOD, false),
+            Some(KeyAction::Rewind(false))
         );
     }
 

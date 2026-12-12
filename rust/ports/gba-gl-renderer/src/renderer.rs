@@ -1051,6 +1051,26 @@ impl<'a> Renderer<'a> {
         self.scale
     }
 
+    /// The texture holding the final composited frame.
+    ///
+    /// The renderer normally hands its output to a GL presenter directly (`gl-sdl.c`); this
+    /// accessor is that seam. The texture is `RGB8`, `output_dimensions()` wide/high, and its
+    /// first texel row is the top scanline (the same orientation [`Self::get_pixels`] reads).
+    #[must_use]
+    pub fn output_texture(&self) -> glow::Texture {
+        self.output_tex
+    }
+
+    /// Size of [`Self::output_texture`] in pixels.
+    #[must_use]
+    pub fn output_dimensions(&self) -> (i32, i32) {
+        let scale = if self.scale > 0 { self.scale } else { 1 };
+        (
+            GBA_VIDEO_HORIZONTAL_PIXELS * scale,
+            GBA_VIDEO_VERTICAL_PIXELS * scale,
+        )
+    }
+
     /// The GLES flag selected from `glGetString(GL_VERSION)`.
     #[must_use]
     pub fn is_es(&self) -> bool {

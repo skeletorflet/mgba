@@ -18,9 +18,12 @@ use arm_core::{
 use arm_isa::{ArmMemory, Cpu};
 use gba_bios::{Bios, ExecutionMode as BiosMode, Gba as BiosGba};
 use gba_core::{CoreOptions, GbaCore, GbaSystem, VecFile, VideoMemory, VideoSink};
+use gba_gl_renderer::Host as GlMemoryHost;
 use gba_memory::{LsmDirection as MemoryLsmDirection, MemoryHost as _};
 use gba_software_renderer::{Renderer, RendererHost};
+use gba_video::VideoHost as _;
 use gba_video::VideoRenderer as _;
+use glow::Context as GlContext;
 
 use crate::Options;
 
@@ -40,6 +43,20 @@ struct VideoMemoryHost<'a, 'b> {
 }
 
 impl RendererHost for VideoMemoryHost<'_, '_> {
+    fn vram(&self) -> &[u8] {
+        self.memory.vram
+    }
+
+    fn palette(&self) -> &[u16] {
+        self.memory.palette
+    }
+
+    fn oam(&self) -> &[u16] {
+        self.memory.oam
+    }
+}
+
+impl GlMemoryHost for VideoMemoryHost<'_, '_> {
     fn vram(&self) -> &[u8] {
         self.memory.vram
     }
@@ -933,6 +950,137 @@ impl gba_core::CpuExecutor for GbaExecutor {
     }
 }
 
+/// The GBA OpenGL renderer plus the CPU copy used for screenshots and rewind.
+///
+/// [`gba_gl_renderer`] keeps the finished frame in its own framebuffer; [`Self::frame`] hands
+/// that texture to the GL presenter, while [`Self::pixels`] reads it back in the software
+/// renderer's `0x00BBGGRR` layout for the screenshot/rewind paths. The readback is cached until
+/// the next [`Self::finish_frame`].
+struct GlVideo {
+    renderer: gba_gl_renderer::Renderer<'static>,
+    staging: Vec<u32>,
+    width: usize,
+    height: usize,
+    valid: bool,
+}
+
+impl GlVideo {
+    fn new(gl: &'static GlContext, memory: &VideoMemory<'_>) -> Result<Self, String> {
+        let renderer = gba_gl_renderer::Renderer::new(gl, &VideoMemoryHost { memory })
+            .map_err(|error| error.to_string())?;
+        let (width, height) = renderer.output_dimensions();
+        let width = usize::try_from(width).unwrap_or(240);
+        let height = usize::try_from(height).unwrap_or(160);
+        Ok(Self {
+            renderer,
+            staging: vec![0; width * height],
+            width,
+            height,
+            valid: false,
+        })
+    }
+
+    fn version(&self) -> &str {
+        &self.renderer.info().version
+    }
+
+    fn reset(&mut self, memory: &VideoMemory<'_>) {
+        self.renderer.reset(&VideoMemoryHost { memory });
+        self.valid = false;
+    }
+
+    fn write_video_register(&mut self, address: u16, value: u16) -> u16 {
+        self.renderer
+            .write_video_register(u32::from(address), value)
+    }
+
+    fn draw_scanline(&mut self, memory: &VideoMemory<'_>, y: i32) {
+        self.renderer.draw_scanline(&VideoMemoryHost { memory }, y);
+    }
+
+    fn finish_frame(&mut self) {
+        self.renderer.finish_frame();
+        self.valid = false;
+    }
+
+    fn write_vram(&mut self, address: u32) {
+        self.renderer.write_vram(address);
+    }
+
+    fn write_palette(&mut self, address: u32, value: u16) {
+        self.renderer.write_palette(address, value);
+    }
+
+    fn write_oam(&mut self, index: u32) {
+        self.renderer.write_oam(index);
+    }
+
+    /// The final composite texture for the GL presenter.
+    fn frame(&self) -> crate::GlFrame {
+        let (width, height) = self.renderer.output_dimensions();
+        crate::GlFrame {
+            texture: self.renderer.output_texture(),
+            width: u32::try_from(width).unwrap_or(240),
+            height: u32::try_from(height).unwrap_or(160),
+        }
+    }
+
+    /// The finished frame as `0x00BBGGRR` words, read back from the GL output framebuffer.
+    fn pixels(&mut self) -> (usize, &[u32]) {
+        if self.valid {
+            return (self.width, &self.staging);
+        }
+        let Ok(rgba) = self.renderer.get_pixels() else {
+            return (self.width, &self.staging);
+        };
+        let needed = self.width * self.height;
+        if rgba.len() < needed * 4 {
+            return (self.width, &self.staging);
+        }
+        for (dest, source) in self.staging.iter_mut().zip(rgba.as_chunks::<4>().0) {
+            *dest =
+                u32::from(source[0]) | (u32::from(source[1]) << 8) | (u32::from(source[2]) << 16);
+        }
+        self.valid = true;
+        (self.width, &self.staging)
+    }
+}
+
+/// The [`VideoSink`] installed on the machine while OpenGL is selected.
+struct GlSink {
+    state: Rc<RefCell<GlVideo>>,
+}
+
+impl VideoSink for GlSink {
+    fn reset(&mut self, memory: &VideoMemory<'_>) {
+        self.state.borrow_mut().reset(memory);
+    }
+
+    fn write_video_register(&mut self, address: u16, value: u16) -> u16 {
+        self.state.borrow_mut().write_video_register(address, value)
+    }
+
+    fn draw_scanline(&mut self, memory: &VideoMemory<'_>, y: i32) {
+        self.state.borrow_mut().draw_scanline(memory, y);
+    }
+
+    fn finish_frame(&mut self) {
+        self.state.borrow_mut().finish_frame();
+    }
+
+    fn write_vram(&mut self, address: u32) {
+        self.state.borrow_mut().write_vram(address);
+    }
+
+    fn write_palette(&mut self, address: u32, value: u16) {
+        self.state.borrow_mut().write_palette(address, value);
+    }
+
+    fn write_oam(&mut self, index: u32) {
+        self.state.borrow_mut().write_oam(index);
+    }
+}
+
 /// `GBAIsROM` for an in-memory image.
 #[must_use]
 pub fn is_rom(bytes: &[u8]) -> bool {
@@ -949,6 +1097,9 @@ pub fn is_rom(bytes: &[u8]) -> bool {
 pub struct GbaRunner {
     core: GbaCore,
     renderer: Rc<RefCell<Renderer>>,
+    /// The OpenGL renderer when the frontend selected it; `renderer` then only holds the last
+    /// software frame (unused by presentation).
+    gl: Option<Rc<RefCell<GlVideo>>>,
     cheats: crate::cheats::GbaCheats,
 }
 
@@ -1034,6 +1185,7 @@ impl GbaRunner {
         Ok(Self {
             core,
             renderer,
+            gl: None,
             cheats: crate::cheats::GbaCheats::new(),
         })
     }
@@ -1072,9 +1224,122 @@ impl GbaRunner {
     }
 
     pub fn with_pixels<R>(&self, f: impl FnOnce(usize, &[u32]) -> R) -> R {
+        if let Some(gl) = &self.gl {
+            let mut gl = gl.borrow_mut();
+            let (stride, pixels) = gl.pixels();
+            return f(stride, pixels);
+        }
         let renderer = self.renderer.borrow();
         let (stride, pixels) = renderer.get_pixels();
         f(stride, pixels)
+    }
+
+    /// The GL output texture for direct presentation, when OpenGL is installed.
+    #[must_use]
+    pub fn gl_frame(&self) -> Option<crate::GlFrame> {
+        self.gl.as_ref().map(|gl| gl.borrow().frame())
+    }
+
+    /// `Video > Renderer > OpenGL`: installs the ported GL renderer as the machine's sink.
+    ///
+    /// `gl` must be the context that is current on this thread. The current video memory mirror
+    /// seeds the renderer and the latched display registers are replayed the way
+    /// `GBAVideoAssociateRenderer` does, so selecting GL mid-game draws the next frame with the
+    /// running game's state. Returns the driver's `GL_VERSION`.
+    pub fn enable_gl(&mut self, gl: &'static GlContext) -> Result<String, String> {
+        let state = {
+            let system = self
+                .core
+                .system_mut()
+                .ok_or_else(|| "GBA core has no machine to install the renderer on".to_owned())?;
+            let host = system.host_mut();
+            let mut units = host.units.borrow_mut();
+            let video = units
+                .video
+                .as_mut()
+                .ok_or_else(|| "GBA machine has no video unit".to_owned())?;
+            GlVideo::new(gl, &video.renderer().memory())?
+        };
+        let state = Rc::new(RefCell::new(state));
+        let version = state.borrow().version().to_owned();
+        self.install_sink(Box::new(GlSink {
+            state: Rc::clone(&state),
+        }))?;
+        self.gl = Some(state);
+        Ok(version)
+    }
+
+    /// Restores the software rasterizer and releases the GL objects while the context is
+    /// current. The frontend only calls this when the context is being destroyed.
+    pub fn disable_gl(&mut self) {
+        if self.gl.is_none() {
+            return;
+        }
+        let software = Box::new(SoftwareSink {
+            renderer: Rc::clone(&self.renderer),
+        });
+        if self.install_sink(software).is_ok() {
+            self.gl = None;
+        }
+    }
+
+    /// Installs `sink`, seeds it from the current memory mirror and replays the display
+    /// registers (`GBAVideoAssociateRenderer`).
+    fn install_sink(&mut self, sink: Box<dyn VideoSink>) -> Result<(), String> {
+        let system = self
+            .core
+            .system_mut()
+            .ok_or_else(|| "GBA core has no machine to install the renderer on".to_owned())?;
+        let host = system.host_mut();
+        let mut units = host.units.borrow_mut();
+        let video = units
+            .video
+            .as_mut()
+            .ok_or_else(|| "GBA machine has no video unit".to_owned())?;
+        let renderer = video.renderer_mut();
+        renderer.set_sink(sink);
+        renderer.reset();
+        renderer.write_video_register(
+            gba_video::reg::DISPCNT,
+            host.read_io(gba_video::reg::DISPCNT),
+        );
+        renderer.write_video_register(
+            gba_video::reg::STEREOCNT,
+            host.read_io(gba_video::reg::STEREOCNT),
+        );
+        let mut address = gba_video::reg::BG0CNT;
+        while address < 0x56 {
+            if address != 0x4E {
+                renderer.write_video_register(address, host.read_io(address));
+            }
+            address += 2;
+        }
+        Ok(())
+    }
+
+    /// `_GBACoreLoadPatch`: applies an IPS/UPS/BPS patch through the ported `patch` crate.
+    ///
+    /// The machine is reset afterwards, like the C frontend loading a patch before the core
+    /// starts.
+    pub fn apply_patch(&mut self, bytes: Vec<u8>) -> bool {
+        if !self.core.load_patch(&mut VecFile::new(bytes)) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
+    /// `_GBACoreStateSize`.
+    #[must_use]
+    pub const fn state_size(&self) -> usize {
+        self.core.state_size()
+    }
+
+    /// `_GBACoreChecksum(mCHECKSUM_CRC32)`.
+    #[must_use]
+    pub fn crc32(&self) -> u32 {
+        let bytes = self.core.checksum(gba_core::ChecksumType::Crc32);
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
     pub fn reset(&mut self) {
@@ -1085,8 +1350,115 @@ impl GbaRunner {
         self.core.save_state()
     }
 
+    /// `_GBACoreLoadState`.
+    ///
+    /// The restored video unit schedules its frame clock from the pre-load I/O page, so the
+    /// state is loaded twice (all assignments are idempotent) and the display registers are
+    /// replayed into the rasterizer, exactly like `mgba-ui`'s session.
     pub fn load_state(&mut self, state: &[u8]) -> bool {
-        self.core.load_state(state)
+        if !self.core.load_state(state) || !self.core.load_state(state) {
+            return false;
+        }
+        let Some(system) = self.core.system_mut() else {
+            return false;
+        };
+        let host = system.host_mut();
+        let mut units = host.units.borrow_mut();
+        let Some(video) = units.video.as_mut() else {
+            return false;
+        };
+        let renderer = video.renderer_mut();
+        renderer.write_video_register(
+            gba_video::reg::DISPCNT,
+            host.read_io(gba_video::reg::DISPCNT),
+        );
+        renderer.write_video_register(
+            gba_video::reg::STEREOCNT,
+            host.read_io(gba_video::reg::STEREOCNT),
+        );
+        let mut address = gba_video::reg::BG0CNT;
+        while address < 0x56 {
+            if address != 0x4E {
+                renderer.write_video_register(address, host.read_io(address));
+            }
+            address += 2;
+        }
+        true
+    }
+
+    /// `busRead8`/`busRead16`/`busRead32` for the CLI debugger.
+    pub fn bus_read8(&mut self, address: u32) -> u32 {
+        self.core.bus_read8(address)
+    }
+
+    pub fn bus_read16(&mut self, address: u32) -> u32 {
+        self.core.bus_read16(address)
+    }
+
+    pub fn bus_read32(&mut self, address: u32) -> u32 {
+        self.core.bus_read32(address)
+    }
+
+    pub fn bus_write8(&mut self, address: u32, value: u32) {
+        self.core.bus_write8(address, value as u8);
+    }
+
+    pub fn bus_write16(&mut self, address: u32, value: u32) {
+        self.core.bus_write16(address, value as u16);
+    }
+
+    pub fn bus_write32(&mut self, address: u32, value: u32) {
+        self.core.bus_write32(address, value);
+    }
+
+    pub fn raw_read8(&mut self, address: u32, segment: i32) -> u32 {
+        u32::from(self.core.raw_read8(address, segment))
+    }
+
+    pub fn raw_read16(&mut self, address: u32, segment: i32) -> u32 {
+        u32::from(self.core.raw_read16(address, segment))
+    }
+
+    pub fn raw_read32(&mut self, address: u32, segment: i32) -> u32 {
+        self.core.raw_read32(address, segment)
+    }
+
+    pub fn raw_write8(&mut self, address: u32, segment: i32, value: u32) {
+        self.core.raw_write8(address, segment, value as u8);
+    }
+
+    pub fn raw_write16(&mut self, address: u32, segment: i32, value: u32) {
+        self.core.raw_write16(address, segment, value as u16);
+    }
+
+    pub fn raw_write32(&mut self, address: u32, segment: i32, value: u32) {
+        self.core.raw_write32(address, segment, value);
+    }
+
+    pub fn step(&mut self) {
+        self.core.step();
+    }
+
+    pub fn read_register(&mut self, name: &str) -> Option<i32> {
+        self.core.read_register(name)
+    }
+
+    pub fn write_register(&mut self, name: &str, value: i32) -> bool {
+        self.core.write_register(name, value)
+    }
+
+    /// `mPERIPH_ROTATION`: installs the tilt/gyro source.
+    pub fn set_rotation_source(&mut self, source: Option<Box<dyn gba_core::RotationSource>>) {
+        if let Some(system) = self.core.system_mut() {
+            system.set_rotation_source(source);
+        }
+    }
+
+    /// `mPERIPH_RUMBLE`: installs the rumble sink.
+    pub fn set_rumble(&mut self, sink: Option<Box<dyn gba_core::Rumble>>) {
+        if let Some(system) = self.core.system_mut() {
+            system.set_rumble(sink);
+        }
     }
 
     /// Sets the master mute state (`opts.mute`).

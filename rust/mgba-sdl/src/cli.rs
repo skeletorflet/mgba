@@ -18,6 +18,8 @@ use feature_cli::commandline::{
 /// Text appended to `usage()` for the frontend-only options.
 pub const EXTRA_USAGE: &str = "Frontend options:\n  \
     --frames N                 Run N frames, then exit (deterministic test seam)\n  \
+    --rewind N                 After --frames, hold rewind for N frames (test seam)\n  \
+    --gl                       Use the OpenGL renderer when a context can be created\n  \
     --screenshot PATH          Write the final frame as a PNG\n  \
     --save-state PATH          Write a savestate when the run ends\n  \
     --cheat CODE               Add a cheat code (repeatable)";
@@ -30,6 +32,10 @@ pub struct Parsed {
     pub graphics: GraphicsOpts,
     /// `--frames N`; `None` runs until quit.
     pub frames: Option<u64>,
+    /// `--rewind N`: frames to rewind through after `--frames`.
+    pub rewind: Option<u64>,
+    /// `--gl`: select the OpenGL renderer when a context can be created.
+    pub gl: bool,
     /// `--screenshot PATH`.
     pub screenshot: Option<String>,
     /// `--save-state PATH`.
@@ -48,6 +54,9 @@ impl Parsed {
             use_bios: true,
             audio_buffers: 1024,
             volume: 0x100,
+            rewind_enable: true,
+            rewind_buffer_capacity: 600,
+            rewind_buffer_interval: 1,
             ..core_config::CoreOptions::default()
         });
         let mut graphics = GraphicsSubParser {
@@ -73,6 +82,9 @@ impl Parsed {
             mute: mapped.mute,
             frameskip: mapped.frameskip.max(0),
             overrides: self.arguments.config_overrides.clone(),
+            rewind_enable: mapped.rewind_enable,
+            rewind_buffer_capacity: mapped.rewind_buffer_capacity,
+            rewind_buffer_interval: mapped.rewind_buffer_interval,
         };
         (config, options)
     }
@@ -102,8 +114,13 @@ fn peel_extras(argv: &[String]) -> Result<(Vec<String>, ParsedExtras), String> {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
             _ => (argument.as_str(), None),
         };
+        if name == "--gl" && inline.is_none() {
+            extras.gl = true;
+            index += 1;
+            continue;
+        }
         let value = match name {
-            "--frames" | "--screenshot" | "--save-state" | "--cheat" => {
+            "--frames" | "--rewind" | "--screenshot" | "--save-state" | "--cheat" => {
                 if let Some(value) = inline {
                     value
                 } else {
@@ -127,6 +144,12 @@ fn peel_extras(argv: &[String]) -> Result<(Vec<String>, ParsedExtras), String> {
                         format!("--frames needs a non-negative number, got {value}")
                     })?);
             }
+            "--rewind" => {
+                extras.rewind =
+                    Some(value.parse().map_err(|_| {
+                        format!("--rewind needs a non-negative number, got {value}")
+                    })?);
+            }
             "--screenshot" => extras.screenshot = Some(value),
             "--save-state" => extras.save_state = Some(value),
             "--cheat" => extras.cheats.push(value),
@@ -140,6 +163,8 @@ fn peel_extras(argv: &[String]) -> Result<(Vec<String>, ParsedExtras), String> {
 #[derive(Default)]
 struct ParsedExtras {
     frames: Option<u64>,
+    rewind: Option<u64>,
+    gl: bool,
     screenshot: Option<String>,
     save_state: Option<String>,
     cheats: Vec<String>,
@@ -150,7 +175,11 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
     let (remaining, extras) = peel_extras(argv)?;
     let entries: Vec<&str> = remaining.iter().map(String::as_str).collect();
     let mut graphics = GraphicsSubParser::new();
-    let outcome = parse(&entries, &mut [&mut graphics], Features::default());
+    let features = Features {
+        editline: true,
+        ..Features::default()
+    };
+    let outcome = parse(&entries, &mut [&mut graphics], features);
     for line in outcome.diagnostics.lines() {
         eprintln!("{line}");
     }
@@ -164,6 +193,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         arguments,
         graphics: graphics.opts,
         frames: extras.frames,
+        rewind: extras.rewind,
+        gl: extras.gl,
         screenshot: extras.screenshot,
         save_state: extras.save_state,
         cheats: extras.cheats,
@@ -179,7 +210,10 @@ pub fn usage_text(program: &str) -> String {
         None,
         Some(EXTRA_USAGE),
         &[&subparser],
-        Features::default(),
+        Features {
+            editline: true,
+            ..Features::default()
+        },
     )
 }
 

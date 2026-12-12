@@ -313,6 +313,28 @@ impl GbRunner {
         self.core.reset();
     }
 
+    /// `_GBCoreLoadPatch`, through the ported `patch` crate.
+    pub fn apply_patch(&mut self, bytes: Vec<u8>) -> bool {
+        if !self.core.load_patch(&mut VecFile::new(bytes)) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
+    /// `_GBCoreStateSize`.
+    #[must_use]
+    pub const fn state_size(&self) -> usize {
+        self.core.state_size()
+    }
+
+    /// `_GBCoreChecksum(mCHECKSUM_CRC32)`.
+    #[must_use]
+    pub fn crc32(&mut self) -> u32 {
+        let bytes = self.core.checksum(gb_core::ChecksumType::Crc32);
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
     pub fn save_state(&mut self) -> Vec<u8> {
         self.core.save_state()
     }
@@ -323,6 +345,72 @@ impl GbRunner {
         }
         self.sync_renderer();
         true
+    }
+
+    /// `mCore::busRead8`/`busRead16`/`busRead32` for the CLI debugger.
+    pub fn bus_read8(&mut self, address: u32) -> u32 {
+        self.core.bus_read8(address)
+    }
+
+    pub fn bus_read16(&mut self, address: u32) -> u32 {
+        self.core.bus_read16(address)
+    }
+
+    pub fn bus_read32(&mut self, address: u32) -> u32 {
+        self.core.bus_read32(address)
+    }
+
+    pub fn bus_write8(&mut self, address: u32, value: u32) {
+        self.core.bus_write8(address, value as u8);
+    }
+
+    pub fn bus_write16(&mut self, address: u32, value: u32) {
+        self.core.bus_write16(address, value as u16);
+    }
+
+    pub fn bus_write32(&mut self, address: u32, value: u32) {
+        self.core.bus_write32(address, value);
+    }
+
+    pub fn raw_read8(&mut self, address: u32, segment: i32) -> u32 {
+        self.core.raw_read8(address, segment)
+    }
+
+    pub fn raw_read16(&mut self, address: u32, segment: i32) -> u32 {
+        self.core.raw_read16(address, segment)
+    }
+
+    pub fn raw_read32(&mut self, address: u32, segment: i32) -> u32 {
+        self.core.raw_read32(address, segment)
+    }
+
+    pub fn raw_write8(&mut self, address: u32, segment: i32, value: u32) {
+        self.core.raw_write8(address, segment, value as u8);
+    }
+
+    pub fn raw_write16(&mut self, address: u32, segment: i32, value: u32) {
+        self.core.raw_write16(address, segment, value as u16);
+    }
+
+    pub fn raw_write32(&mut self, address: u32, segment: i32, value: u32) {
+        self.core.raw_write32(address, segment, value);
+    }
+
+    pub fn step(&mut self) {
+        self.core.step();
+    }
+
+    pub fn read_register(&mut self, name: &str) -> Option<i32> {
+        self.core.read_register(name)
+    }
+
+    pub fn write_register(&mut self, name: &str, value: i32) -> bool {
+        self.core.write_register(name, value)
+    }
+
+    /// `mPERIPH_RUMBLE`: installs the rumble sink.
+    pub fn set_rumble(&mut self, sink: Option<Box<dyn gb_machine::Rumble>>) {
+        self.core.set_rumble(sink);
     }
 
     /// Refills the renderer's VRAM/OAM mirrors after a state load.

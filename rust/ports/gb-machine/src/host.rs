@@ -367,7 +367,7 @@ impl MbcHost for GbSystem {
 
     fn set_rumble(&mut self, enable: bool, since_last: u32) {
         if let Some(rumble) = &mut self.rumble {
-            rumble.integrate(since_last.max(u32::from(enable)));
+            rumble.set_rumble(enable, since_last);
         }
         self.last_rumble = GbSystem::current_time(self);
     }

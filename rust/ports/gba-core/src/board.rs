@@ -103,6 +103,35 @@ const WORD_SIZE_THUMB: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeripheralHandle(pub usize);
 
+/// `struct mRotationSource`: the host's tilt/gyro source (`gba->rotationSource`).
+///
+/// The C core calls the function pointers directly. This is the seam a frontend implements to
+/// feed a controller or a synthetic device; [`crate::GbaSystem::set_rotation_source`] installs
+/// one.
+pub trait RotationSource {
+    /// `mRotationSource::sample`, called by the cartridge GPIO handler before a read.
+    fn sample(&mut self) {}
+    /// `mRotationSource::readTiltX`.
+    fn read_tilt_x(&mut self) -> i32;
+    /// `mRotationSource::readTiltY`.
+    fn read_tilt_y(&mut self) -> i32;
+    /// `mRotationSource::readGyroZ`.
+    fn read_gyro_z(&mut self) -> i32;
+}
+
+/// `struct mRumble`: the host's rumble sink (`gba->rumble`).
+///
+/// `set_rumble` mirrors `mRumble::setRumble` (enable state plus the cycles since the last call);
+/// `integrate` mirrors `mRumble::integrate`, called once per emulated frame.
+pub trait Rumble {
+    /// `mRumble::setRumble`.
+    fn set_rumble(&mut self, enable: bool, since_last: u32);
+    /// `mRumble::integrate`.
+    fn integrate(&mut self, period: u32) {
+        let _ = period;
+    }
+}
+
 /// The machine information `mCore::getGameInfo` fills.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GameInfo {
@@ -399,6 +428,10 @@ pub struct SystemHost {
     pub luminance_source: Option<PeripheralHandle>,
     /// `gba->rumble` handle.
     pub rumble: Option<PeripheralHandle>,
+    /// `gba->rotationSource`: the ported rotation source installed by the host.
+    pub rotation: Option<Box<dyn RotationSource>>,
+    /// `gba->rumble`: the ported rumble sink installed by the host.
+    pub rumble_sink: Option<Box<dyn Rumble>>,
     /// `gba->memory.savedata.dust` deadline.
     pub dust_at: Option<i32>,
 }
@@ -484,6 +517,8 @@ impl SystemHost {
             rotation_source: None,
             luminance_source: None,
             rumble: None,
+            rotation: None,
+            rumble_sink: None,
             dust_at: None,
         };
         host.io.set_has_bios_file(false);
@@ -1097,6 +1132,18 @@ impl GbaSystem {
     /// Detaches the CPU driver.
     pub fn clear_executor(&mut self) {
         self.executor = None;
+    }
+
+    /// Installs `gba->rotationSource`: the source the cartridge GPIO handler samples for tilt
+    /// and gyroscope reads (`mCore::setPeripheral(mPERIPH_ROTATION, ...)`).
+    pub fn set_rotation_source(&mut self, source: Option<Box<dyn RotationSource>>) {
+        self.host_mut().rotation = source;
+    }
+
+    /// Installs `gba->rumble`: the sink `_rumbleReadPins` and `GBAFrameEnded` drive
+    /// (`mCore::setPeripheral(mPERIPH_RUMBLE, ...)`).
+    pub fn set_rumble(&mut self, sink: Option<Box<dyn Rumble>>) {
+        self.host_mut().rumble_sink = sink;
     }
 
     /// Installs a GBA lockstep peer on the serial unit.
@@ -2310,11 +2357,16 @@ impl MemoryHost for SystemHost {
     }
     fn gpio_write(&mut self, address: u32, value: u16) {
         let now = self.current_time();
+        let vba_bug_compat = self.vba_bug_compat;
+        let rotation = self.rotation.as_deref_mut();
+        let rumble = self.rumble_sink.as_deref_mut();
+        let last_rumble = &mut self.last_rumble;
         let mut host = CartRuntime {
-            vba_bug_compat: self.vba_bug_compat,
+            vba_bug_compat,
             now,
-            has_rumble: self.rumble.is_some(),
-            last_rumble: &mut self.last_rumble,
+            rotation,
+            rumble,
+            last_rumble,
         };
         let base = if self.cart_unl.typ == UnlCartType::Multicart || self.rom.len() < 0xCA {
             None
@@ -2331,11 +2383,16 @@ impl MemoryHost for SystemHost {
     }
     fn tilt_write(&mut self, address: u32, value: u8) {
         let now = self.current_time();
+        let vba_bug_compat = self.vba_bug_compat;
+        let rotation = self.rotation.as_deref_mut();
+        let rumble = self.rumble_sink.as_deref_mut();
+        let last_rumble = &mut self.last_rumble;
         let mut host = CartRuntime {
-            vba_bug_compat: self.vba_bug_compat,
+            vba_bug_compat,
             now,
-            has_rumble: self.rumble.is_some(),
-            last_rumble: &mut self.last_rumble,
+            rotation,
+            rumble,
+            last_rumble,
         };
         self.cart_hw.tilt_write(address, value, &mut host);
     }
@@ -2382,7 +2439,8 @@ impl MemoryHost for SystemHost {
 struct CartRuntime<'a> {
     vba_bug_compat: bool,
     now: i32,
-    has_rumble: bool,
+    rotation: Option<&'a mut (dyn RotationSource + 'static)>,
+    rumble: Option<&'a mut (dyn Rumble + 'static)>,
     last_rumble: &'a mut i32,
 }
 
@@ -2397,17 +2455,24 @@ impl CartHost for CartRuntime<'_> {
         self.now
     }
     fn has_rumble(&self) -> bool {
-        self.has_rumble
+        self.rumble.is_some()
     }
-    fn set_rumble(&mut self, _enable: bool, now: i32) {
-        let _since_last = now.wrapping_sub(*self.last_rumble);
+    fn set_rumble(&mut self, enable: bool, now: i32) {
+        let since_last = now.wrapping_sub(*self.last_rumble);
         *self.last_rumble = now;
+        if let Some(rumble) = self.rumble.as_mut() {
+            rumble.set_rumble(enable, since_last as u32);
+        }
     }
     fn gyro_z(&mut self) -> Option<i32> {
-        None
+        let rotation = self.rotation.as_mut()?;
+        rotation.sample();
+        Some(rotation.read_gyro_z())
     }
     fn tilt(&mut self) -> Option<(i32, i32)> {
-        None
+        let rotation = self.rotation.as_mut()?;
+        rotation.sample();
+        Some((rotation.read_tilt_x(), rotation.read_tilt_y()))
     }
     fn luminance(&mut self) -> Option<u8> {
         None
@@ -2794,6 +2859,13 @@ impl VideoHost for SystemHost {
         self.video_events.push(FrameEvent::FrameStarted);
     }
     fn frame_ended(&mut self) {
+        // `GBAFrameEnded`: the rumble integrator closes its period once per frame.
+        if self.rumble_sink.is_some() {
+            self.last_rumble = self.current_time();
+            if let Some(rumble) = self.rumble_sink.as_mut() {
+                rumble.integrate(crate::VIDEO_TOTAL_LENGTH as u32);
+            }
+        }
         self.video_events.push(FrameEvent::FrameEnded);
     }
     fn post_frame(&mut self) {

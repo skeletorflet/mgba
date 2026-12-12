@@ -1,20 +1,28 @@
-//! SDL2 window, streaming texture and scaling, ported from `sw-sdl2.c`.
+//! SDL2 window, presentation and scaling, ported from `sw-sdl2.c`, `gl-sdl.c` and
+//! `gl-common.c`.
 //!
-//! The texture is `RGB565` at the machine's maximum frame size (240x160 for GBA, 256x224 for a
-//! Game Boy so the SGB border fits). Each frame converts the renderer's `0x00BBGGRR` words once
-//! into that texture; the visible sub-rectangle is then copied to a logical-size renderer, which
-//! keeps the aspect ratio and (with `SDL_RenderSetIntegerScale`) whole-pixel scaling. Window
-//! resizes and the fullscreen toggle are handled by the renderer, unlike the C code's manual
-//! `windowUpdated` bookkeeping.
+//! [`SoftwareVideo`] is the streaming-texture path: the renderer's `0x00BBGGRR` words are
+//! converted once per frame into an RGB565 texture at the machine's maximum frame size (240x160
+//! GBA, 256x224 GB with SGB border), and the visible rectangle is copied to a logical-size
+//! renderer that keeps the aspect ratio and enables integer scaling.
 //!
-//! Pause draws two bars over the last frame: no core state and no extra renderer are involved.
+//! [`GlPresenter`] is the `gl-sdl.c` path: an SDL OpenGL window and context, a one-quad shader
+//! that draws the GBA GL renderer's output texture, and `SDL_GL_SwapWindow`. The GBA renderer
+//! itself lives in [`crate::gba`]; this module only owns the window, the context and the blit.
+//! `Video::new_gl` falls back to the software path when SDL cannot create the context.
+//!
+//! Pause draws two bars over the last frame in both paths.
 
+use std::sync::Arc;
+
+use glow::HasContext as _;
 use sdl2::VideoSubsystem;
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Texture, WindowCanvas};
-use sdl2::video::{FullscreenType, WindowBuilder};
+use sdl2::video::{FullscreenType, GLContext, Window, WindowBuilder};
 
+use crate::GlFrame;
 use crate::frame_to_rgb565;
 
 /// `--scale`/`-1`..`-8`; zero and negative multipliers mean 1x.
@@ -36,9 +44,6 @@ pub const fn window_size(base: (u32, u32), scale: u32) -> (u32, u32) {
 }
 
 /// Viewport state: the integer scale multiplier and the fullscreen flag.
-///
-/// Keeping the toggle as state makes the Ctrl+F behavior testable without an SDL window; the
-/// renderer applies the same transition to `SDL_WINDOW_FULLSCREEN_DESKTOP`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
     scale: u32,
@@ -76,8 +81,8 @@ impl Viewport {
     }
 }
 
-/// The SDL renderer and streaming texture.
-pub struct Video {
+/// The streaming-texture presentation (`sw-sdl2.c`).
+pub struct SoftwareVideo {
     canvas: WindowCanvas,
     texture: Texture,
     texture_width: u32,
@@ -88,21 +93,14 @@ pub struct Video {
     rgb565: Vec<u8>,
 }
 
-impl Video {
-    /// Creates the window and renderer for a machine whose visible frame is `base` and whose
-    /// renderer can produce up to `max`.
-    pub fn new(
+impl SoftwareVideo {
+    fn new(
         video: &VideoSubsystem,
         title: &str,
         base: (u32, u32),
         max: (u32, u32),
-        scale: u32,
-        fullscreen: bool,
+        viewport: Viewport,
     ) -> Result<Self, String> {
-        let viewport = Viewport {
-            scale: clamped_scale(i32::try_from(scale).unwrap_or(1)),
-            fullscreen,
-        };
         let (width, height) = viewport.window_size(base);
         let window = WindowBuilder::new(video, title, width, height)
             .position_centered()
@@ -119,7 +117,7 @@ impl Video {
         // Some drivers (notably the dummy one) do not implement integer scaling; aspect ratio
         // and logical sizing still hold without it.
         let _ = canvas.set_integer_scale(true);
-        if fullscreen {
+        if viewport.fullscreen() {
             let _ = canvas.window_mut().set_fullscreen(FullscreenType::Desktop);
         }
         let texture = canvas
@@ -137,8 +135,7 @@ impl Video {
         })
     }
 
-    /// Uploads `pixels` and presents it, optionally with the pause overlay.
-    pub fn present(
+    fn present(
         &mut self,
         pixels: &[u32],
         stride: usize,
@@ -208,8 +205,7 @@ impl Video {
         self.canvas.set_blend_mode(BlendMode::None);
     }
 
-    /// Toggles `SDL_WINDOW_FULLSCREEN_DESKTOP`, like Ctrl+F in `sdl-events.c`.
-    pub fn toggle_fullscreen(&mut self) {
+    fn toggle_fullscreen(&mut self) {
         let target = if self.viewport.fullscreen() {
             FullscreenType::Off
         } else {
@@ -219,10 +215,372 @@ impl Video {
             self.viewport.toggle_fullscreen();
         }
     }
+}
+
+/// The OpenGL presentation (`gl-sdl.c`/`gl-common.c`).
+pub struct GlPresenter {
+    window: Window,
+    context: GLContext,
+    glow: Arc<glow::Context>,
+    program: glow::Program,
+    vertex_buffer: glow::Buffer,
+    viewport: Viewport,
+}
+
+impl GlPresenter {
+    fn new(
+        video: &VideoSubsystem,
+        title: &str,
+        base: (u32, u32),
+        viewport: Viewport,
+    ) -> Result<Self, String> {
+        let (width, height) = viewport.window_size(base);
+        let window = WindowBuilder::new(video, title, width, height)
+            .position_centered()
+            .resizable()
+            .opengl()
+            .build()
+            .map_err(|error| format!("could not create GL window: {error}"))?;
+        let context = window
+            .gl_create_context()
+            .map_err(|error| format!("could not create GL context: {error}"))?;
+        window
+            .gl_make_current(&context)
+            .map_err(|error| format!("could not make GL context current: {error}"))?;
+        let _ = video.gl_set_swap_interval(sdl2::video::SwapInterval::VSync);
+        // SAFETY: the context was just made current on this thread, and `glow` only stores the
+        // loader results; every entry point is called while this context stays current.
+        let glow = unsafe {
+            glow::Context::from_loader_function(|name| {
+                video.gl_get_proc_address(name) as *const std::ffi::c_void
+            })
+        };
+        let glow = Arc::new(glow);
+        let mut presenter = Self::with_context(window, context, glow, viewport)?;
+        if viewport.fullscreen() {
+            let _ = presenter.window.set_fullscreen(FullscreenType::Desktop);
+        }
+        Ok(presenter)
+    }
+
+    fn with_context(
+        window: Window,
+        context: GLContext,
+        glow: Arc<glow::Context>,
+        viewport: Viewport,
+    ) -> Result<Self, String> {
+        let gl = &*glow;
+        // SAFETY: the SDL GL context is current on this thread for the whole call.
+        unsafe {
+            let program = gl.create_program().map_err(|error| error.to_string())?;
+            let vertex = compile(
+                gl,
+                glow::VERTEX_SHADER,
+                "attribute vec2 position; attribute vec2 uv; varying vec2 v_uv;
+                 void main() { v_uv = uv; gl_Position = vec4(position, 0.0, 1.0); }",
+            )?;
+            let fragment = compile(
+                gl,
+                glow::FRAGMENT_SHADER,
+                "varying vec2 v_uv; uniform sampler2D image;
+                 void main() { gl_FragColor = texture2D(image, v_uv); }",
+            )?;
+            gl.attach_shader(program, vertex);
+            gl.attach_shader(program, fragment);
+            gl.link_program(program);
+            gl.detach_shader(program, vertex);
+            gl.detach_shader(program, fragment);
+            gl.delete_shader(vertex);
+            gl.delete_shader(fragment);
+            if !gl.get_program_link_status(program) {
+                let log = gl.get_program_info_log(program);
+                gl.delete_program(program);
+                return Err(format!("GL presenter shader link failed: {log}"));
+            }
+            let vertex_buffer = gl.create_buffer().map_err(|error| error.to_string())?;
+            Ok(Self {
+                window,
+                context,
+                glow,
+                program,
+                vertex_buffer,
+                viewport,
+            })
+        }
+    }
+
+    /// The glow context, for the GBA GL renderer.
+    ///
+    /// The borrow is `'static` only in the sense that [`Arc`] keeps the loader table alive; the
+    /// renderer is dropped before this presenter (it lives on the core, which is dropped before
+    /// the video in `main`).
+    fn glow(&self) -> &'static glow::Context {
+        let raw = Arc::as_ptr(&self.glow);
+        // SAFETY: `glow` is kept alive by the `Arc` stored in `self`.
+        unsafe { &*raw }
+    }
+
+    fn present(&mut self, frame: GlFrame, paused: bool) -> Result<(), String> {
+        let gl = &*self.glow;
+        let (drawable_width, drawable_height) = self.window.drawable_size();
+        let (drawable_width, drawable_height) = (
+            i32::try_from(drawable_width).unwrap_or(240),
+            i32::try_from(drawable_height).unwrap_or(160),
+        );
+        let (frame_width, frame_height) = (
+            i32::try_from(frame.width).unwrap_or(240),
+            i32::try_from(frame.height).unwrap_or(160),
+        );
+        let (x, y, width, height) = fit(drawable_width, drawable_height, frame_width, frame_height);
+        // SAFETY: the context is current and all objects below belong to it.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, drawable_width, drawable_height);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.use_program(Some(self.program));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(frame.texture));
+            if let Some(location) = gl.get_uniform_location(self.program, "image") {
+                gl.uniform_1_i32(Some(&location), 0);
+            }
+            gl.viewport(x, y, width, height);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vertex_buffer));
+            let vertices: [f32; 16] = [
+                -1.0, -1.0, 0.0, 1.0, // bottom-left: texture row 0 is the top
+                1.0, -1.0, 1.0, 1.0, // bottom-right
+                -1.0, 1.0, 0.0, 0.0, // top-left
+                1.0, 1.0, 1.0, 0.0, // top-right
+            ];
+            let bytes = std::slice::from_raw_parts(
+                vertices.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&vertices),
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+            if let Some(location) = gl.get_attrib_location(self.program, "position") {
+                gl.enable_vertex_attrib_array(location);
+                gl.vertex_attrib_pointer_f32(location, 2, glow::FLOAT, false, 16, 0);
+            }
+            if let Some(location) = gl.get_attrib_location(self.program, "uv") {
+                gl.enable_vertex_attrib_array(location);
+                gl.vertex_attrib_pointer_f32(location, 2, glow::FLOAT, false, 16, 8);
+            }
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            if let Some(location) = gl.get_attrib_location(self.program, "position") {
+                gl.disable_vertex_attrib_array(location);
+            }
+            if let Some(location) = gl.get_attrib_location(self.program, "uv") {
+                gl.disable_vertex_attrib_array(location);
+            }
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            if paused {
+                draw_pause_bars(gl, drawable_height, x, y, width, height);
+            }
+            gl.use_program(None);
+        }
+        self.window.gl_swap_window();
+        Ok(())
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let target = if self.viewport.fullscreen() {
+            FullscreenType::Off
+        } else {
+            FullscreenType::Desktop
+        };
+        if self.window.set_fullscreen(target).is_ok() {
+            self.viewport.toggle_fullscreen();
+        }
+    }
+}
+
+impl Drop for GlPresenter {
+    fn drop(&mut self) {
+        let gl = &*self.glow;
+        // SAFETY: the context is still current and current objects are alive.
+        unsafe {
+            gl.delete_program(self.program);
+            gl.delete_buffer(self.vertex_buffer);
+        }
+        let _ = &self.context; // released after the window, before `glow`.
+    }
+}
+
+/// The GL frame rectangle inside a drawable, keeping the aspect ratio and preferring an integer
+/// scale (matching `mSDLGLDoViewport`'s recenter behaviour).
+#[must_use]
+pub fn fit(
+    drawable_width: i32,
+    drawable_height: i32,
+    frame_width: i32,
+    frame_height: i32,
+) -> (i32, i32, i32, i32) {
+    if frame_width <= 0 || frame_height <= 0 || drawable_width <= 0 || drawable_height <= 0 {
+        return (0, 0, drawable_width.max(1), drawable_height.max(1));
+    }
+    let mut scale = (drawable_width / frame_width).min(drawable_height / frame_height);
+    if scale < 1 {
+        // Smaller than 1x: fit fractionally instead of cropping.
+        let scale_x = drawable_width as f32 / frame_width as f32;
+        let scale_y = drawable_height as f32 / frame_height as f32;
+        let width = (frame_width as f32 * scale_x.min(scale_y)).round() as i32;
+        let height = (frame_height as f32 * scale_x.min(scale_y)).round() as i32;
+        return (
+            (drawable_width - width) / 2,
+            (drawable_height - height) / 2,
+            width.max(1),
+            height.max(1),
+        );
+    }
+    scale = scale.max(1);
+    let width = frame_width * scale;
+    let height = frame_height * scale;
+    (
+        (drawable_width - width) / 2,
+        (drawable_height - height) / 2,
+        width,
+        height,
+    )
+}
+
+fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
+    // SAFETY: the caller holds the current context.
+    unsafe {
+        let shader = gl.create_shader(kind).map_err(|error| error.to_string())?;
+        gl.shader_source(shader, source);
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            let log = gl.get_shader_info_log(shader);
+            gl.delete_shader(shader);
+            return Err(format!("GL presenter shader compile failed: {log}"));
+        }
+        Ok(shader)
+    }
+}
+
+fn draw_pause_bars(
+    gl: &glow::Context,
+    drawable_height: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
+    // The GL viewport origin is the bottom-left; the bars are vertically symmetric, so the
+    // software overlay's top offset maps to a bottom offset of the same size.
+    let bar_width = (width / 12).max(2);
+    let bar_height = (height / 3).max(4);
+    let gap = bar_width;
+    let left = x + width / 2 - bar_width - gap / 2;
+    let right = x + width / 2 + gap / 2;
+    let bottom = y + (height - bar_height) / 2;
+    // SAFETY: the caller holds the current context.
+    unsafe {
+        gl.enable(glow::SCISSOR_TEST);
+        gl.clear_color(1.0, 1.0, 1.0, 0.784);
+        gl.scissor(left, bottom, bar_width, bar_height);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.scissor(right, bottom, bar_width, bar_height);
+        gl.clear(glow::COLOR_BUFFER_BIT);
+        gl.disable(glow::SCISSOR_TEST);
+        let _ = drawable_height;
+    }
+}
+
+/// The window and the selected presentation path.
+pub enum Video {
+    /// Streaming-texture presentation (`sw-sdl2.c`), used for Game Boy and the GL fallback.
+    Software(SoftwareVideo),
+    /// OpenGL presentation (`gl-sdl.c`).
+    Gl(GlPresenter),
+}
+
+impl Video {
+    /// Creates the software presentation path.
+    pub fn new(
+        video: &VideoSubsystem,
+        title: &str,
+        base: (u32, u32),
+        max: (u32, u32),
+        scale: u32,
+        fullscreen: bool,
+    ) -> Result<Self, String> {
+        let viewport = Viewport {
+            scale: clamped_scale(i32::try_from(scale).unwrap_or(1)),
+            fullscreen,
+        };
+        Ok(Self::Software(SoftwareVideo::new(
+            video, title, base, max, viewport,
+        )?))
+    }
+
+    /// Creates the OpenGL presentation path, or an error when SDL cannot provide a context.
+    pub fn new_gl(
+        video: &VideoSubsystem,
+        title: &str,
+        base: (u32, u32),
+        scale: u32,
+        fullscreen: bool,
+    ) -> Result<Self, String> {
+        let viewport = Viewport {
+            scale: clamped_scale(i32::try_from(scale).unwrap_or(1)),
+            fullscreen,
+        };
+        Ok(Self::Gl(GlPresenter::new(video, title, base, viewport)?))
+    }
+
+    /// The glow context for the GBA GL renderer, when GL presentation was selected.
+    #[must_use]
+    pub fn gl_context(&self) -> Option<&'static glow::Context> {
+        match self {
+            Self::Software(_) => None,
+            Self::Gl(presenter) => Some(presenter.glow()),
+        }
+    }
+
+    /// Whether the OpenGL path is active.
+    #[must_use]
+    pub const fn is_gl(&self) -> bool {
+        matches!(self, Self::Gl(_))
+    }
+
+    /// Uploads `pixels` and presents them on the software path.
+    pub fn present(
+        &mut self,
+        pixels: &[u32],
+        stride: usize,
+        width: u32,
+        height: u32,
+        paused: bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Software(video) => video.present(pixels, stride, width, height, paused),
+            Self::Gl(_) => Ok(()),
+        }
+    }
+
+    /// Presents an already-rendered GL frame (`gl-sdl.c`'s swap).
+    pub fn present_gl(&mut self, frame: GlFrame, paused: bool) -> Result<(), String> {
+        match self {
+            Self::Gl(presenter) => presenter.present(frame, paused),
+            Self::Software(_) => Ok(()),
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self) {
+        match self {
+            Self::Software(video) => video.toggle_fullscreen(),
+            Self::Gl(presenter) => presenter.toggle_fullscreen(),
+        }
+    }
 
     #[must_use]
     pub const fn fullscreen(&self) -> bool {
-        self.viewport.fullscreen()
+        match self {
+            Self::Software(video) => video.viewport.fullscreen(),
+            Self::Gl(presenter) => presenter.viewport.fullscreen(),
+        }
     }
 }
 
@@ -256,5 +614,19 @@ mod tests {
         assert_eq!(Viewport::new(0, true).scale(), 1);
         assert_eq!(Viewport::new(-4, true).scale(), 1);
         assert_eq!(Viewport::new(9, true).scale(), 8);
+    }
+
+    #[test]
+    fn gl_fit_uses_integer_scale_when_possible() {
+        assert_eq!(fit(720, 480, 240, 160), (0, 0, 720, 480));
+        assert_eq!(fit(800, 600, 240, 160), (40, 60, 720, 480));
+        // Smaller than the frame: aspect-preserving fractional fit.
+        let (x, y, width, height) = fit(120, 160, 240, 160);
+        assert_eq!((x, width), (0, 120));
+        assert_eq!(height, 80);
+        assert_eq!(y, 40);
+        // Degenerate drawable sizes stay non-zero so `glViewport` is always valid.
+        let (_, _, width, height) = fit(0, 0, 240, 160);
+        assert!(width > 0 && height > 0);
     }
 }
