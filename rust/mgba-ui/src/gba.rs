@@ -21,6 +21,7 @@ use gba_video::{VideoHost as _, VideoRenderer as _};
 use sio_drivers::gba_gbp;
 
 use crate::audio::Sample;
+use crate::gba_gl::{GlVideo, Sink as GlSink};
 use crate::peripherals::{DolphinLink, DolphinStatus, GbpKeyCallback, GbpLink, GbpStatus};
 
 /// `REG_IE >> 1`.
@@ -113,6 +114,8 @@ pub fn is_gba_rom(bytes: &[u8]) -> bool {
 pub struct GbaSession {
     pub(crate) core: GbaCore,
     renderer: Rc<RefCell<Renderer>>,
+    /// The installed OpenGL sink, when `Video > Renderer > OpenGL` is active.
+    gl: Option<Rc<RefCell<GlVideo>>>,
     /// The audio frames produced by the most recent [`GbaSession::run_frame`].
     samples: Vec<Sample>,
     dolphin: Option<DolphinLink>,
@@ -173,6 +176,7 @@ impl GbaSession {
         Ok(Self {
             core,
             renderer,
+            gl: None,
             samples: Vec::new(),
             dolphin: None,
             gbp: None,
@@ -442,8 +446,114 @@ impl GbaSession {
         gba_restore_state(&mut self.core, state).is_ok()
     }
 
-    /// Calls `f` with the rasterizer's `(stride, pixels)`.
+    /// Whether the OpenGL sink is installed on the machine.
+    #[must_use]
+    pub fn gl_active(&self) -> bool {
+        self.gl.is_some()
+    }
+
+    /// The driver's `GL_VERSION` string while OpenGL is active.
+    #[must_use]
+    pub fn gl_version(&self) -> Option<String> {
+        self.gl.as_ref().map(|gl| gl.borrow().version().to_owned())
+    }
+
+    /// The last GL readback error, once.
+    pub fn take_gl_error(&self) -> Option<String> {
+        self.gl.as_ref().and_then(|gl| gl.borrow_mut().take_error())
+    }
+
+    /// `Video > Renderer > OpenGL`: installs the ported GL renderer as the machine's sink.
+    ///
+    /// `gl` must be the same eframe context that is current on this thread. The current video
+    /// memory mirror seeds the renderer, and the video unit's latched registers are replayed
+    /// the way `GBAVideoAssociateRenderer` does, so a mid-game switch draws the next frame with
+    /// the running game's state. Returns the driver's `GL_VERSION`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shader compile/link log or GL object-creation error. Nothing is installed
+    /// when this fails; the previous (software) sink keeps running.
+    pub fn enable_gl(&mut self, gl: &'static eframe::glow::Context) -> Result<String, String> {
+        let state = {
+            let system = self
+                .core
+                .system_mut()
+                .ok_or_else(|| "GBA core has no machine to install the renderer on".to_owned())?;
+            let host = system.host_mut();
+            let mut units = host.units.borrow_mut();
+            let video = units
+                .video
+                .as_mut()
+                .ok_or_else(|| "GBA machine has no video unit".to_owned())?;
+            GlVideo::new(gl, &video.renderer().memory())?
+        };
+        let state = Rc::new(RefCell::new(state));
+        let version = state.borrow().version().to_owned();
+        self.install_sink(Box::new(GlSink {
+            state: Rc::clone(&state),
+        }))?;
+        self.gl = Some(state);
+        Ok(version)
+    }
+
+    /// `Video > Renderer > Software`: reinstalls the software rasterizer and releases the GL
+    /// objects while the context is still current.
+    pub fn disable_gl(&mut self) {
+        if self.gl.is_none() {
+            return;
+        }
+        let software = Box::new(SoftwareSink {
+            renderer: Rc::clone(&self.renderer),
+        });
+        if self.install_sink(software).is_ok() {
+            // Dropping the last `Rc` here runs `GlRenderer::deinit` on the current context.
+            self.gl = None;
+        }
+    }
+
+    /// Installs `sink`, resets it with the current memory mirror and replays the display
+    /// registers (`GBAVideoAssociateRenderer`).
+    fn install_sink(&mut self, sink: Box<dyn VideoSink>) -> Result<(), String> {
+        let system = self
+            .core
+            .system_mut()
+            .ok_or_else(|| "GBA core has no machine to install the renderer on".to_owned())?;
+        let host = system.host_mut();
+        let mut units = host.units.borrow_mut();
+        let video = units
+            .video
+            .as_mut()
+            .ok_or_else(|| "GBA machine has no video unit".to_owned())?;
+        let renderer = video.renderer_mut();
+        renderer.set_sink(sink);
+        renderer.reset();
+        renderer.write_video_register(
+            gba_video::reg::DISPCNT,
+            host.read_io(gba_video::reg::DISPCNT),
+        );
+        renderer.write_video_register(
+            gba_video::reg::STEREOCNT,
+            host.read_io(gba_video::reg::STEREOCNT),
+        );
+        let mut address = gba_video::reg::BG0CNT;
+        while address < 0x56 {
+            // `video.c` skips the reserved halfword at 0x4E.
+            if address != 0x4E {
+                renderer.write_video_register(address, host.read_io(address));
+            }
+            address += 2;
+        }
+        Ok(())
+    }
+
+    /// Calls `f` with the renderer's `(stride, pixels)`.
     pub fn with_pixels<R>(&self, f: impl FnOnce(usize, &[u32]) -> R) -> R {
+        if let Some(gl) = self.gl.as_ref() {
+            let mut video = gl.borrow_mut();
+            let (stride, pixels) = video.pixels();
+            return f(stride, pixels);
+        }
         let rasterizer = self.renderer.borrow();
         let (stride, pixels) = rasterizer.get_pixels();
         f(stride, pixels)
@@ -451,6 +561,10 @@ impl GbaSession {
 
     /// `GBAVideoSoftwareRendererPutPixels`: restores a captured framebuffer.
     pub fn put_pixels(&mut self, stride: usize, pixels: &[u32]) {
+        if let Some(gl) = self.gl.as_ref() {
+            gl.borrow_mut().put_pixels(stride, pixels);
+            return;
+        }
         self.renderer.borrow_mut().put_pixels(stride, pixels);
     }
 

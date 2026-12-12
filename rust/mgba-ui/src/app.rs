@@ -23,7 +23,7 @@ use crate::preview::Preview;
 #[cfg(feature = "ffmpeg")]
 use crate::recorder::Recorder;
 use crate::rewind::Rewind;
-use crate::settings::Settings;
+use crate::settings::{GbaRenderer, Settings};
 use crate::states;
 
 /// One 60 Hz emulated frame.
@@ -238,8 +238,14 @@ pub struct App {
     shader_processor: effects::Processor,
     /// OpenGL context from eframe; `None` means the GPU shader path is unavailable.
     gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    /// The context handed to the GBA GL renderer. Declared after `emulator` so the session (and
+    /// its GL objects) drop first; `App::on_exit` releases them while the context is current.
+    gl_context: Option<crate::gba_gl::Context>,
     /// Lazily created GLSL presenter, kept across frames and shader switches.
     gpu: Option<crate::gpu::Renderer>,
+    /// The last GBA OpenGL failure (startup, shader link or readback), shown in the menu; on a
+    /// startup failure the machine runs software meanwhile.
+    gba_gl_error: Option<String>,
     /// Why the GPU presenter could not be created; the selected mode then runs on the CPU.
     gpu_error: Option<String>,
     preview: Option<Preview>,
@@ -304,6 +310,11 @@ impl App {
             (Some(emulator.kind()), width, height)
         });
         let settings_path = Settings::path();
+        // The GBA renderer keeps a `&'static glow::Context`, so it gets an owning handle that
+        // outlives the session's renderer and frees the reference count when the window closes.
+        let gl_context = gl
+            .as_ref()
+            .map(|context| crate::gba_gl::Context::new(std::sync::Arc::clone(context)));
         let rewind = Rewind::new(settings.rewind_frames as usize);
         let input = Input::with_settings(&settings);
         let mut gamepad = Gamepad::open().ok();
@@ -331,7 +342,9 @@ impl App {
             frame_buffer: Vec::new(),
             shader_processor: effects::Processor::new(),
             gl,
+            gl_context,
             gpu: None,
+            gba_gl_error: None,
             gpu_error: None,
             preview: None,
             state_browser: None,
@@ -423,6 +436,7 @@ impl App {
         self.state_browser = None;
         self.osd.clear();
         self.osd_error = None;
+        self.gba_gl_error = None;
         self.paused = false;
         self.frames_run = 0;
         self.fps = 0.0;
@@ -611,6 +625,72 @@ impl App {
         self.settings.shader_intensity = intensity;
         self.settings_dirty = true;
         self.frame_dirty = true;
+    }
+
+    /// Selects the Game Boy Advance renderer (`Video > Renderer`) and installs it live.
+    fn set_gba_renderer(&mut self, renderer: GbaRenderer) {
+        if self.settings.gba_renderer == renderer {
+            return;
+        }
+        self.settings.gba_renderer = renderer;
+        self.settings_dirty = true;
+        self.gba_gl_error = None;
+        self.apply_gba_renderer();
+        self.frame_dirty = true;
+    }
+
+    /// Makes the GBA machine's installed sink match the persisted renderer choice.
+    ///
+    /// Called every UI pass; it returns immediately when the sink already matches. A missing
+    /// context or a shader compile/link failure installs the software sink again, warns on the
+    /// OSD and persists the software choice so the next run starts without the warning.
+    fn apply_gba_renderer(&mut self) {
+        let want_gl = self.settings.gba_renderer == GbaRenderer::OpenGl;
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        {
+            let machine = emulator.borrow();
+            if !matches!(&*machine, Emulator::Gba(_)) || machine.gl_active() == want_gl {
+                return;
+            }
+        }
+        let gl = self
+            .gl_context
+            .as_ref()
+            .map(crate::gba_gl::Context::reference);
+        if want_gl && gl.is_none() {
+            self.settings.gba_renderer = GbaRenderer::Software;
+            self.settings_dirty = true;
+            self.gba_gl_error =
+                Some("no OpenGL context (eframe is not using the glow renderer)".to_owned());
+            eprintln!("mgba-ui: OpenGL renderer unavailable: no OpenGL context; using software");
+            self.warn("OpenGL renderer unavailable: no OpenGL context; using software");
+            return;
+        }
+        let result = emulator.borrow_mut().set_gba_gl(gl);
+        match result {
+            Ok(Some(version)) => {
+                self.gba_gl_error = None;
+                eprintln!("mgba-ui: GBA OpenGL renderer active ({version})");
+                self.notify(format!("Video: GBA OpenGL renderer ({version})"));
+            }
+            Ok(None) => {
+                if !want_gl {
+                    self.notify("Video: GBA software renderer");
+                }
+            }
+            Err(message) => {
+                eprintln!("mgba-ui: GBA OpenGL renderer unavailable: {message}; using software");
+                self.gba_gl_error = Some(message.clone());
+                self.settings.gba_renderer = GbaRenderer::Software;
+                self.settings_dirty = true;
+                let _ = emulator.borrow_mut().set_gba_gl(None);
+                self.warn(format!(
+                    "OpenGL renderer unavailable ({message}); using software"
+                ));
+            }
+        }
     }
 
     /// Replaces the rewind history depth and rebases the ring at the current frame.
@@ -1478,6 +1558,14 @@ impl App {
         if !copied {
             return;
         }
+        let gl_error = emulator.borrow().take_gl_error();
+        if let Some(message) = gl_error
+            && self.gba_gl_error.as_deref() != Some(message.as_str())
+        {
+            eprintln!("mgba-ui: {message}");
+            self.gba_gl_error = Some(message.clone());
+            self.warn(format!("{message}; showing the last frame"));
+        }
         if self.settings.shader.is_gpu() && self.link.is_none() {
             self.ensure_gpu();
         }
@@ -1885,6 +1973,48 @@ impl App {
                         let fullscreen =
                             ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                    }
+                });
+                ui.menu_button("Video", |ui| {
+                    let is_gba = self
+                        .emulator
+                        .as_ref()
+                        .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+                    ui.menu_button("Renderer", |ui| {
+                        let current = self.settings.gba_renderer;
+                        for renderer in [GbaRenderer::Software, GbaRenderer::OpenGl] {
+                            let enabled = renderer == GbaRenderer::Software || is_gba;
+                            let label = if renderer == GbaRenderer::OpenGl && !is_gba {
+                                "OpenGL (GBA only)"
+                            } else {
+                                renderer.label()
+                            };
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::RadioButton::new(current == renderer, label),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                                self.set_gba_renderer(renderer);
+                            }
+                        }
+                        if !is_gba {
+                            ui.small("Game Boy / Game Boy Color always use software.");
+                        }
+                    });
+                    ui.separator();
+                    let active = match self.emulator.as_ref() {
+                        Some(emulator) => match emulator.borrow().gl_version() {
+                            Some(version) => format!("active: OpenGL ({version})"),
+                            None => "active: Software".to_owned(),
+                        },
+                        None => "active: Software (no ROM)".to_owned(),
+                    };
+                    ui.small(active);
+                    if let Some(error) = self.gba_gl_error.as_deref() {
+                        ui.small(format!("OpenGL: {error}"));
                     }
                 });
                 ui.menu_button("Tools", |ui| {
@@ -2749,6 +2879,9 @@ impl App {
                 ui.monospace("F11: debugger window");
                 ui.monospace("F12: screenshot (PNG) with preview and Save as…");
                 ui.monospace("View > Shader: GPU GLSL (None/scanlines/LCD/CRT) or CPU effects");
+                ui.monospace(
+                    "Video > Renderer: GBA OpenGL (RGBA readback) or software; GB always software",
+                );
                 ui.monospace("Tools > Input remapping: rebind keyboard/controller actions");
                 ui.monospace(
                     "Tools > Scan e-Reader dotcodes: decode a card image onto the e-Reader",
@@ -2764,7 +2897,12 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        // Delete the shader program and buffers while the context is still current.
+        // Delete the shader program, buffers and GBA renderer while the context is current.
+        if let Some(emulator) = self.emulator.clone()
+            && let Emulator::Gba(session) = &mut *emulator.borrow_mut()
+        {
+            session.disable_gl();
+        }
         if let (Some(gpu), Some(gl)) = (self.gpu.take(), gl) {
             gpu.destroy(gl);
         }
@@ -2797,6 +2935,8 @@ impl eframe::App for App {
 
         let now = Instant::now();
         self.osd.expire(now);
+        // Install or remove the GL sink before any frame runs, and after a live menu switch.
+        self.apply_gba_renderer();
         if !self.paused && self.emulator.is_some() {
             // Fixed 60 Hz step driven by wall-clock time, so a 30 Hz UI update still runs two
             // emulated frames and a 144 Hz one still runs exactly sixty.

@@ -32,6 +32,7 @@ mod ereader;
 mod gamepad;
 mod gb;
 mod gba;
+mod gba_gl;
 mod gpu;
 mod input;
 mod link;
@@ -483,6 +484,7 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             rewind_frames: 300,
             shader: effects::Effect::LcdGrid,
             shader_intensity: 55,
+            gba_renderer: settings::GbaRenderer::OpenGl,
             bios_path: Some("C:/bios/test-bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],

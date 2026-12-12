@@ -16,6 +16,7 @@
 //! rewindFrames=600
 //! shader=scanlines
 //! shaderIntensity=70
+//! gbaRenderer=opengl
 //! bios=C:\bios\gba_bios.bin
 //! keyboard=0:23,1:24,2:2,3:3,4:7,5:6,6:5,7:4,8:18,9:0
 //! controller=0:0,1:1,2:6,3:4,4:14,5:13,6:11,7:12,8:9,9:10
@@ -30,6 +31,49 @@ use crate::effects::Effect;
 
 /// One remapped input slot: the game action index and its binding.
 pub type Binding = (i32, i32);
+
+/// The video renderer used for Game Boy Advance cartridges (`Video > Renderer`).
+///
+/// Game Boy and Game Boy Color always run the software rasterizer; this only selects between
+/// the ported software and OpenGL GBA renderers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GbaRenderer {
+    /// The ported software rasterizer (`gba-software-renderer`).
+    #[default]
+    Software,
+    /// The ported OpenGL renderer (`gba-gl-renderer`), presented through a readback.
+    OpenGl,
+}
+
+impl GbaRenderer {
+    /// Parses the INI spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "software" | "sw" => Some(Self::Software),
+            "opengl" | "gl" => Some(Self::OpenGl),
+            _ => None,
+        }
+    }
+
+    /// The INI spelling.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::OpenGl => "opengl",
+        }
+    }
+
+    /// The menu label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Software => "Software",
+            Self::OpenGl => "OpenGL",
+        }
+    }
+}
 
 /// The frontend values mGBA keeps across runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +97,8 @@ pub struct Settings {
     pub shader: Effect,
     /// Effect strength in percent (`0..=100`); 70 is the mGBA-style default.
     pub shader_intensity: u8,
+    /// Game Boy Advance video renderer (`Video > Renderer`).
+    pub gba_renderer: GbaRenderer,
     /// Boot ROM image for the current platform, persisted between runs.
     pub bios_path: Option<String>,
     /// Game-action keyboard bindings (`slot:key` pairs); empty keeps the SDL defaults.
@@ -77,6 +123,7 @@ impl Default for Settings {
             rewind_frames: 600,
             shader: Effect::None,
             shader_intensity: 70,
+            gba_renderer: GbaRenderer::Software,
             bios_path: None,
             keyboard_bindings: Vec::new(),
             controller_bindings: Vec::new(),
@@ -162,6 +209,11 @@ impl Settings {
                         settings.shader_intensity = intensity.min(100);
                     }
                 }
+                "gbaRenderer" => {
+                    if let Some(renderer) = GbaRenderer::parse(value) {
+                        settings.gba_renderer = renderer;
+                    }
+                }
                 "bios" => {
                     let value = value.trim();
                     settings.bios_path = (!value.is_empty()).then(|| value.to_owned());
@@ -189,6 +241,7 @@ impl Settings {
         text.push_str(&format!("rewindFrames={}\n", self.rewind_frames));
         text.push_str(&format!("shader={}\n", self.shader.key()));
         text.push_str(&format!("shaderIntensity={}\n", self.shader_intensity));
+        text.push_str(&format!("gbaRenderer={}\n", self.gba_renderer.key()));
         if let Some(bios) = self.bios_path.as_deref() {
             text.push_str(&format!("bios={bios}\n"));
         }
@@ -296,6 +349,7 @@ mod tests {
             rewind_frames: 300,
             shader: Effect::LcdGrid,
             shader_intensity: 55,
+            gba_renderer: GbaRenderer::OpenGl,
             bios_path: Some("C:/bios/gb_bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],

@@ -41,6 +41,7 @@ gba-cart-hardware = { path = "../ports/gba-cart-hardware" }
 gba-cheats = { path = "../ports/gba-cheats" }
 gba-core = { path = "../ports/gba-core" }
 gba-ereader = { path = "../ports/gba-ereader" }
+gba-gl-renderer = { path = "../ports/gba-gl-renderer" }
 gba-sio = { path = "../ports/gba-sio" }
 gba-memory = { path = "../ports/gba-memory" }
 gba-software-renderer = { path = "../ports/gba-software-renderer" }

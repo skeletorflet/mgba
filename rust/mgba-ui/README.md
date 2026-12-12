@@ -34,6 +34,12 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
   Sharp bilinear on the CPU; GPU: None, Scanlines, LCD grid, CRT through GLSL)
   with an intensity slider. A GPU mode that cannot compile falls back to its CPU
   counterpart and reports the driver error.
+- **Video**: GBA renderer (Software or OpenGL). OpenGL runs the ported
+  `gba/renderers/gl.c` pipeline on eframe's context and copies the finished
+  RGBA framebuffer back for the existing CPU/GLSL presentation; Game Boy and
+  Game Boy Color always use the software renderer. The choice is persisted as
+  `gbaRenderer` in the settings file, and a missing context or shader
+  compile/link failure falls back to software with an OSD warning.
 - **Tools**: Debugger (F11), Cheats, Input remapping, Link session,
   Dolphin, Scan e-Reader dotcodes.
 - **Help**: About.

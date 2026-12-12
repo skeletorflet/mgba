@@ -997,6 +997,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-gl-renderer"
+version = "0.1.0"
+dependencies = [
+ "glow",
+]
+
+[[package]]
 name = "gba-hle-bios"
 version = "0.1.0"
 dependencies = [
@@ -1552,6 +1559,7 @@ dependencies = [
  "gba-cheats",
  "gba-core",
  "gba-ereader",
+ "gba-gl-renderer",
  "gba-memory",
  "gba-sio",
  "gba-software-renderer",

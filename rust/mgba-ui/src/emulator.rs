@@ -465,6 +465,56 @@ impl Emulator {
         }
     }
 
+    /// Whether the GBA OpenGL sink is installed (always `false` for Game Boy).
+    #[must_use]
+    pub fn gl_active(&self) -> bool {
+        match self {
+            Self::Gb(_) => false,
+            Self::Gba(session) => session.gl_active(),
+        }
+    }
+
+    /// The GBA driver's `GL_VERSION` while the OpenGL sink is installed.
+    #[must_use]
+    pub fn gl_version(&self) -> Option<String> {
+        match self {
+            Self::Gb(_) => None,
+            Self::Gba(session) => session.gl_version(),
+        }
+    }
+
+    /// The last GL readback error, once.
+    pub fn take_gl_error(&self) -> Option<String> {
+        match self {
+            Self::Gb(_) => None,
+            Self::Gba(session) => session.take_gl_error(),
+        }
+    }
+
+    /// Installs the OpenGL sink (`Some`) or the software rasterizer (`None`) on a GBA machine.
+    ///
+    /// Game Boy machines always stay on software and ignore the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shader compile/link or GL object-creation error when OpenGL cannot start;
+    /// the previous sink stays installed.
+    pub fn set_gba_gl(
+        &mut self,
+        gl: Option<&'static eframe::glow::Context>,
+    ) -> Result<Option<String>, String> {
+        let Self::Gba(session) = self else {
+            return Ok(None);
+        };
+        match gl {
+            Some(gl) => session.enable_gl(gl).map(Some),
+            None => {
+                session.disable_gl();
+                Ok(None)
+            }
+        }
+    }
+
     /// Copies the visible pixels into `output` (`width * height` words).
     pub fn copy_screen(&self, output: &mut [u32], width: usize, height: usize) -> bool {
         let mut copied = false;
