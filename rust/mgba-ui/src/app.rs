@@ -63,6 +63,12 @@ pub struct App {
     frame_buffer: Vec<u32>,
     /// CPU post-processing with its own snapshot buffer (no per-frame allocation).
     shader_processor: effects::Processor,
+    /// OpenGL context from eframe; `None` means the GPU shader path is unavailable.
+    gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    /// Lazily created GLSL presenter, kept across frames and shader switches.
+    gpu: Option<crate::gpu::Renderer>,
+    /// Why the GPU presenter could not be created; the selected mode then runs on the CPU.
+    gpu_error: Option<String>,
     preview: Option<Preview>,
     image_size: (usize, usize),
     paused: bool,
@@ -106,6 +112,9 @@ pub struct App {
 
 impl App {
     /// Builds the window state; `initial` is the ROM loaded from the command line, if any.
+    ///
+    /// `gl` is eframe's glow context (present with the glow renderer); it enables the GPU
+    /// shader path and is validated lazily when a `Gpu*` mode is selected.
     #[must_use]
     pub fn new(
         initial: Option<Emulator>,
@@ -114,6 +123,7 @@ impl App {
         script: Option<PathBuf>,
         startup_error: Option<String>,
         settings: Settings,
+        gl: Option<std::sync::Arc<eframe::glow::Context>>,
     ) -> Self {
         let (kind, width, height) = initial.as_ref().map_or((None, 160, 144), |emulator| {
             let (width, height) = emulator.screen_size();
@@ -146,6 +156,9 @@ impl App {
             texture: None,
             frame_buffer: Vec::new(),
             shader_processor: effects::Processor::new(),
+            gl,
+            gpu: None,
+            gpu_error: None,
             preview: None,
             image_size: (width, height),
             paused: false,
@@ -356,8 +369,61 @@ impl App {
             return;
         }
         self.settings.shader = effect;
+        if effect.is_gpu() {
+            // Retry the shader path on an explicit selection after an earlier failure.
+            self.gpu_error = None;
+        }
         self.settings_dirty = true;
         self.frame_dirty = true;
+    }
+
+    /// Whether this presentation goes through the GLSL presenter.
+    fn gpu_frame(&self) -> bool {
+        self.link.is_none()
+            && self.settings.shader.is_gpu()
+            && self.gpu.is_some()
+            && self.gpu_error.is_none()
+    }
+
+    /// Creates the GLSL presenter on first use, or records why it is unavailable.
+    ///
+    /// The failure is shown once as a warning; the selected GPU mode then runs its CPU
+    /// fallback through [`effects::Processor`].
+    fn ensure_gpu(&mut self) {
+        if self.gpu.is_some() || self.gpu_error.is_some() {
+            return;
+        }
+        let Some(gl) = self.gl.as_ref() else {
+            self.gpu_error = Some("no OpenGL context (glow renderer unavailable)".to_owned());
+            self.warn_gpu_failure();
+            return;
+        };
+        match crate::gpu::Renderer::new(gl) {
+            Ok(renderer) => {
+                eprintln!(
+                    "mgba-ui: GPU shader ready ({}): {}",
+                    crate::gpu::profile(gl),
+                    self.settings.shader.label()
+                );
+                self.gpu = Some(renderer);
+            }
+            Err(error) => {
+                self.gpu_error = Some(error);
+                self.warn_gpu_failure();
+            }
+        }
+    }
+
+    /// Surfaces the shader failure and names the CPU effect now in use.
+    fn warn_gpu_failure(&mut self) {
+        let fallback = self.settings.shader.cpu_fallback();
+        let error = self.gpu_error.as_deref().unwrap_or("unknown error");
+        let message = format!(
+            "GPU shader failed ({error}); using the CPU {} fallback",
+            fallback.label()
+        );
+        eprintln!("mgba-ui: {message}");
+        self.warn(message);
     }
 
     /// Sets the effect strength, clamped to the settings range.
@@ -1180,9 +1246,9 @@ impl App {
             self.texture = None;
             return;
         }
-        // Copy the visible frame into the reused staging buffer, run the CPU shader on it and
-        // only then build the colour image for the texture. `Effect::None` is a no-op, so the
-        // uploaded pixels stay byte-identical to the renderer's.
+        // Copy the visible frame into the reused staging buffer, then either upload it to the
+        // GL texture for the GLSL presenter or run the CPU shader on it and build the egui
+        // texture. GPU modes fall back to their CPU effect when the shader path failed.
         self.frame_buffer.resize(width * height, 0);
         let copied = emulator.borrow().with_pixels(|stride, source| {
             if source.len() < stride * height || stride < width {
@@ -1197,8 +1263,21 @@ impl App {
         if !copied {
             return;
         }
+        if self.settings.shader.is_gpu() && self.link.is_none() {
+            self.ensure_gpu();
+        }
+        if self.gpu_frame() {
+            let pixels = &self.frame_buffer[..width * height];
+            if let (Some(gl), Some(gpu)) = (self.gl.as_ref(), self.gpu.as_ref()) {
+                gpu.upload(gl, pixels, width, height);
+            }
+            self.image_size = (width, height);
+            self.frame_dirty = false;
+            return;
+        }
+        let effect = self.settings.shader.cpu_fallback();
         self.shader_processor.apply(
-            self.settings.shader,
+            effect,
             self.settings.shader_intensity,
             &mut self.frame_buffer[..width * height],
             width,
@@ -1257,7 +1336,7 @@ impl App {
                 self.paint_osd(ui, rect);
                 return;
             }
-            if self.texture.is_none() {
+            if self.texture.is_none() && !self.gpu_frame() {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -1302,12 +1381,25 @@ impl App {
 
     /// Draws one machine's framebuffer centred inside `rect`.
     fn paint_buffer(&self, ui: &egui::Ui, rect: egui::Rect, player1: bool) {
-        let (texture, (width, height)) = if player1 {
-            (self.texture.as_ref(), self.image_size)
+        let (width, height) = if player1 {
+            self.image_size
         } else {
-            (self.link_texture.as_ref(), self.link_size)
+            self.link_size
         };
-        let Some(texture) = texture else {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let gpu = if player1 && self.gpu_frame() {
+            self.gpu.as_ref()
+        } else {
+            None
+        };
+        let texture = if player1 {
+            self.texture.as_ref()
+        } else {
+            self.link_texture.as_ref()
+        };
+        if gpu.is_none() && texture.is_none() {
             let label = if player1 {
                 "player 1"
             } else {
@@ -1321,9 +1413,6 @@ impl App {
                 egui::Color32::GRAY,
             );
             return;
-        };
-        if width == 0 || height == 0 {
-            return;
         }
         let available = rect.size();
         let fit = (available.x / width as f32).min(available.y / height as f32);
@@ -1334,6 +1423,22 @@ impl App {
         };
         let size = egui::vec2(width as f32 * scale, height as f32 * scale);
         let image_rect = egui::Rect::from_center_size(rect.center(), size);
+        if let Some(gpu) = gpu {
+            let time = ui.input(|input| input.time) as f32;
+            gpu.set_uniforms(
+                self.settings.shader,
+                self.settings.shader_intensity,
+                time,
+            );
+            ui.painter().add(egui::PaintCallback {
+                rect: image_rect,
+                callback: gpu.callback(),
+            });
+            return;
+        }
+        let Some(texture) = texture else {
+            return;
+        };
         ui.painter().image(
             texture.id(),
             image_rect,
@@ -1534,6 +1639,9 @@ impl App {
                     ui.menu_button("Shader", |ui| {
                         let current = self.settings.shader;
                         for effect in Effect::ALL {
+                            if effect == Effect::GpuNone {
+                                ui.separator();
+                            }
                             if ui.radio(current == effect, effect.label()).clicked() {
                                 ui.close();
                                 self.set_shader(effect);
@@ -1543,7 +1651,7 @@ impl App {
                         let mut intensity = self.settings.shader_intensity;
                         if ui
                             .add_enabled(
-                                current != Effect::None,
+                                !current.is_noop(),
                                 egui::Slider::new(&mut intensity, 0..=100).text("Intensity"),
                             )
                             .on_disabled_hover_text("select an effect first")
@@ -1552,7 +1660,11 @@ impl App {
                             self.set_shader_intensity(intensity);
                         }
                         ui.separator();
-                        ui.small("CPU post-processing before the texture upload (no GLSL).");
+                        ui.small("GPU modes run a GLSL fragment shader; if it cannot be");
+                        ui.small("created they fall back to the matching CPU effect.");
+                        if let Some(error) = self.gpu_error.as_deref() {
+                            ui.small(format!("GPU unavailable: {error}"));
+                        }
                     });
                     ui.separator();
                     if ui.button("Toggle fullscreen").clicked() {
@@ -1766,6 +1878,22 @@ impl App {
                 ui.label(format!("{:.1} fps", self.fps));
                 ui.separator();
                 ui.label(format!("frames: {}", self.frames_run));
+                if !self.settings.shader.is_noop() {
+                    ui.separator();
+                    let shader = if self.settings.shader.is_gpu() {
+                        if self.gpu_frame() {
+                            format!("shader: {} (GLSL)", self.settings.shader.label())
+                        } else {
+                            format!(
+                                "shader: {} (CPU fallback)",
+                                self.settings.shader.cpu_fallback().label()
+                            )
+                        }
+                    } else {
+                        format!("shader: {}", self.settings.shader.label())
+                    };
+                    ui.label(shader);
+                }
                 ui.separator();
                 let audio = match self.audio.as_ref() {
                     Some(output) if self.settings.mute || output.is_muted() => {
@@ -2326,7 +2454,7 @@ impl App {
                 ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
                 ui.monospace("F11: debugger window");
                 ui.monospace("F12: screenshot (PNG) with preview and Save as…");
-                ui.monospace("View > Shader: CPU scanlines / LCD grid / CRT / sharp, no GLSL");
+                ui.monospace("View > Shader: GPU GLSL (None/scanlines/LCD/CRT) or CPU effects");
                 ui.monospace("Tools > Input remapping: rebind keyboard/controller actions");
                 ui.monospace(
                     "Tools > Scan e-Reader dotcodes: decode a card image onto the e-Reader",
@@ -2341,6 +2469,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        // Delete the shader program and buffers while the context is still current.
+        if let (Some(gpu), Some(gl)) = (self.gpu.take(), gl) {
+            gpu.destroy(gl);
+        }
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let capturing = self.remap_capture.is_some();

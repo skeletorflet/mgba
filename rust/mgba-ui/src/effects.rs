@@ -1,18 +1,24 @@
-//! CPU post-processing effects for the framebuffer (`View > Shader`).
+//! Post-processing effects for the framebuffer (`View > Shader`).
 //!
-//! The Qt frontend loads GLSL ShaderGen shaders (scanlines, LCD grid, CRT, sharp bilinear)
-//! into the OpenGL presenter. This frontend draws through egui, which owns its own painter and
-//! exposes no shader hook, so the same looks are implemented on the CPU over the visible
-//! `0x00BBGGRR` pixels just before the texture upload. That is the documented trade-off: no
-//! GLSL, one pass over 240x160 words (about 150 KiB) per presented frame. CRT and sharp
-//! bilinear need neighbourhood reads, so they copy the frame once for sampling; scanlines and
-//! the LCD grid work in place. [`smoke`] measures the per-frame cost on a full-size frame.
+//! The effect list is shared by two presenters:
 //!
-//! Every effect is deterministic integer/float arithmetic on the input frame: the same pixels
-//! and intensity always produce the same output, and [`Effect::None`] leaves the frame
+//! - GPU (default): [`crate::gpu`] draws the framebuffer through a GLSL fragment shader inside
+//!   an `egui_glow` paint callback. Scanlines, LCD grid and CRT live in one program selected by
+//!   an integer uniform; the vertex and texture buffers are allocated once.
+//! - CPU fallback: the same looks are implemented over the visible `0x00BBGGRR` pixels just
+//!   before the egui texture upload. That path runs when the window has no GL context (for
+//!   example a future non-glow backend) or the shader failed to compile, and it is what
+//!   `--smoke` measures. CRT and sharp bilinear need neighbourhood reads, so they copy the
+//!   frame once for sampling; scanlines and the LCD grid work in place.
+//!
+//! Every CPU effect is deterministic integer/float arithmetic on the input frame: the same
+//! pixels and intensity always produce the same output, and [`Effect::None`] leaves the frame
 //! byte-identical to the renderer's.
 
 /// The post-processing mode selected in `View > Shader`.
+///
+/// The `Gpu*` variants run through [`crate::gpu`] and, when that path is unavailable, fall back
+/// to the matching CPU effect through [`Effect::cpu_fallback`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Effect {
     /// Upload the raw framebuffer.
@@ -26,16 +32,28 @@ pub enum Effect {
     Crt,
     /// Unsharp 5-tap sharpen for the integer-scaled edges of the raw framebuffer.
     SharpBilinear,
+    /// GPU passthrough (`None` through the GLSL path).
+    GpuNone,
+    /// GPU scanlines.
+    GpuScanlines,
+    /// GPU LCD lattice.
+    GpuLcdGrid,
+    /// GPU CRT: curvature, vignette, scanlines and a slow phosphor shimmer.
+    GpuCrt,
 }
 
 impl Effect {
-    /// Every mode, in menu order.
-    pub const ALL: [Self; 5] = [
+    /// Every mode, in menu order: the CPU effects, then the GPU effects.
+    pub const ALL: [Self; 9] = [
         Self::None,
         Self::Scanlines,
         Self::LcdGrid,
         Self::Crt,
         Self::SharpBilinear,
+        Self::GpuNone,
+        Self::GpuScanlines,
+        Self::GpuLcdGrid,
+        Self::GpuCrt,
     ];
 
     /// The menu label.
@@ -47,6 +65,10 @@ impl Effect {
             Self::LcdGrid => "LCD grid",
             Self::Crt => "CRT",
             Self::SharpBilinear => "Sharp bilinear",
+            Self::GpuNone => "GPU: None",
+            Self::GpuScanlines => "GPU: Scanlines",
+            Self::GpuLcdGrid => "GPU: LCD grid",
+            Self::GpuCrt => "GPU: CRT",
         }
     }
 
@@ -59,6 +81,10 @@ impl Effect {
             Self::LcdGrid => "lcd-grid",
             Self::Crt => "crt",
             Self::SharpBilinear => "sharp-bilinear",
+            Self::GpuNone => "gpu-none",
+            Self::GpuScanlines => "gpu-scanlines",
+            Self::GpuLcdGrid => "gpu-lcd-grid",
+            Self::GpuCrt => "gpu-crt",
         }
     }
 
@@ -71,6 +97,49 @@ impl Effect {
             "lcd-grid" | "lcdgrid" | "lcd" => Some(Self::LcdGrid),
             "crt" => Some(Self::Crt),
             "sharp-bilinear" | "sharpbilinear" | "sharp" => Some(Self::SharpBilinear),
+            "gpu-none" | "glsl-none" => Some(Self::GpuNone),
+            "gpu-scanlines" | "glsl-scanlines" => Some(Self::GpuScanlines),
+            "gpu-lcd-grid" | "gpu-lcdgrid" | "glsl-lcd-grid" => Some(Self::GpuLcdGrid),
+            "gpu-crt" | "glsl-crt" => Some(Self::GpuCrt),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode is drawn by the GLSL presenter.
+    #[must_use]
+    pub const fn is_gpu(self) -> bool {
+        matches!(
+            self,
+            Self::GpuNone | Self::GpuScanlines | Self::GpuLcdGrid | Self::GpuCrt
+        )
+    }
+
+    /// The effect a GPU mode falls back to when the shader path is unavailable.
+    #[must_use]
+    pub const fn cpu_fallback(self) -> Self {
+        match self {
+            Self::GpuNone => Self::None,
+            Self::GpuScanlines => Self::Scanlines,
+            Self::GpuLcdGrid => Self::LcdGrid,
+            Self::GpuCrt => Self::Crt,
+            other => other,
+        }
+    }
+
+    /// Whether the effect leaves the frame unchanged (`None`, CPU or GPU).
+    #[must_use]
+    pub const fn is_noop(self) -> bool {
+        matches!(self, Self::None | Self::GpuNone)
+    }
+
+    /// The fragment-shader selector for a GPU mode.
+    #[must_use]
+    pub const fn gpu_index(self) -> Option<i32> {
+        match self {
+            Self::GpuNone => Some(0),
+            Self::GpuScanlines => Some(1),
+            Self::GpuLcdGrid => Some(2),
+            Self::GpuCrt => Some(3),
             _ => None,
         }
     }
@@ -97,7 +166,8 @@ impl Processor {
     /// Applies `effect` at `intensity` percent to `pixels` (`width * height` words).
     ///
     /// The word layout matches the cores' framebuffer: red in the low byte, then green, then
-    /// blue. Pixels outside the effect's definition are left untouched.
+    /// blue. Pixels outside the effect's definition are left untouched. `Gpu*` modes run their
+    /// [`Effect::cpu_fallback`] here, so callers can use this as the no-GL path.
     pub fn apply(
         &mut self,
         effect: Effect,
@@ -106,6 +176,7 @@ impl Processor {
         width: usize,
         height: usize,
     ) {
+        let effect = effect.cpu_fallback();
         if effect == Effect::None || width == 0 || height == 0 || pixels.len() < width * height {
             return;
         }
@@ -119,6 +190,8 @@ impl Processor {
             Effect::SharpBilinear => {
                 sharp_bilinear(pixels, width, height, intensity, &mut self.scratch);
             }
+            // `cpu_fallback` above replaces every GPU mode with its CPU counterpart.
+            Effect::GpuNone | Effect::GpuScanlines | Effect::GpuLcdGrid | Effect::GpuCrt => {}
         }
     }
 }
@@ -269,7 +342,8 @@ fn test_frame(width: usize, height: usize) -> Vec<u32> {
 }
 
 /// Runs the shader smoke check: identity for `None`, determinism and a hash change for every
-/// other effect, then prints the measured per-frame cost on a full-size frame.
+/// CPU effect, GPU modes matching their CPU fallback exactly, then prints the measured
+/// per-frame cost on a full-size frame.
 pub fn smoke() -> Result<(), String> {
     const WIDTH: usize = 240;
     const HEIGHT: usize = 160;
@@ -286,7 +360,7 @@ pub fn smoke() -> Result<(), String> {
 
     let mut report = Vec::new();
     for effect in Effect::ALL {
-        if effect == Effect::None {
+        if effect.is_gpu() || effect == Effect::None {
             continue;
         }
         let mut first = base.clone();
@@ -312,8 +386,27 @@ pub fn smoke() -> Result<(), String> {
         let micros = elapsed.as_secs_f64() * 1e6 / f64::from(ITERATIONS);
         report.push(format!("{} {micros:.0} us", effect.label()));
     }
+
+    // The no-GL path must be exactly the CPU effect a GPU mode names as its fallback.
+    for effect in Effect::ALL {
+        if !effect.is_gpu() {
+            continue;
+        }
+        let mut gpu = base.clone();
+        processor.apply(effect, 70, &mut gpu, WIDTH, HEIGHT);
+        let mut cpu = base.clone();
+        processor.apply(effect.cpu_fallback(), 70, &mut cpu, WIDTH, HEIGHT);
+        if gpu != cpu {
+            return Err(format!(
+                "{} does not fall back to {}",
+                effect.label(),
+                effect.cpu_fallback().label()
+            ));
+        }
+    }
     println!(
-        "shaders: None identity, all effects deterministic on {WIDTH}x{HEIGHT}; cost per frame: {}",
+        "shaders: None identity, all CPU effects deterministic on {WIDTH}x{HEIGHT}, GPU modes \
+         fall back to their CPU effect; cost per frame: {}",
         report.join(", ")
     );
     Ok(())
@@ -337,7 +430,7 @@ mod tests {
         let base_hash = frame_hash(&base);
         let mut processor = Processor::new();
         for effect in Effect::ALL {
-            if effect == Effect::None {
+            if effect.is_gpu() || effect == Effect::None {
                 continue;
             }
             let mut first = base.clone();
@@ -350,6 +443,28 @@ mod tests {
                 base_hash,
                 "{} did not change the frame",
                 effect.label()
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_modes_fall_back_to_their_cpu_effect() {
+        let base = test_frame(32, 18);
+        let mut processor = Processor::new();
+        for effect in Effect::ALL {
+            if !effect.is_gpu() {
+                continue;
+            }
+            let mut gpu = base.clone();
+            processor.apply(effect, 70, &mut gpu, 32, 18);
+            let mut cpu = base.clone();
+            processor.apply(effect.cpu_fallback(), 70, &mut cpu, 32, 18);
+            assert_eq!(
+                gpu,
+                cpu,
+                "{} did not match {}",
+                effect.label(),
+                effect.cpu_fallback().label()
             );
         }
     }

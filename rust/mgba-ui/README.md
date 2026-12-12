@@ -29,7 +29,9 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
   Save/Load state slots (Shift+F1–F9 / F1–F9), Rewind (Ctrl+Z/backquote),
   Rewind depth, Record video (ffmpeg feature), Mute/Volume.
 - **View**: integer scale, SGB border, Shader (None, Scanlines, LCD grid, CRT,
-  Sharp bilinear) with an intensity slider.
+  Sharp bilinear on the CPU; GPU: None, Scanlines, LCD grid, CRT through GLSL)
+  with an intensity slider. A GPU mode that cannot compile falls back to its CPU
+  counterpart and reports the driver error.
 - **Tools**: Debugger (F11), Cheats, Input remapping, Link session,
   Dolphin, Scan e-Reader dotcodes.
 - **Help**: About.
@@ -46,12 +48,12 @@ overrides the settings directory.
 
 `--smoke N` runs headlessly and verifies frames, state slots, cheats, audio
 (dry run), saves, settings, PNG screenshots and their preview decode, CPU shader
-identity/determinism and per-frame cost, OSD add/expire behaviour, rewind
-determinism, recording decode, debugger operations, BIOS/patch/RTC/remap,
-Dolphin/GBP/printer hosts and e-Reader scanning.
+identity/determinism and per-frame cost, the GPU modes' CPU fallback, OSD
+add/expire behaviour, rewind determinism, recording decode, debugger operations,
+BIOS/patch/RTC/remap, Dolphin/GBP/printer hosts and e-Reader scanning.
 
 ## Not covered
 
-GPU GLSL shaders: `View > Shader` is a CPU post-processing pass over the visible
-framebuffer before the texture upload, not a ShaderGen pipeline. Save-state
-thumbnails and full Qt menu/dialog parity remain out of scope.
+Save-state thumbnails and full Qt menu/dialog parity remain out of scope. The
+ShaderGen preset pipeline is not imported; `View > Shader` offers fixed GLSL and
+CPU presets instead.
