@@ -72,7 +72,8 @@ cargo test --manifest-path rust/ports/gba-core/Cargo.toml
 - **FFmpeg** (`src/feature/ffmpeg`): vídeo y audio portados (FFV1/H.264, AAC/FLAC/Vorbis/Opus,
   decode y swresample), con round-trips. Requiere el SDK LGPL en `rust/vendor/ffmpeg`
   (ignorado por git) y `LIBCLANG_PATH` para bindgen.
-- **Shaders GPU y diálogos OSD** del frontend Qt: no portados; la UI usa el renderer software.
+- **Diálogos específicos de Qt** (thumbnails de estados, previews OSD avanzados): no portados; la UI
+  cubre OSD, preview de screenshots, shaders GPU/CPU y el resto de menús.
 - **Frontends Qt/SDL/libretro**: UI alternativa; el producto usa el frontend Rust.
 - Plataformas no-Windows (3DS, Wii, Switch, PSP2, POSIX) y sus archivos de plataforma.
 
