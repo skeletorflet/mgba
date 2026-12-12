@@ -267,6 +267,8 @@ pub trait VideoSink {
     fn write_palette(&mut self, _address: u32, _value: u16) {}
     /// `renderer->writeOAM`.
     fn write_oam(&mut self, _index: u32) {}
+    /// `_GBACoreAdjustVideoLayer`: moves a `GBA_LAYER_*` layer by `(x, y)`.
+    fn set_layer_offset(&mut self, _id: usize, _x: i32, _y: i32) {}
 }
 
 /// The renderer object the board associates.
@@ -338,6 +340,13 @@ impl SoftwareRenderer {
     /// Removes the drawing back-end.
     pub fn take_sink(&mut self) -> Option<Box<dyn VideoSink>> {
         self.sink.take()
+    }
+
+    /// `_GBACoreAdjustVideoLayer`: forwards the layer placement to the installed sink.
+    pub fn set_layer_offset(&mut self, id: usize, x: i32, y: i32) {
+        if let Some(sink) = self.sink.as_mut() {
+            sink.set_layer_offset(id, x, y);
+        }
     }
 
     /// The current mirror a sink would sample.

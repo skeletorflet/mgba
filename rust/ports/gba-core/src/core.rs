@@ -1923,7 +1923,9 @@ impl GbaCore {
         if let Some(host) = self.system.as_mut()
             && let Some(video) = host.host_mut().units.borrow_mut().video.as_mut()
         {
-            video.renderer_mut().state = self.renderer.clone();
+            let renderer = video.renderer_mut();
+            renderer.state = self.renderer.clone();
+            renderer.set_layer_offset(id, x, y);
         }
     }
 

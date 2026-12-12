@@ -66,6 +66,13 @@ pub const GBA_SIZE_EEPROM512: usize = 0x200;
 pub const GBA_ARM7TDMI_FREQUENCY: i32 = 0x100_0000;
 /// `GBA_IRQ_DELAY`.
 pub const GBA_IRQ_DELAY: i32 = 7;
+/// `GBA_IRQ_GAMEPAK`.
+pub const GBA_IRQ_GAMEPAK: u8 = 0xD;
+/// The luminance a board with no installed source reports.
+///
+/// The C GUI runner always installs a `GBALuminanceSource` whose level-zero `_readLux` is
+/// `0xFF - 0x16`; a core without a source therefore reads like that default sensor.
+pub const GBA_DEFAULT_LUMINANCE: u8 = 0xFF - 0x16;
 /// `LOGO_CRC32`: the CRC32 of the BIOS logo bytes.
 pub const LOGO_CRC32: u32 = 0xD0BE_B55E;
 
@@ -117,6 +124,18 @@ pub trait RotationSource {
     fn read_tilt_y(&mut self) -> i32;
     /// `mRotationSource::readGyroZ`.
     fn read_gyro_z(&mut self) -> i32;
+}
+
+/// `struct GBALuminanceSource`: the host's solar sensor (`gba->luminanceSource`).
+///
+/// `sample` mirrors the optional `GBALuminanceSource::sample` hook and `read_luminance`
+/// mirrors `readLuminance`; the cartridge GPIO handler samples before every light-sensor read.
+/// [`crate::GbaSystem::set_luminance_source`] installs one.
+pub trait LuminanceSource {
+    /// `GBALuminanceSource::sample`, called before a reading when the source supplies it.
+    fn sample(&mut self) {}
+    /// `GBALuminanceSource::readLuminance`.
+    fn read_luminance(&mut self) -> u8;
 }
 
 /// `struct mRumble`: the host's rumble sink (`gba->rumble`).
@@ -327,6 +346,8 @@ pub struct SystemHost {
     pub rom_mask: u32,
     /// `gba->pristineRomSize`.
     pub pristine_size: usize,
+    /// `gba->yankedRomSize`: the size a yanked cartridge restores on reset.
+    pub yanked_rom_size: usize,
     /// `gba->isPristine`.
     pub is_pristine: bool,
     /// `gba->romCrc32`.
@@ -430,6 +451,8 @@ pub struct SystemHost {
     pub rumble: Option<PeripheralHandle>,
     /// `gba->rotationSource`: the ported rotation source installed by the host.
     pub rotation: Option<Box<dyn RotationSource>>,
+    /// `gba->luminanceSource`: the ported solar sensor installed by the host.
+    pub luminance: Option<Box<dyn LuminanceSource>>,
     /// `gba->rumble`: the ported rumble sink installed by the host.
     pub rumble_sink: Option<Box<dyn Rumble>>,
     /// `gba->memory.savedata.dust` deadline.
@@ -467,6 +490,7 @@ impl SystemHost {
             rom_size: 0,
             rom_mask: 0,
             pristine_size: 0,
+            yanked_rom_size: 0,
             is_pristine: false,
             rom_crc32: 0,
             io: RegisterHost::new(),
@@ -518,6 +542,7 @@ impl SystemHost {
             luminance_source: None,
             rumble: None,
             rotation: None,
+            luminance: None,
             rumble_sink: None,
             dust_at: None,
         };
@@ -1140,6 +1165,29 @@ impl GbaSystem {
         self.host_mut().rotation = source;
     }
 
+    /// Installs `gba->luminanceSource`: the solar sensor the cartridge GPIO handler samples
+    /// (`mCore::setPeripheral(mPERIPH_GBA_LUMINANCE, ...)`).
+    pub fn set_luminance_source(&mut self, source: Option<Box<dyn LuminanceSource>>) {
+        self.host_mut().luminance = source;
+    }
+
+    /// Removes the installed luminance source (`gba->luminanceSource = NULL`).
+    pub fn clear_luminance_source(&mut self) {
+        self.host_mut().luminance = None;
+    }
+
+    /// Reads the solar sensor: `luminanceSource->sample` then `readLuminance`, or the default
+    /// level-zero GUI reading when no source is installed.
+    pub fn luminance(&mut self) -> u8 {
+        match self.host_mut().luminance.as_mut() {
+            Some(source) => {
+                source.sample();
+                source.read_luminance()
+            }
+            None => GBA_DEFAULT_LUMINANCE,
+        }
+    }
+
     /// Installs `gba->rumble`: the sink `_rumbleReadPins` and `GBAFrameEnded` drive
     /// (`mCore::setPeripheral(mPERIPH_RUMBLE, ...)`).
     pub fn set_rumble(&mut self, sink: Option<Box<dyn Rumble>>) {
@@ -1426,6 +1474,11 @@ impl GbaSystem {
         host.dma_pc = 0;
         host.bios_stall = 0;
         host.keys_last = 0x400;
+        if host.yanked_rom_size != 0 {
+            host.rom_size = host.yanked_rom_size;
+            host.rom_mask = to_pow2(host.rom_size as u32) - 1;
+            host.yanked_rom_size = 0;
+        }
         host.last_rumble = 0;
         host.clock = Clock::default();
         host.irq_pending = None;
@@ -1512,8 +1565,8 @@ impl GbaSystem {
         // `GBAMemoryReset` ends with `GBAMemoryClearAGBPrint`, which drops the active region.
         self.memory.clear_agb_print();
         self.memory.host_mut().active_region = -1;
-        let rom_size = self.host().rom_size;
-        self.memory.set_rom_size(rom_size);
+        let (rom_size, rom_mask) = (self.host().rom_size, self.host().rom_mask);
+        self.memory.set_rom_geometry(rom_size, rom_mask);
     }
 
     fn drain_waitstates(&mut self) {
@@ -1853,6 +1906,21 @@ impl GbaSystem {
         self.sync_rom_geometry();
     }
 
+    /// `GBAYankROM`: hides the cartridge window, remembers its size and raises the GAME PAK IRQ.
+    ///
+    /// `GBAReset` restores `romSize`/`romMask` from `yankedRomSize`; a new cartridge clears it
+    /// in [`Self::load_rom`] via `GBAUnloadROM`.
+    pub fn yank_rom(&mut self) {
+        {
+            let host = self.host_mut();
+            host.yanked_rom_size = host.rom_size;
+            host.rom_size = 0;
+            host.rom_mask = 0;
+            host.raise_irq(GBA_IRQ_GAMEPAK, 0);
+        }
+        self.sync_rom_geometry();
+    }
+
     /// `GBAGetGameInfo`.
     #[must_use]
     pub fn game_info(&self) -> GameInfo {
@@ -2125,6 +2193,7 @@ impl SystemHost {
         self.rom_size = 0;
         self.rom_mask = 0;
         self.pristine_size = 0;
+        self.yanked_rom_size = 0;
         self.is_pristine = false;
         self.rom_crc32 = 0;
         self.cart_unl = UnlCart::default();
@@ -2359,12 +2428,14 @@ impl MemoryHost for SystemHost {
         let now = self.current_time();
         let vba_bug_compat = self.vba_bug_compat;
         let rotation = self.rotation.as_deref_mut();
+        let luminance = self.luminance.as_deref_mut();
         let rumble = self.rumble_sink.as_deref_mut();
         let last_rumble = &mut self.last_rumble;
         let mut host = CartRuntime {
             vba_bug_compat,
             now,
             rotation,
+            luminance,
             rumble,
             last_rumble,
         };
@@ -2385,12 +2456,14 @@ impl MemoryHost for SystemHost {
         let now = self.current_time();
         let vba_bug_compat = self.vba_bug_compat;
         let rotation = self.rotation.as_deref_mut();
+        let luminance = self.luminance.as_deref_mut();
         let rumble = self.rumble_sink.as_deref_mut();
         let last_rumble = &mut self.last_rumble;
         let mut host = CartRuntime {
             vba_bug_compat,
             now,
             rotation,
+            luminance,
             rumble,
             last_rumble,
         };
@@ -2440,6 +2513,7 @@ struct CartRuntime<'a> {
     vba_bug_compat: bool,
     now: i32,
     rotation: Option<&'a mut (dyn RotationSource + 'static)>,
+    luminance: Option<&'a mut (dyn LuminanceSource + 'static)>,
     rumble: Option<&'a mut (dyn Rumble + 'static)>,
     last_rumble: &'a mut i32,
 }
@@ -2475,7 +2549,13 @@ impl CartHost for CartRuntime<'_> {
         Some((rotation.read_tilt_x(), rotation.read_tilt_y()))
     }
     fn luminance(&mut self) -> Option<u8> {
-        None
+        Some(match self.luminance.as_mut() {
+            Some(source) => {
+                source.sample();
+                source.read_luminance()
+            }
+            None => GBA_DEFAULT_LUMINANCE,
+        })
     }
 }
 

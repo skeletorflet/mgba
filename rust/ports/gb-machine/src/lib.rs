@@ -50,9 +50,9 @@ pub mod vfs;
 pub use cpu::{GbMachine, SharedSystem as CpuSharedSystem};
 pub use state::{GbState, StateError};
 pub use system::{
-    AvStream, CGB_BIOS_HRAM, CGB_SM83_FREQUENCY, CoreCallbacks, DMG_SM83_FREQUENCY, GB_AUDIO_AGB,
-    GB_AUDIO_CGB, GB_AUDIO_DMG, GB_COMPONENT_MAGIC, GB_IRQ_KEYPAD, GB_IRQ_LCDSTAT, GB_IRQ_SIO,
-    GB_IRQ_TIMER, GB_IRQ_VBLANK, GB_SIZE_CART_MAX, GB_TOTAL_LENGTH, GB_VECTOR_KEYPAD,
+    AvStream, CGB_BIOS_HRAM, CGB_SM83_FREQUENCY, CameraFrame, CoreCallbacks, DMG_SM83_FREQUENCY,
+    GB_AUDIO_AGB, GB_AUDIO_CGB, GB_AUDIO_DMG, GB_COMPONENT_MAGIC, GB_IRQ_KEYPAD, GB_IRQ_LCDSTAT,
+    GB_IRQ_SIO, GB_IRQ_TIMER, GB_IRQ_VBLANK, GB_SIZE_CART_MAX, GB_TOTAL_LENGTH, GB_VECTOR_KEYPAD,
     GB_VECTOR_LCDSTAT, GB_VECTOR_SIO, GB_VECTOR_TIMER, GB_VECTOR_VBLANK, GameInfo, GbCartridge,
     GbSystem, GbxMetadata, KNOWN_HEADER, KNOWN_HEADER_SACHEN, Patch, Platform,
     REGISTERED_TRADEMARK, Renderer, RendererHandle, RendererProxy, Rumble, SGB_SM83_FREQUENCY,
@@ -62,6 +62,8 @@ pub use vfs::{File, FsFile, MemoryFile, SeekWhence, read_all, read_at};
 
 /// `enum GBMemoryBankControllerType`, re-exported from the mapper port.
 pub use gb_mbc::MbcType;
+/// `enum mColorFormat` and the image source's frame view, re-exported for camera hosts.
+pub use gb_mbc::{CameraImage, ColorFormat};
 /// `enum GBModel`, re-exported from the memory port.
 pub use gb_memory::GbModel;
 /// `struct GBTimer`, re-exported for state inspection.

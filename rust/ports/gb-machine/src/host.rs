@@ -5,7 +5,7 @@
 
 use gb_audio::{Audio, AudioHost, AudioStyle, StereoSample};
 use gb_io::{Io, IoHost};
-use gb_mbc::{MbcHost, MbcState, MbcType as MbcMapper};
+use gb_mbc::{CameraImage, MbcHost, MbcState, MbcType as MbcMapper};
 use gb_memory::{
     GB_SIZE_IO, GB_SIZE_VRAM_BANK0, MbcType as MemoryMbcType, MemoryAccessSource, MemoryHost,
 };
@@ -382,6 +382,18 @@ impl MbcHost for GbSystem {
 
     fn set_active_region(&mut self) {
         self.active_region_dirty = true;
+    }
+
+    fn has_camera(&self) -> bool {
+        self.camera_image.is_some()
+    }
+
+    fn request_camera_image(&mut self) -> Option<CameraImage<'_>> {
+        self.camera_image.as_ref().map(|frame| CameraImage {
+            data: &frame.data,
+            stride: frame.stride,
+            format: frame.format,
+        })
     }
 
     fn alarm(&mut self) {

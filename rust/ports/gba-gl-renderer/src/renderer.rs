@@ -640,6 +640,48 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// `_GBACoreAdjustVideoLayer`: offsets one layer.
+    ///
+    /// `id` is the `GBA_LAYER_*` index (`0..=3` backgrounds, `4` objects, `5..=6` the two
+    /// hardware windows); an out-of-range id is ignored exactly like the C switch's `default`.
+    pub fn set_layer_offset(&mut self, id: usize, x: i32, y: i32) {
+        match id {
+            0..=3 => {
+                self.bg[id].offset_x = x;
+                self.bg[id].offset_y = y;
+            }
+            4 => {
+                self.obj_offset_x = x as i16;
+                self.obj_offset_y = y as i16;
+                self.oam_dirty = true;
+            }
+            5 | 6 => {
+                self.win_n[id - 5].offset_x = x as i16;
+                self.win_n[id - 5].offset_y = y as i16;
+            }
+            _ => {}
+        }
+    }
+
+    /// `GBA_LAYER_OBJ`: moves every sprite by `(x, y)`.
+    pub fn set_obj_offset(&mut self, x: i32, y: i32) {
+        self.set_layer_offset(4, x, y);
+    }
+
+    /// `GBA_LAYER_WIN0 + index`: moves one hardware window by `(x, y)`.
+    pub fn set_window_offset(&mut self, index: usize, x: i32, y: i32) {
+        if index < self.win_n.len() {
+            self.set_layer_offset(5 + index, x, y);
+        }
+    }
+
+    /// `GBA_LAYER_BG0 + index`: moves one background by `(x, y)`.
+    pub fn set_bg_offset(&mut self, index: usize, x: i32, y: i32) {
+        if index < self.bg.len() {
+            self.set_layer_offset(index, x, y);
+        }
+    }
+
     /// `GBAVideoGLRendererDeinit`.
     pub fn deinit(&mut self) {
         if self.deinitialized {

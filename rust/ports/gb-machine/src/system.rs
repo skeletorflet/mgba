@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use gb_audio::{Audio, AudioEvent, AudioStyle, StereoSample};
 use gb_io::Io;
-use gb_mbc::{Mbc, MbcState, MbcType as MbcMapper, mbc_from_gbx};
+use gb_mbc::{ColorFormat, Mbc, MbcState, MbcType as MbcMapper, mbc_from_gbx};
 use gb_memory::{
     GB_REG_IF, GB_SIZE_CART_BANK0, GB_SIZE_HRAM, GB_SIZE_IO, GB_SIZE_OAM, GB_SIZE_VRAM, Memory,
     MemoryAccessSource,
@@ -141,6 +141,25 @@ impl Default for GbxMetadata {
             mapper_vars: [0; 32],
         }
     }
+}
+
+/// An injected Pocket Cam frame (`mImageSource::requestImage`).
+///
+/// The host owns the pixels; the mapper samples them when the camera registers start a
+/// capture. `stride` is in pixels, like `mImageSource::requestImage`, and `width`/`height`
+/// describe the frame the host supplied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraFrame {
+    /// Pixel data in `format`.
+    pub data: Vec<u8>,
+    /// Pixel stride, in pixels.
+    pub stride: usize,
+    /// Channel packing of `data`.
+    pub format: ColorFormat,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
 }
 
 /// `struct GBCartridge`, read from the ROM image.
@@ -605,6 +624,8 @@ pub struct GbSystem {
     pub rumble: Option<Box<dyn Rumble>>,
     /// `memory.lastRumble`.
     pub last_rumble: i32,
+    /// `memory.cam`: the injected Pocket Cam frame, when the host supplies one.
+    pub camera_image: Option<CameraFrame>,
     /// The platform seam.
     pub platform: Option<Box<dyn Platform>>,
 
@@ -720,6 +741,7 @@ impl GbSystem {
             sync: None,
             rumble: None,
             last_rumble: 0,
+            camera_image: None,
             platform: None,
             cpu_blocked: false,
             early_exit: false,
@@ -772,6 +794,38 @@ impl GbSystem {
             renderer.sync_memory(&self.vram, &self.oam);
             renderer.sync_sgb_memory(&self.video.sgb);
         }
+    }
+
+    /// Installs the Pocket Cam frame the mapper samples (`memory.cam`).
+    ///
+    /// `has_camera` reports the source once a frame is installed, so the mapper requests it at
+    /// init and on every capture. The dimensions are the frame the host supplied.
+    pub fn set_camera_image(
+        &mut self,
+        data: Vec<u8>,
+        stride: usize,
+        format: ColorFormat,
+        width: u32,
+        height: u32,
+    ) {
+        self.camera_image = Some(CameraFrame {
+            data,
+            stride,
+            format,
+            width,
+            height,
+        });
+    }
+
+    /// Removes the injected frame (`memory.cam->stopRequestImage` semantics: no source).
+    pub fn clear_camera_image(&mut self) {
+        self.camera_image = None;
+    }
+
+    /// The injected frame, when a source is installed.
+    #[must_use]
+    pub fn camera_image(&self) -> Option<&CameraFrame> {
+        self.camera_image.as_ref()
     }
 
     /// Mirrors the machine's VRAM/OAM into the installed renderer.
