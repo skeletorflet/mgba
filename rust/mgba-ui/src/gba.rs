@@ -18,8 +18,10 @@ use gba_core::{CoreOptions, GbaCore, GbaSystem, VecFile, VideoMemory, VideoSink}
 use gba_memory::{LsmDirection as MemoryLsmDirection, MemoryHost as _};
 use gba_software_renderer::{Renderer, RendererHost};
 use gba_video::{VideoHost as _, VideoRenderer as _};
+use sio_drivers::gba_gbp;
 
 use crate::audio::Sample;
+use crate::peripherals::{DolphinLink, DolphinStatus, GbpKeyCallback, GbpLink, GbpStatus};
 
 /// `REG_IE >> 1`.
 const REG_IE: usize = 0x200 >> 1;
@@ -113,6 +115,8 @@ pub struct GbaSession {
     renderer: Rc<RefCell<Renderer>>,
     /// The audio frames produced by the most recent [`GbaSession::run_frame`].
     samples: Vec<Sample>,
+    dolphin: Option<DolphinLink>,
+    gbp: Option<GbpLink>,
 }
 
 impl GbaSession {
@@ -170,12 +174,15 @@ impl GbaSession {
             core,
             renderer,
             samples: Vec::new(),
+            dolphin: None,
+            gbp: None,
         })
     }
 
     /// Advances one frame and hands its audio to [`GbaSession::audio_samples`].
     pub fn run_frame(&mut self) {
         self.core.run_frame();
+        self.update_gbp();
         self.drain_audio();
     }
 
@@ -231,11 +238,177 @@ impl GbaSession {
     /// Resets the machine, keeping the ROM and the installed executor.
     pub fn reset(&mut self) {
         self.core.reset();
+        let keys = self.keys();
+        if let Some(link) = self.gbp.clone()
+            && let Some(system) = self.core.system_mut()
+        {
+            let devices = system.host().cart_hw.devices | gba_cart_hardware::HW_GB_PLAYER;
+            system.host_mut().cart_hw.devices = devices;
+            link.set_machine(devices, keys);
+        }
+    }
+
+    /// Attaches a Dolphin TCP client on the serial unit.
+    ///
+    /// The driver connects immediately; a server that is not listening is not an error, the
+    /// link stays attached with its status reporting the failure so the dialog can retry.
+    pub fn attach_dolphin(
+        &mut self,
+        host: &str,
+        data_port: u16,
+        clock_port: u16,
+    ) -> Result<(), String> {
+        self.detach_gbp();
+        self.detach_dolphin();
+        let Some(system) = self.core.system_mut() else {
+            return Err("the GBA core has no machine".to_owned());
+        };
+        if system.sio_driver_attached() {
+            return Err("stop the link session before connecting Dolphin".to_owned());
+        }
+        let link = DolphinLink::new(if host.is_empty() {
+            crate::peripherals::DOLPHIN_HOST
+        } else {
+            host
+        });
+        let mut driver = link.driver();
+        let _ = driver.connect(data_port, clock_port);
+        system.set_serial_host(Some(link.transport()));
+        if !system.attach_sio_driver(Box::new(driver)) {
+            system.set_serial_host(None);
+            return Err("the serial unit rejected the Dolphin driver".to_owned());
+        }
+        self.dolphin = Some(link);
+        Ok(())
+    }
+
+    /// Removes the Dolphin driver and its sockets.
+    pub fn detach_dolphin(&mut self) {
+        if self.dolphin.take().is_none() {
+            return;
+        }
+        if let Some(system) = self.core.system_mut() {
+            system.set_serial_host(None);
+            system.detach_sio_driver();
+        }
+    }
+
+    /// The Dolphin link state, when one is attached.
+    #[must_use]
+    pub fn dolphin_status(&self) -> Option<DolphinStatus> {
+        self.dolphin.as_ref().map(DolphinLink::status)
+    }
+
+    /// Attaches the Game Boy Player driver and its key callback.
+    pub fn attach_gbp(&mut self) -> Result<(), String> {
+        self.detach_dolphin();
+        self.detach_gbp();
+        let pad = self.keys();
+        let link = GbpLink::new();
+        let Some(system) = self.core.system_mut() else {
+            return Err("the GBA core has no machine".to_owned());
+        };
+        if system.sio_driver_attached() {
+            return Err("stop the link session before attaching the Game Boy Player".to_owned());
+        }
+        let devices = system.host().cart_hw.devices | gba_cart_hardware::HW_GB_PLAYER;
+        link.set_machine(devices, pad);
+        system.host_mut().cart_hw.devices = devices;
+        system.set_serial_host(Some(link.transport()));
+        if !system.attach_sio_driver(Box::new(link.driver())) {
+            system.set_serial_host(None);
+            return Err("the serial unit rejected the Game Boy Player driver".to_owned());
+        }
+        link.set_attached(true);
+        self.core
+            .set_key_callback(Some(Box::new(GbpKeyCallback::new(&link))));
+        self.gbp = Some(link);
+        Ok(())
+    }
+
+    /// Removes the Game Boy Player driver and its key callback.
+    pub fn detach_gbp(&mut self) {
+        if self.gbp.take().is_none() {
+            return;
+        }
+        self.core.set_key_callback(None);
+        if let Some(system) = self.core.system_mut() {
+            system.set_serial_host(None);
+            system.detach_sio_driver();
+        }
+    }
+
+    /// The Game Boy Player state, when one is attached.
+    #[must_use]
+    pub fn gbp_status(&self) -> Option<GbpStatus> {
+        self.gbp.as_ref().map(GbpLink::status)
+    }
+
+    /// Runs `GBASIOPlayerUpdate` for an attached Game Boy Player.
+    fn update_gbp(&mut self) {
+        let Some(link) = self.gbp.clone() else {
+            return;
+        };
+        let (screen, devices) = {
+            let Some(system) = self.core.system() else {
+                return;
+            };
+            (
+                gba_gbp::check_screen_bytes(&system.host().pram, &system.host().vram),
+                system.host().cart_hw.devices,
+            )
+        };
+        let pad = self.keys();
+        link.set_machine(devices, pad);
+        let update = link.update(screen, pad);
+        if let Some(devices) = update.devices
+            && let Some(system) = self.core.system_mut()
+        {
+            system.host_mut().cart_hw.devices = devices;
+        }
+        if update.install_callback {
+            self.core
+                .set_key_callback(Some(Box::new(GbpKeyCallback::new(&link))));
+        }
+        if update.restore_callback {
+            self.core.set_key_callback(None);
+        }
+        if update.attach_driver {
+            self.attach_gbp_driver(&link);
+        }
+    }
+
+    /// Attaches the player driver after the boot-screen detection requested it.
+    fn attach_gbp_driver(&mut self, link: &GbpLink) {
+        let attached = {
+            let Some(system) = self.core.system_mut() else {
+                return;
+            };
+            if system.sio_driver_attached() {
+                false
+            } else {
+                system.set_serial_host(Some(link.transport()));
+                if system.attach_sio_driver(Box::new(link.driver())) {
+                    true
+                } else {
+                    system.set_serial_host(None);
+                    false
+                }
+            }
+        };
+        if attached {
+            link.set_attached(true);
+            self.core
+                .set_key_callback(Some(Box::new(GbpKeyCallback::new(link))));
+        }
     }
 
     /// Sets the emulated key bitfield.
     pub fn set_keys(&mut self, keys: u32) {
         self.core.set_keys(keys);
+        if let Some(link) = &self.gbp {
+            link.set_pad(keys);
+        }
     }
 
     /// The current key bitfield.

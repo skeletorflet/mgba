@@ -267,4 +267,8 @@ impl SioDriver for Dolphin {
     fn connected_devices(&mut self) -> i32 {
         1
     }
+
+    fn run_event(&mut self, cycles_late: u32) {
+        Dolphin::run_event(self, cycles_late);
+    }
 }

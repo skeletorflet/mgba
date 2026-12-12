@@ -192,6 +192,85 @@ impl Emulator {
         }
     }
 
+    /// Attaches the Dolphin TCP client (GBA only).
+    pub fn attach_dolphin(
+        &mut self,
+        host: &str,
+        data_port: u16,
+        clock_port: u16,
+    ) -> Result<(), String> {
+        match self {
+            Self::Gba(session) => session.attach_dolphin(host, data_port, clock_port),
+            Self::Gb(_) => Err("Dolphin links are a Game Boy Advance peripheral".to_owned()),
+        }
+    }
+
+    /// Removes the Dolphin client.
+    pub fn detach_dolphin(&mut self) {
+        if let Self::Gba(session) = self {
+            session.detach_dolphin();
+        }
+    }
+
+    /// The Dolphin link state, when one is attached.
+    #[must_use]
+    pub fn dolphin_status(&self) -> Option<crate::peripherals::DolphinStatus> {
+        match self {
+            Self::Gba(session) => session.dolphin_status(),
+            Self::Gb(_) => None,
+        }
+    }
+
+    /// Attaches the Game Boy Player driver (GBA only).
+    pub fn attach_gbp(&mut self) -> Result<(), String> {
+        match self {
+            Self::Gba(session) => session.attach_gbp(),
+            Self::Gb(_) => Err("the Game Boy Player is a Game Boy Advance peripheral".to_owned()),
+        }
+    }
+
+    /// Removes the Game Boy Player driver.
+    pub fn detach_gbp(&mut self) {
+        if let Self::Gba(session) = self {
+            session.detach_gbp();
+        }
+    }
+
+    /// The Game Boy Player state, when one is attached.
+    #[must_use]
+    pub fn gbp_status(&self) -> Option<crate::peripherals::GbpStatus> {
+        match self {
+            Self::Gba(session) => session.gbp_status(),
+            Self::Gb(_) => None,
+        }
+    }
+
+    /// Attaches the Game Boy Printer (Game Boy only), writing prints under `base`.
+    pub fn attach_printer(&mut self, base: std::path::PathBuf) -> Result<(), String> {
+        match self {
+            Self::Gb(session) => {
+                session.attach_printer(crate::peripherals::PrinterController::new(base))
+            }
+            Self::Gba(_) => Err("the Game Boy Printer is a Game Boy peripheral".to_owned()),
+        }
+    }
+
+    /// Removes the Game Boy Printer.
+    pub fn detach_printer(&mut self) {
+        if let Self::Gb(session) = self {
+            session.detach_printer();
+        }
+    }
+
+    /// The printer activity, when one is attached.
+    #[must_use]
+    pub fn printer_status(&self) -> Option<crate::peripherals::PrinterStatus> {
+        match self {
+            Self::Gb(session) => session.printer_status(),
+            Self::Gba(_) => None,
+        }
+    }
+
     /// Frames executed since reset.
     #[must_use]
     pub fn frame_counter(&self) -> u32 {

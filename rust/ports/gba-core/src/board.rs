@@ -24,12 +24,13 @@ use gba_memory::{
     AccessSource as MemoryAccessSource, Memory, MemoryHost, SavedataType as MemorySavedataType,
 };
 use gba_savedata::{SaveData, SaveHost, SavedataType};
-use gba_sio::{Sio, SioHost, SioMode, SioRegister};
+use gba_sio::{GBA_IRQ_SIO, Sio, SioHost, SioMode, SioRegister};
 use gba_timer::{TimerHost, TimerRegister, Timers};
 use gba_video::{Video, VideoHost};
 use sio_drivers::link::{GBA_IO_WORDS, GbaLinkHost, GbaLinkSnapshot};
 
 use crate::renderer::{SoftwareRenderer, VideoMemoryUpdates};
+use crate::serial::{SerialDriverHandle, SerialEffects, SerialSnapshot};
 use crate::util::{crc32, popcount32, to_pow2};
 use crate::vfs::File;
 
@@ -351,6 +352,9 @@ pub struct SystemHost {
     pub sio_driver_event_at: Option<i32>,
     /// The installed serial driver's machine-side host, when it is a lockstep peer.
     pub sio_link: Option<GbaLinkHost>,
+    /// The installed serial driver's machine-side host, when it is an external driver
+    /// (Dolphin, Game Boy Player).
+    pub sio_external: Option<SerialDriverHandle>,
     /// `gba->bus`.
     pub bus: u32,
     /// `gba->dmaPC`.
@@ -457,6 +461,7 @@ impl SystemHost {
             sio_event_at: None,
             sio_driver_event_at: None,
             sio_link: None,
+            sio_external: None,
             bus: 0,
             dma_pc: 0,
             performing_dma: 0,
@@ -610,9 +615,38 @@ impl SystemHost {
         Some(result)
     }
 
+    /// Applies the changes an external serial host reported.
+    fn apply_serial_effects(&mut self, effects: SerialEffects) {
+        if let Some(when) = effects.driver_event_at {
+            self.sio_driver_event_at = when;
+        }
+        if !effects.io.is_empty() {
+            let io = self.io.io_mut();
+            for (index, value) in effects.io {
+                if let Some(slot) = io.get_mut(index) {
+                    *slot = value;
+                }
+            }
+        }
+        if let Some(value) = effects.last_rumble {
+            self.last_rumble = value;
+        }
+        if effects.irq {
+            self.raise_irq(GBA_IRQ_SIO, 0);
+        }
+    }
+
     pub(crate) fn with_sio<R>(&mut self, f: impl FnOnce(&mut Sio, &mut Self) -> R) -> R {
         let mut sio = self.take_sio();
         let link = self.sio_link.clone();
+        let external = self.sio_external.clone();
+        if let Some(host) = &external {
+            let snapshot = SerialSnapshot {
+                time: self.current_time(),
+                io: self.io.io(),
+            };
+            host.borrow_mut().enter(snapshot);
+        }
         if let Some(link) = &link {
             let mut io = [0u16; GBA_IO_WORDS];
             let source = self.io.io();
@@ -629,6 +663,10 @@ impl SystemHost {
             });
         }
         let result = f(&mut sio, self);
+        if let Some(host) = &external {
+            let effects = host.borrow_mut().leave();
+            self.apply_serial_effects(effects);
+        }
         if let Some(link) = &link {
             let effects = link.pull();
             if effects.siocnt_changed {
@@ -1070,7 +1108,7 @@ impl GbaSystem {
         coordinator: &Arc<Mutex<sio_drivers::GbaLockstepCoordinator>>,
         requested_id: Option<i32>,
     ) -> bool {
-        if self.host().sio_link.is_some() {
+        if self.host().sio_link.is_some() || self.sio_driver_attached() {
             return false;
         }
         let link = GbaLinkHost::new();
@@ -1102,6 +1140,47 @@ impl GbaSystem {
     #[must_use]
     pub fn link(&self) -> Option<&GbaLinkHost> {
         self.host().sio_link.as_ref()
+    }
+
+    /// Installs the machine-side host an external serial driver reads.
+    ///
+    /// This must be set before [`Self::attach_sio_driver`] so the driver's `init`/`reset`
+    /// callbacks can schedule their timing event.
+    pub fn set_serial_host(&mut self, host: Option<SerialDriverHandle>) {
+        self.host_mut().sio_external = host;
+    }
+
+    /// Whether the serial unit has a driver attached (`sio->driver != NULL`).
+    #[must_use]
+    pub fn sio_driver_attached(&self) -> bool {
+        self.host()
+            .units
+            .borrow()
+            .sio
+            .as_ref()
+            .is_some_and(Sio::driver_attached)
+    }
+
+    /// Installs an external serial driver, keeping its event deadline in the scheduler.
+    pub fn attach_sio_driver(&mut self, driver: Box<dyn gba_sio::SioDriver>) -> bool {
+        if self.host().sio_link.is_some() || self.sio_driver_attached() {
+            return false;
+        }
+        let host = self.host_mut();
+        host.sio_driver_event_at = None;
+        host.with_sio(|sio, _| sio.set_driver(Some(driver)));
+        self.sio_driver_attached()
+    }
+
+    /// Removes the external serial driver and its timing event.
+    pub fn detach_sio_driver(&mut self) {
+        if !self.sio_driver_attached() {
+            return;
+        }
+        let host = self.host_mut();
+        host.sio_driver_event_at = None;
+        host.with_sio(|sio, _| sio.set_driver(None));
+        host.sio_driver_event_at = None;
     }
 
     /// Whether the lockstep coordinator is sleeping this player.

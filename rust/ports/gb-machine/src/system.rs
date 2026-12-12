@@ -24,6 +24,7 @@ use gb_video::{
     DummyRenderer, GB_VIDEO_TOTAL_LENGTH, GbModel as VideoModel, SgbMemory, Video, VideoRenderer,
 };
 use sio_drivers::gb_lockstep::{GbLockstep, Node};
+use sio_drivers::gb_printer::Printer;
 use sio_drivers::link::{GbLink, GbLinkHost, GbLinkSnapshot, GbLinkSync};
 use sm83::{CpuState, ExecutionState, Flags};
 
@@ -839,7 +840,7 @@ impl GbSystem {
     /// The board builds the node's machine-side host from its own `SB`/`SC`, scheduler and
     /// timing state; the caller supplies the shared lockstep and its sleep/wake callbacks.
     pub fn attach_lockstep(&mut self, lockstep: &GbLockstep, sync: GbLinkSync) -> bool {
-        if self.link.is_some() {
+        if self.link.is_some() || self.sio.has_driver() {
             return false;
         }
         let host = GbLinkHost::new();
@@ -861,6 +862,23 @@ impl GbSystem {
         self.with_sio(|sio, _| sio.detach_driver());
         self.link = None;
         self.link_event_at = None;
+    }
+
+    /// Installs the Game Boy Printer on the serial unit (`GBSIOSetDriver`).
+    ///
+    /// The printer owns the packet state machine and the converted bitmap; the host supplies
+    /// the print callback. A machine that already has a link driver keeps it.
+    pub fn attach_printer(&mut self, printer: Printer) -> bool {
+        if self.link.is_some() || self.sio.has_driver() {
+            return false;
+        }
+        self.with_sio(|sio, _| sio.set_driver(Some(Box::new(printer))));
+        self.sio.has_driver()
+    }
+
+    /// Removes the attached serial driver (`GBSIOSetDriver(NULL)`).
+    pub fn detach_serial_driver(&mut self) {
+        self.with_sio(|sio, _| sio.detach_driver());
     }
 
     /// The installed lockstep node, when the serial unit has one.

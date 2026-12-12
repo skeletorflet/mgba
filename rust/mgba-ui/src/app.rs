@@ -64,6 +64,10 @@ pub struct App {
     show_about: bool,
     show_cheats: bool,
     show_remap: bool,
+    show_dolphin: bool,
+    dolphin_host: String,
+    dolphin_data_port: String,
+    dolphin_clock_port: String,
     remap_source: usize,
     remap_menu: Option<RemapMenu>,
     remap_capture: Option<usize>,
@@ -138,6 +142,19 @@ impl App {
             show_about: false,
             show_cheats: false,
             show_remap: false,
+            show_dolphin: false,
+            dolphin_host: std::env::var("MGBA_DOLPHIN_HOST")
+                .ok()
+                .filter(|host| !host.is_empty())
+                .unwrap_or_else(|| crate::peripherals::DOLPHIN_HOST.to_owned()),
+            dolphin_data_port: std::env::var("MGBA_DOLPHIN_DATA_PORT")
+                .ok()
+                .filter(|port| !port.is_empty())
+                .unwrap_or_else(|| crate::peripherals::DOLPHIN_DATA_PORT.to_string()),
+            dolphin_clock_port: std::env::var("MGBA_DOLPHIN_CLOCK_PORT")
+                .ok()
+                .filter(|port| !port.is_empty())
+                .unwrap_or_else(|| crate::peripherals::DOLPHIN_CLOCK_PORT.to_string()),
             remap_source: 0,
             remap_menu: None,
             remap_capture: None,
@@ -598,6 +615,108 @@ impl App {
         self.link_texture = None;
         self.link_dirty = false;
         self.notice = "link session stopped".to_owned();
+    }
+
+    /// `Tools > Dolphin link`: attaches the TCP client with the dialog's host and ports.
+    fn connect_dolphin(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("load a GBA ROM before connecting Dolphin".to_owned());
+            return;
+        };
+        let parse = |value: &str, default: u16, name: &str| -> Result<u16, String> {
+            if value.trim().is_empty() {
+                return Ok(default);
+            }
+            value
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("invalid {name} port: {value}"))
+        };
+        let data_port = match parse(
+            &self.dolphin_data_port,
+            crate::peripherals::DOLPHIN_DATA_PORT,
+            "data",
+        ) {
+            Ok(port) => port,
+            Err(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        let clock_port = match parse(
+            &self.dolphin_clock_port,
+            crate::peripherals::DOLPHIN_CLOCK_PORT,
+            "clock",
+        ) {
+            Ok(port) => port,
+            Err(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        let host = self.dolphin_host.trim().to_owned();
+        match emulator
+            .borrow_mut()
+            .attach_dolphin(&host, data_port, clock_port)
+        {
+            Ok(()) => {
+                let status = emulator.borrow().dolphin_status();
+                self.notice = status
+                    .map_or_else(|| "Dolphin: attached".to_owned(), |status| status.summary());
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// `Tools > Dolphin link`: drops the sockets and the serial driver.
+    fn disconnect_dolphin(&mut self) {
+        if let Some(emulator) = self.emulator.as_ref() {
+            emulator.borrow_mut().detach_dolphin();
+        }
+        self.notice = "Dolphin: disconnected".to_owned();
+    }
+
+    /// `Tools > Game Boy Player`: attaches or detaches the player driver.
+    fn toggle_gbp(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("load a GBA ROM before attaching the Game Boy Player".to_owned());
+            return;
+        };
+        let attached = emulator.borrow().gbp_status().is_some();
+        if attached {
+            emulator.borrow_mut().detach_gbp();
+            self.notice = "Game Boy Player: detached".to_owned();
+            return;
+        }
+        match emulator.borrow_mut().attach_gbp() {
+            Ok(()) => {
+                let status = emulator.borrow().gbp_status();
+                self.notice = status.map_or_else(
+                    || "Game Boy Player: attached".to_owned(),
+                    |status| status.summary(),
+                );
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// `Tools > Game Boy Printer`: attaches or detaches the printer.
+    fn toggle_printer(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("load a Game Boy ROM before attaching the printer".to_owned());
+            return;
+        };
+        let attached = emulator.borrow().printer_status().is_some();
+        if attached {
+            emulator.borrow_mut().detach_printer();
+            self.notice = "printer: detached".to_owned();
+            return;
+        }
+        let base = crate::peripherals::rom_stem(self.rom_path.as_deref());
+        match emulator.borrow_mut().attach_printer(base) {
+            Ok(()) => self.notice = "printer: attached".to_owned(),
+            Err(message) => self.error = Some(message),
+        }
     }
 
     fn open_dialog(&mut self) {
@@ -1330,6 +1449,65 @@ impl App {
                         ui.small(link.status());
                     }
                     ui.separator();
+                    let kind = self
+                        .emulator
+                        .as_ref()
+                        .map(|emulator| emulator.borrow().kind());
+                    let gba = kind == Some(PlatformKind::Gba);
+                    let gb = kind == Some(PlatformKind::Gb);
+                    if ui
+                        .add_enabled(gba, egui::Button::new("Dolphin link…"))
+                        .on_disabled_hover_text("load a Game Boy Advance ROM")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.show_dolphin = true;
+                    }
+                    if gba {
+                        let attached = self
+                            .emulator
+                            .as_ref()
+                            .is_some_and(|emulator| emulator.borrow().gbp_status().is_some());
+                        let label = if attached {
+                            "Detach Game Boy Player"
+                        } else {
+                            "Attach Game Boy Player"
+                        };
+                        if ui.button(label).clicked() {
+                            ui.close();
+                            self.toggle_gbp();
+                        }
+                        if let Some(status) = self
+                            .emulator
+                            .as_ref()
+                            .and_then(|emulator| emulator.borrow().gbp_status())
+                        {
+                            ui.small(status.summary());
+                        }
+                    }
+                    if gb {
+                        let attached = self
+                            .emulator
+                            .as_ref()
+                            .is_some_and(|emulator| emulator.borrow().printer_status().is_some());
+                        let label = if attached {
+                            "Detach Game Boy Printer"
+                        } else {
+                            "Attach Game Boy Printer"
+                        };
+                        if ui.button(label).clicked() {
+                            ui.close();
+                            self.toggle_printer();
+                        }
+                        if let Some(status) = self
+                            .emulator
+                            .as_ref()
+                            .and_then(|emulator| emulator.borrow().printer_status())
+                        {
+                            ui.small(status.summary());
+                        }
+                    }
+                    ui.separator();
                     #[cfg(feature = "ffmpeg")]
                     {
                         let recording = self.recorder.is_some();
@@ -1448,6 +1626,37 @@ impl App {
                         },
                         link.status(),
                     );
+                }
+                if let Some(status) = self
+                    .emulator
+                    .as_ref()
+                    .and_then(|emulator| emulator.borrow().dolphin_status())
+                {
+                    ui.separator();
+                    ui.colored_label(
+                        if status.connected {
+                            egui::Color32::LIGHT_GREEN
+                        } else {
+                            egui::Color32::from_rgb(0xE0, 0xA0, 0x30)
+                        },
+                        status.summary(),
+                    );
+                }
+                if let Some(status) = self
+                    .emulator
+                    .as_ref()
+                    .and_then(|emulator| emulator.borrow().gbp_status())
+                {
+                    ui.separator();
+                    ui.label(status.summary());
+                }
+                if let Some(status) = self
+                    .emulator
+                    .as_ref()
+                    .and_then(|emulator| emulator.borrow().printer_status())
+                {
+                    ui.separator();
+                    ui.label(status.summary());
                 }
                 if !self.notice.is_empty() {
                     ui.separator();
@@ -1780,6 +1989,72 @@ impl App {
             });
     }
 
+    fn dolphin_window(&mut self, ctx: &egui::Context) {
+        if !self.show_dolphin {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Dolphin link")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("GameCube Dolphin TCP bridge (GBA Joybus).");
+                egui::Grid::new("dolphin-address")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Host");
+                        ui.text_edit_singleline(&mut self.dolphin_host);
+                        ui.end_row();
+                        ui.label("Data port");
+                        ui.text_edit_singleline(&mut self.dolphin_data_port);
+                        ui.end_row();
+                        ui.label("Clock port");
+                        ui.text_edit_singleline(&mut self.dolphin_clock_port);
+                        ui.end_row();
+                    });
+                let loaded = self
+                    .emulator
+                    .as_ref()
+                    .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+                let attached = self
+                    .emulator
+                    .as_ref()
+                    .is_some_and(|emulator| emulator.borrow().dolphin_status().is_some());
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Connect"))
+                        .on_disabled_hover_text("load a Game Boy Advance ROM")
+                        .clicked()
+                    {
+                        self.connect_dolphin();
+                    }
+                    if ui
+                        .add_enabled(attached, egui::Button::new("Disconnect"))
+                        .clicked()
+                    {
+                        self.disconnect_dolphin();
+                    }
+                });
+                if let Some(status) = self
+                    .emulator
+                    .as_ref()
+                    .and_then(|emulator| emulator.borrow().dolphin_status())
+                {
+                    ui.separator();
+                    ui.label(status.summary());
+                    ui.small(format!(
+                        "{} clock slice(s), {} Joybus command(s), {} reply byte(s)",
+                        status.clocks, status.commands, status.replies
+                    ));
+                }
+                ui.small(
+                    "Set MGBA_DOLPHIN_HOST / MGBA_DOLPHIN_DATA_PORT / \
+                     MGBA_DOLPHIN_CLOCK_PORT before starting to change the defaults.",
+                );
+            });
+        self.show_dolphin = open;
+    }
+
     fn about_window(&mut self, ctx: &egui::Context) {
         if !self.show_about {
             return;
@@ -1875,6 +2150,7 @@ impl eframe::App for App {
         self.view(root);
         self.cheats_window(&ctx);
         self.remap_window(&ctx);
+        self.dolphin_window(&ctx);
         self.debugger_window(&ctx);
         self.error_window(&ctx);
         self.about_window(&ctx);

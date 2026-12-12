@@ -165,6 +165,26 @@ pub fn check_screen(palette: &[u16], vram: &[u16]) -> bool {
     hash32_u16(block, 0) == LOGO_HASH
 }
 
+/// [`check_screen`] over the machine's byte buffers.
+///
+/// The GBA palette and VRAM are byte arrays in the host; comparing the palette bytes directly is
+/// what the C `memcmp` does on a little-endian host, and the hash can read the VRAM block without
+/// first widening it to `u16`. This is the form a host should use in `Host::check_screen`.
+#[must_use]
+pub fn check_screen_bytes(palette: &[u8], vram: &[u8]) -> bool {
+    let Some(logo) = palette.get(..LOGO_PALETTE.len()) else {
+        return false;
+    };
+    if logo != LOGO_PALETTE.as_slice() {
+        return false;
+    }
+    // `check_screen` hashes `vram[0x4000..0x6000]` as halfwords; as bytes that is 0x8000..0xC000.
+    let Some(block) = vram.get(0x8000..0xC000) else {
+        return false;
+    };
+    hash32(block, 0) == LOGO_HASH
+}
+
 /// The machine side of the driver.
 ///
 /// This replaces `struct GBA*` plus `struct GBASIO` and the rumble source. `check_screen` is
@@ -271,8 +291,12 @@ impl Player {
     }
 
     /// Overwrites `gbp->txPosition` (the C field is public).
+    ///
+    /// The driver sequence position lives on the machine in C; here the host owns it so the
+    /// per-frame [`update`] can reset it, with this field kept in step for the driver API.
     pub fn set_tx_position(&mut self, value: u8) {
         self.tx_position = value;
+        self.host.set_tx_position(value);
     }
 
     /// The key read callback (`_gbpRead`), parameterised by `inputsPosted`.
@@ -284,6 +308,7 @@ impl Player {
     /// `GBASIOPlayerUpdate` against this player's machine.
     pub fn update(&mut self) {
         update(&mut *self.host);
+        self.tx_position = self.host.tx_position();
     }
 }
 
@@ -303,7 +328,9 @@ impl SioDriver for Player {
     fn start(&mut self) -> Option<bool> {
         let rx = u32::from(self.host.read_io(SioRegister::Siomulti0))
             | (u32::from(self.host.read_io(SioRegister::Siomulti1)) << 16);
-        if self.tx_position >= 12 {
+        let tx_position = self.host.tx_position();
+        self.tx_position = tx_position;
+        if tx_position >= 12 {
             // 0x00 = Stop, 0x11 = Hard Stop, 0x22 = Start.
             let current_time = self.host.current_time();
             let delta = current_time.wrapping_sub(self.host.last_rumble());
@@ -314,15 +341,23 @@ impl SioDriver for Player {
     }
 
     fn finish_normal32(&mut self) -> Option<u32> {
-        let mut tx_position = self.tx_position;
-        if tx_position > 16 {
-            self.tx_position = 0;
-            tx_position = 0;
-        } else if tx_position > 12 {
-            tx_position = 12;
+        let current = self.host.tx_position();
+        let mut index = current;
+        if current > 16 {
+            index = 0;
+        } else if current > 12 {
+            index = 12;
         }
-        let tx = TX_DATA[usize::from(tx_position)];
-        self.tx_position = self.tx_position.wrapping_add(1);
+        let tx = TX_DATA[usize::from(index)];
+        // C resets the stored position to zero past the last word and then increments it; in the
+        // clamped 13..=16 range it increments the original position instead of the clamped one.
+        let next = if current > 16 {
+            1
+        } else {
+            current.wrapping_add(1)
+        };
+        self.host.set_tx_position(next);
+        self.tx_position = next;
         Some(tx)
     }
 }

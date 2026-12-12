@@ -27,9 +27,11 @@
 //! `attach_lockstep`/`run_link_event`/`detach_lockstep`. [`link::GbLinkSync`] supplies the
 //! single-threaded `mLockstep` sleep/wake callbacks the GB driver expects.
 //!
-//! The Dolphin, Game Boy Player and printer drivers still need their platform side: a real
-//! socket implementation for Dolphin, the GBP key/rumble/input plumbing and a printer backend
-//! that consumes the decoded packets. Their `Host`/callback traits are the seams for that work.
+//! The Dolphin, Game Boy Player and printer drivers reach their platform through the
+//! `Host`/callback traits: a TCP socket pair for Dolphin, the GBP key/rumble/input plumbing and
+//! a printer backend that consumes the decoded packets. `mgba-ui` implements those seams with a
+//! non-blocking Dolphin client, a Game Boy Player host and a PNG printer consumer; the traits
+//! keep the drivers usable from other frontends and testable against the C originals.
 
 pub mod gba_dolphin;
 pub mod gba_gbp;

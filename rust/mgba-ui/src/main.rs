@@ -32,6 +32,7 @@ mod input;
 mod link;
 mod lua;
 mod patcher;
+mod peripherals;
 #[cfg(feature = "ffmpeg")]
 mod recorder;
 mod rewind;
@@ -397,6 +398,9 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     audio.report();
 
     debugger_check(rom, args)?;
+    // Serial peripherals: Dolphin over a local mock TCP server, the Game Boy Player host and
+    // the printer's PNG consumer. These use synthetic machines, so they run for either platform.
+    peripherals::smoke()?;
     // Rewind determinism: run 30 frames with capture, restore frame 20 and compare the
     // framebuffer hash with a fresh 20-frame run.
     rewind_check(rom, args)?;

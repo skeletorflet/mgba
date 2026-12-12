@@ -37,8 +37,10 @@ gb-software-renderer = { path = "../ports/gb-software-renderer" }
 gb-video = { path = "../ports/gb-video" }
 gilrs = "0.11.2"
 gba-bios = { path = "../ports/gba-bios" }
+gba-cart-hardware = { path = "../ports/gba-cart-hardware" }
 gba-cheats = { path = "../ports/gba-cheats" }
 gba-core = { path = "../ports/gba-core" }
+gba-sio = { path = "../ports/gba-sio" }
 gba-memory = { path = "../ports/gba-memory" }
 gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }

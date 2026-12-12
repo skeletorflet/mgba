@@ -13,6 +13,7 @@ use gb_software_renderer as sw;
 use gb_video::{GbModel as VideoModel, SgbMemory, VideoRenderer};
 
 use crate::audio::Sample;
+use crate::peripherals::{PrinterController, PrinterStatus};
 use crate::rtc::{RtcState, SAVE_SUFFIX};
 
 /// `struct VFile` backed by a byte vector.
@@ -259,6 +260,7 @@ pub struct GbSession {
     renderer: RendererHandle,
     /// The audio frames produced by the most recent [`GbSession::run_frame`].
     samples: Vec<Sample>,
+    printer: Option<PrinterController>,
 }
 
 impl GbSession {
@@ -324,6 +326,7 @@ impl GbSession {
             core,
             renderer,
             samples: Vec::new(),
+            printer: None,
         })
     }
 
@@ -440,6 +443,39 @@ impl GbSession {
     /// Resets the machine, keeping the ROM and the installed renderer.
     pub fn reset(&mut self) {
         self.core.reset();
+    }
+
+    /// Attaches the Game Boy Printer, whose prints go through `controller`.
+    ///
+    /// A machine that already has a link driver keeps it and the call fails; the caller can
+    /// stop the link first.
+    pub fn attach_printer(&mut self, controller: PrinterController) -> Result<(), String> {
+        let mut printer = sio_drivers::gb_printer::Printer::new();
+        printer.set_print_callback(Some(controller.callback()));
+        let Some(mut system) = self.core.system_mut() else {
+            return Err("the Game Boy core has no machine".to_owned());
+        };
+        if !system.attach_printer(printer) {
+            return Err("the serial unit already has a driver".to_owned());
+        }
+        self.printer = Some(controller);
+        Ok(())
+    }
+
+    /// Removes the Game Boy Printer from the serial unit.
+    pub fn detach_printer(&mut self) {
+        if self.printer.take().is_none() {
+            return;
+        }
+        if let Some(mut system) = self.core.system_mut() {
+            system.detach_serial_driver();
+        }
+    }
+
+    /// The printer activity, when one is attached.
+    #[must_use]
+    pub fn printer_status(&self) -> Option<PrinterStatus> {
+        self.printer.as_ref().map(PrinterController::status)
     }
 
     /// Sets the emulated key bitfield (the low eight bits carry the GB keys).

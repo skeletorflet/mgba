@@ -57,6 +57,7 @@ pub mod config;
 mod core;
 mod patch;
 pub mod renderer;
+pub mod serial;
 mod state;
 pub mod util;
 pub mod vfs;
