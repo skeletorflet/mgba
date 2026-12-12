@@ -1,0 +1,17 @@
+[package]
+name = "vfs-extra"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust ports of mGBA's zip, lzma, dirent, fd, devlist and dispatcher VFS backends"
+
+[lib]
+name = "vfs_extra"
+
+[dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+lzma-rs = "0.3"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
