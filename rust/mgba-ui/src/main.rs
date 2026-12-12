@@ -2,8 +2,20 @@
 //!
 //! A ROM path is optional; without one the window opens empty and File > Open ROM… loads a
 //! cartridge. `--smoke N` runs N frames headlessly (no window, no event loop), exercises the
-//! audio dry run, the save-game round trip, the settings file, the savestate/cheat paths and a
-//! PNG screenshot, prints the frame count and exits 0 for CI.
+//! audio dry run, the save-game round trip, the settings file, the savestate/cheat paths,
+//! rewind determinism and a PNG screenshot, prints the frame count and exits 0 for CI.
+//!
+//! With `--features ffmpeg` the smoke run also encodes a short FFV1/Matroska recording and
+//! decodes it back, checking the frame count and dimensions. Building that feature needs the
+//! vendored FFmpeg SDK headers (`FFMPEG_DIR`, set by `.cargo/config.toml`) and libclang for
+//! bindgen (`LIBCLANG_PATH`); running it needs the SDK DLLs on PATH:
+//!
+//! ```text
+//! cargo run --features ffmpeg -- ROM --smoke 60
+//! ```
+//!
+//! On Windows, prepend `rust/vendor/ffmpeg/bin` to PATH in Windows form so the loader finds
+//! `avcodec-63.dll` and friends.
 
 mod app;
 mod audio;
@@ -14,6 +26,9 @@ mod gb;
 mod gba;
 mod input;
 mod lua;
+#[cfg(feature = "ffmpeg")]
+mod recorder;
+mod rewind;
 mod settings;
 
 use std::cell::RefCell;
@@ -353,6 +368,12 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     println!("frames: {frames}");
     audio.report();
 
+    // Rewind determinism: run 30 frames with capture, restore frame 20 and compare the
+    // framebuffer hash with a fresh 20-frame run.
+    rewind_check(rom, args)?;
+    // Recording round trip (skipped unless built with `--features ffmpeg`).
+    recording_check(rom, args)?;
+
     // Save-game round trip: write the cartridge's medium to a temp `.sav`, load it back and
     // compare. A cartridge that never touches its save hardware still exposes a medium through
     // `ensure_save_media`, so the serialisation path is exercised on both platforms.
@@ -408,6 +429,7 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             frameskip: 2,
             model: Some("CGB".to_owned()),
             sgb_border: true,
+            rewind_frames: 300,
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);
@@ -495,6 +517,130 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         let _ = std::fs::remove_file(&path);
     }
 
+    Ok(())
+}
+
+/// Opens a fresh machine for the standalone smoke checks, honouring `--model`/`--sgb-border`.
+fn smoke_emulator(rom: &Path, args: &Args) -> Result<Emulator, String> {
+    let mut emulator = Emulator::open_with_model(rom, args.model.as_deref())?;
+    if args.sgb_border {
+        if !emulator.supports_sgb_border() {
+            return Err("--sgb-border requires an SGB model (use --model sgb)".to_owned());
+        }
+        emulator.set_sgb_border(true);
+    }
+    Ok(emulator)
+}
+
+/// Runs 30 frames with rewind capture, restores frame 20, and compares the on-screen frame with
+/// a direct 20-frame run of the same ROM.
+fn rewind_check(rom: &Path, args: &Args) -> Result<(), String> {
+    let mut emulator = smoke_emulator(rom, args)?;
+    let mut rewind = rewind::Rewind::new(64);
+    rewind.reset(&mut emulator, 0);
+    for position in 1..=30u32 {
+        emulator.run_frame();
+        rewind.capture(&mut emulator, position, 0);
+    }
+    let restored = rewind.restore(&mut emulator, 20)?;
+    if rewind.is_empty() {
+        return Err("rewind captured no snapshot".to_owned());
+    }
+    if restored.position != 20 {
+        return Err(format!(
+            "rewind restored frame {} instead of 20",
+            restored.position
+        ));
+    }
+    let rewound_hash = emulator.screen_hash();
+    let rewound_frame = emulator.frame_counter();
+
+    let mut direct = smoke_emulator(rom, args)?;
+    for _ in 0..20 {
+        direct.run_frame();
+    }
+    let direct_hash = direct.screen_hash();
+    if rewound_hash != direct_hash {
+        return Err(format!(
+            "rewound frame 20 hash {rewound_hash:016x} differs from a direct \
+             20-frame run {direct_hash:016x}"
+        ));
+    }
+    if rewound_frame != direct.frame_counter() {
+        return Err(format!(
+            "rewind restored frame counter {rewound_frame}, direct run ended at {}",
+            direct.frame_counter()
+        ));
+    }
+    if restored.hash != direct_hash {
+        return Err(format!(
+            "captured frame 20 hash {:016x} differs from a direct 20-frame run {direct_hash:016x}",
+            restored.hash
+        ));
+    }
+    println!(
+        "rewind: 30 -> 20 ok ({direct_hash:016x}), {} states, {} bytes",
+        rewind.len(),
+        rewind.bytes()
+    );
+    Ok(())
+}
+
+/// Encodes a short FFV1/Matroska recording and decodes it back, checking frame count and size.
+#[cfg(feature = "ffmpeg")]
+fn recording_check(rom: &Path, args: &Args) -> Result<(), String> {
+    const RECORDED_FRAMES: u64 = 12;
+    let mut emulator = smoke_emulator(rom, args)?;
+    let (width, height) = emulator.screen_size();
+    let path = temp_path("mkv");
+    let mut recorder = recorder::Recorder::start(path.clone(), width, height)?;
+    for _ in 0..RECORDED_FRAMES {
+        emulator.run_frame();
+        recorder.write_screen(&emulator)?;
+    }
+    let written = recorder.frames();
+    recorder.finish()?;
+    let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+
+    let mut decoder = feature_ffmpeg::Decoder::open(&path)
+        .map_err(|error| format!("cannot reopen {}: {error}", path.display()))?;
+    let mut decoded = 0u64;
+    while decoder
+        .read()
+        .map_err(|error| format!("cannot decode {}: {error}", path.display()))?
+    {
+        if decoder.width() as usize != width || decoder.height() as usize != height {
+            return Err(format!(
+                "recorded frame is {}x{}, expected {width}x{height}",
+                decoder.width(),
+                decoder.height()
+            ));
+        }
+        decoded += 1;
+    }
+    if written != RECORDED_FRAMES {
+        return Err(format!(
+            "encoded {written} frames, expected {RECORDED_FRAMES}"
+        ));
+    }
+    if decoded != RECORDED_FRAMES {
+        return Err(format!(
+            "decoded {decoded} frames, expected {RECORDED_FRAMES}"
+        ));
+    }
+    println!(
+        "recording: FFV1/Matroska {width}x{height}, {decoded} frames decode ok \
+         ({size} bytes, 60 fps, no audio)"
+    );
+    drop(decoder);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+/// Recording needs the optional `ffmpeg` feature; say so instead of failing the smoke run.
+#[cfg(not(feature = "ffmpeg"))]
+fn recording_check(_rom: &Path, _args: &Args) -> Result<(), String> {
+    println!("recording: skipped (built without --features ffmpeg)");
     Ok(())
 }
 

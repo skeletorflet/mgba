@@ -258,6 +258,11 @@ impl GbaSession {
         f(stride, pixels)
     }
 
+    /// `GBAVideoSoftwareRendererPutPixels`: restores a captured framebuffer.
+    pub fn put_pixels(&mut self, stride: usize, pixels: &[u32]) {
+        self.renderer.borrow_mut().put_pixels(stride, pixels);
+    }
+
     /// The game title from the cartridge header.
     #[must_use]
     pub fn title(&self) -> String {

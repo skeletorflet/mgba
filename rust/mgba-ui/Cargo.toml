@@ -9,6 +9,13 @@ description = "eframe/egui frontend for the pure-Rust Game Boy / Game Boy Color 
 # Standalone: like mgba-pure, this crate is not part of a Cargo workspace.
 [workspace]
 
+[features]
+default = []
+# Video recording (Tools > Record video). Building it needs the vendored FFmpeg SDK
+# headers and libclang for bindgen; running it needs `vendor/ffmpeg/bin` on PATH.
+# See `.cargo/config.toml` and the crate documentation.
+ffmpeg = ["dep:feature-ffmpeg"]
+
 [[bin]]
 name = "mgba-ui"
 path = "src/main.rs"
@@ -18,6 +25,7 @@ arm-core = { path = "../ports/arm-core" }
 arm-isa = { path = "../ports/arm-isa" }
 cpal = "0.18.2"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+feature-ffmpeg = { path = "../ports/feature-ffmpeg", optional = true }
 frontend-input = { path = "../ports/frontend-input" }
 gb-core = { path = "../ports/gb-core" }
 gb-machine = { path = "../ports/gb-machine" }

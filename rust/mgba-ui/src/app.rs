@@ -14,6 +14,9 @@ use crate::emulator::{Emulator, PlatformKind, write_image};
 use crate::gamepad::Gamepad;
 use crate::input::Input;
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
+#[cfg(feature = "ffmpeg")]
+use crate::recorder::Recorder;
+use crate::rewind::Rewind;
 use crate::settings::Settings;
 
 /// One 60 Hz emulated frame.
@@ -59,6 +62,10 @@ pub struct App {
     last_update: Instant,
     frame_dirty: bool,
     frameskip_counter: u32,
+    rewind: Rewind,
+    audio_frames: u64,
+    #[cfg(feature = "ffmpeg")]
+    recorder: Option<Recorder>,
 }
 
 impl App {
@@ -77,6 +84,7 @@ impl App {
             (Some(emulator.kind()), width, height)
         });
         let settings_path = Settings::path();
+        let rewind = Rewind::new(settings.rewind_frames as usize);
         let mut app = Self {
             emulator: None,
             rom_path: None,
@@ -112,6 +120,10 @@ impl App {
             last_update: Instant::now(),
             frame_dirty: true,
             frameskip_counter: 0,
+            rewind,
+            audio_frames: 0,
+            #[cfg(feature = "ffmpeg")]
+            recorder: None,
         };
         if let Some(emulator) = initial {
             app.install(emulator, rom_path);
@@ -127,6 +139,7 @@ impl App {
 
     fn install(&mut self, mut emulator: Emulator, rom_path: Option<PathBuf>) {
         // Persist the cartridge that is being replaced before its machine is dropped.
+        self.stop_recording();
         self.persist_save();
         self.save_path = None;
         self.last_save = None;
@@ -137,6 +150,9 @@ impl App {
         }
         self.cheats = Some(Cheats::new(emulator.kind()));
         self.rom_path = rom_path;
+        self.rewind = Rewind::new(self.settings.rewind_frames as usize);
+        self.rewind.reset(&mut emulator, 0);
+        self.audio_frames = 0;
         self.emulator = Some(Rc::new(RefCell::new(emulator)));
         self.script = None;
         self.script_errors.borrow_mut().clear();
@@ -236,6 +252,143 @@ impl App {
                 audio.resume();
             }
         }
+    }
+
+    /// Replaces the rewind history depth and rebases the ring at the current frame.
+    fn set_rewind_frames(&mut self, frames: u32) {
+        let frames = frames.min(crate::settings::MAX_REWIND_FRAMES);
+        self.settings.rewind_frames = frames;
+        self.settings_dirty = true;
+        self.rewind = Rewind::new(frames as usize);
+        if let Some(emulator) = self.emulator.as_ref() {
+            self.rewind
+                .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
+        }
+    }
+
+    /// Steps the timeline back one frame, redrawing the restored position.
+    fn rewind_one(&mut self) {
+        let Some(emulator) = self.emulator.as_ref() else {
+            self.notice = "open a ROM before rewinding".to_owned();
+            return;
+        };
+        if self.script.is_some() {
+            self.notice = "rewind is unavailable while a Lua script is running".to_owned();
+            return;
+        }
+        let emulator = Rc::clone(emulator);
+        let position = self.frames_run as u32;
+        let result = self.rewind.rewind_one(&mut emulator.borrow_mut(), position);
+        match result {
+            Ok(restored) => {
+                // A recording cannot follow the abandoned timeline; finish the file first.
+                self.stop_recording();
+                self.frames_run = u64::from(restored.position);
+                self.audio_frames = restored.audio_frames;
+                self.frameskip_counter = 0;
+                self.frame_dirty = true;
+                if let Some(audio) = self.audio.as_mut() {
+                    audio.rewind();
+                }
+                self.notice = format!(
+                    "rewound to frame {} ({:016x})",
+                    restored.position, restored.hash
+                );
+            }
+            Err(message) => self.notice = message,
+        }
+    }
+
+    /// Finishes an in-progress recording, writing the container trailer.
+    fn stop_recording(&mut self) {
+        #[cfg(feature = "ffmpeg")]
+        {
+            let Some(recorder) = self.recorder.take() else {
+                return;
+            };
+            let frames = recorder.frames();
+            match recorder.finish() {
+                Ok(path) => {
+                    self.notice = format!("recorded {frames} frames: {}", path.display());
+                }
+                Err(message) => self.error = Some(message),
+            }
+        }
+    }
+
+    /// Starts recording the current machine to `<rom>-<timestamp>.mkv`.
+    #[cfg(feature = "ffmpeg")]
+    fn start_recording(&mut self) {
+        if self.recorder.is_some() {
+            self.stop_recording();
+            return;
+        }
+        let Some(emulator) = self.emulator.as_ref() else {
+            self.error = Some("open a ROM before recording".to_owned());
+            return;
+        };
+        let (width, height) = emulator.borrow().screen_size();
+        let path = self.recording_path("mkv");
+        match Recorder::start(path, width, height) {
+            Ok(recorder) => {
+                self.notice = format!(
+                    "recording {width}x{height} at {fps} fps: {path}",
+                    fps = crate::recorder::RECORDING_FPS,
+                    path = recorder.path().display()
+                );
+                self.recorder = Some(recorder);
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// Encodes the frame the machine just produced, if recording.
+    fn record_frame(&mut self) {
+        #[cfg(feature = "ffmpeg")]
+        {
+            let Some(recorder) = self.recorder.as_mut() else {
+                return;
+            };
+            let Some(emulator) = self.emulator.as_ref() else {
+                return;
+            };
+            let result = {
+                let guard = emulator.borrow();
+                recorder.write_screen(&guard)
+            };
+            if let Err(message) = result {
+                self.error = Some(message);
+                self.stop_recording();
+            }
+        }
+    }
+
+    /// `<rom>-<unix timestamp>.<extension>` next to the cartridge.
+    #[cfg(feature = "ffmpeg")]
+    fn recording_path(&self, extension: &str) -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let stem = self.rom_path.as_ref().map_or_else(
+            || "mgba-ui".to_owned(),
+            |rom| {
+                rom.file_stem()
+                    .map_or_else(|| "mgba-ui".into(), |stem| stem.to_string_lossy())
+                    .into_owned()
+            },
+        );
+        let directory = self
+            .rom_path
+            .as_ref()
+            .and_then(|rom| rom.parent().map(Path::to_path_buf))
+            .unwrap_or_default();
+        let mut candidate = directory.join(format!("{stem}-{timestamp}.{extension}"));
+        let mut suffix = 1u32;
+        while candidate.exists() {
+            candidate = directory.join(format!("{stem}-{timestamp}-{suffix}.{extension}"));
+            suffix += 1;
+        }
+        candidate
     }
 
     /// Stores a forced Game Boy model and reloads the current cartridge with it.
@@ -389,6 +542,10 @@ impl App {
             }
         };
         if emulator.borrow_mut().load_state(&state) {
+            // The machine jumped to a different timeline; rebase the ring so new captures stay
+            // contiguous and the pre-load future cannot be rewound into.
+            self.rewind
+                .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
             self.notice = format!("loaded slot {slot}: {}", path.display());
             self.frame_dirty = true;
         } else {
@@ -469,6 +626,8 @@ impl App {
                 Action::Reset => {
                     if let Some(emulator) = self.emulator.as_ref() {
                         emulator.borrow_mut().reset();
+                        self.rewind.reset(&mut emulator.borrow_mut(), 0);
+                        self.audio_frames = 0;
                         self.frames_run = 0;
                         self.frame_dirty = true;
                     }
@@ -487,7 +646,12 @@ impl App {
                         self.step_frame();
                     }
                 }
-                Action::AudioWait(_) | Action::Rewind(_) | Action::Debugger | Action::None => {}
+                Action::AudioWait(_) | Action::Debugger | Action::None => {}
+                Action::Rewind(down) => {
+                    if down {
+                        self.rewind_one();
+                    }
+                }
                 Action::Emulated { .. } => {}
             }
         }
@@ -507,14 +671,26 @@ impl App {
         if let Some(cheats) = self.cheats.as_mut() {
             cheats.apply(&mut emulator.borrow_mut());
         }
-        if let Some(audio) = self.audio.as_mut() {
+        let samples = {
             let guard = emulator.borrow();
-            audio.push(guard.audio_samples());
-        }
+            if let Some(audio) = self.audio.as_mut() {
+                audio.push(guard.audio_samples());
+            }
+            guard.audio_samples().len()
+        };
         if let Some(audio) = self.audio.as_mut() {
             audio.tick();
         }
         self.frames_run += 1;
+        self.audio_frames += samples as u64;
+        if self.rewind.is_enabled() {
+            self.rewind.capture(
+                &mut emulator.borrow_mut(),
+                self.frames_run as u32,
+                self.audio_frames,
+            );
+        }
+        self.record_frame();
         // Frameskip: present one frame out of `frameskip + 1`; the machine still runs all.
         self.frameskip_counter += 1;
         if self.frameskip_counter > self.settings.frameskip {
@@ -696,6 +872,45 @@ impl App {
                             }
                         });
                     });
+                    ui.separator();
+                    let can_rewind = loaded
+                        && self.frames_run > 0
+                        && self.rewind.len() > 1
+                        && self.script.is_none();
+                    if ui
+                        .add_enabled(
+                            can_rewind,
+                            egui::Button::new("Rewind one frame").shortcut_text("Ctrl+Z"),
+                        )
+                        .on_disabled_hover_text(
+                            "No captured frame to step back to (Emulation > Rewind depth)",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.rewind_one();
+                    }
+                    ui.menu_button("Rewind depth", |ui| {
+                        let current = self.settings.rewind_frames;
+                        for (label, frames) in [
+                            ("Off", 0u32),
+                            ("1 second (60)", 60),
+                            ("5 seconds (300)", 300),
+                            ("10 seconds (600)", 600),
+                            ("20 seconds (1200)", 1200),
+                        ] {
+                            if ui.radio(current == frames, label).clicked() {
+                                ui.close();
+                                self.set_rewind_frames(frames);
+                            }
+                        }
+                        ui.separator();
+                        ui.small(format!(
+                            "history: {} frames, {:.1} MiB",
+                            self.rewind.max_frames(),
+                            self.rewind.bytes() as f64 / (1024.0 * 1024.0)
+                        ));
+                    });
                 });
                 ui.menu_button("View", |ui| {
                     ui.checkbox(&mut self.integer_scale, "Integer scale");
@@ -768,6 +983,31 @@ impl App {
                         ui.close();
                         self.screenshot();
                     }
+                    ui.separator();
+                    #[cfg(feature = "ffmpeg")]
+                    {
+                        let recording = self.recorder.is_some();
+                        let label = if recording {
+                            "Stop recording"
+                        } else {
+                            "Record video"
+                        };
+                        if ui.add_enabled(loaded, egui::Button::new(label)).clicked() {
+                            ui.close();
+                            self.start_recording();
+                        }
+                        if let Some(recorder) = self.recorder.as_ref() {
+                            ui.small(format!(
+                                "FFV1/Matroska, 60 fps, {} frames so far",
+                                recorder.frames()
+                            ));
+                        }
+                    }
+                    #[cfg(not(feature = "ffmpeg"))]
+                    ui.add_enabled(false, egui::Button::new("Record video"))
+                        .on_disabled_hover_text(
+                            "build with --features ffmpeg to enable video recording",
+                        );
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About mgba-ui").clicked() {
@@ -827,6 +1067,18 @@ impl App {
                     None => "audio: off".to_owned(),
                 };
                 ui.label(audio);
+                #[cfg(feature = "ffmpeg")]
+                if let Some(recorder) = self.recorder.as_ref() {
+                    ui.separator();
+                    let name = recorder.path().file_name().map_or_else(
+                        || std::borrow::Cow::Borrowed("recording"),
+                        |name| name.to_string_lossy(),
+                    );
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xE0, 0x50, 0x50),
+                        format!("recording: {name} ({} frames)", recorder.frames()),
+                    );
+                }
                 if let Some(name) = self.gamepad.as_ref().and_then(Gamepad::name) {
                     ui.separator();
                     ui.label(format!("pad: {name}"));
@@ -950,7 +1202,9 @@ impl App {
                 ui.monospace("Enter / Backspace: Start / Select");
                 ui.monospace("Arrows: d-pad      Ctrl+P: pause");
                 ui.monospace("Ctrl+R: reset      F1-F9 / Shift+F1-F9: load/save slot");
+                ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
                 ui.monospace("F12: screenshot (PNG)");
+                ui.monospace("Tools > Record video: FFV1/Matroska, 60 fps, no audio");
 
                 let (width, height) = self.image_size;
                 ui.label(format!("framebuffer {width}x{height}"));
@@ -1020,6 +1274,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.stop_recording();
         self.persist_save();
         if self.settings_dirty {
             let _ = self.settings.save_to(&self.settings_path);

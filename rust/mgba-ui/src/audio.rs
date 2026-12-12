@@ -413,6 +413,20 @@ impl Output {
         lock(&self.shared).prime(prime_frames(self.output_rate));
     }
 
+    /// Drops everything queued after a rewind and restarts the resampler from the restored
+    /// frame, so audio from the abandoned future is never played.
+    ///
+    /// mGBA's runner truncates its sample buffer to the rewound position; a live device has
+    /// already consumed everything before the queue, so the queue is discarded instead.
+    pub fn rewind(&mut self) {
+        self.resampler = Resampler::new(self.native_rate, self.output_rate);
+        let mut shared = lock(&self.shared);
+        shared.clear();
+        if !self.muted {
+            shared.prime(prime_frames(self.output_rate));
+        }
+    }
+
     /// Resamples one block of native frames into the queue.
     pub fn push(&mut self, samples: &[Sample]) {
         if samples.is_empty() || self.muted {

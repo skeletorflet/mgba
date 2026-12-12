@@ -373,6 +373,42 @@ impl Emulator {
         copied
     }
 
+    /// FNV-1a hash of the visible framebuffer (`width * height` 32-bit pixels, row padding
+    /// excluded), used by the rewind smoke check and the rewind ring.
+    #[must_use]
+    pub fn screen_hash(&self) -> u64 {
+        let (width, height) = self.screen_size();
+        self.with_pixels(|stride, pixels| {
+            let mut hash = crate::rewind::FNV_OFFSET_BASIS;
+            if width == 0 || height == 0 || stride < width || pixels.len() < stride * height {
+                return hash;
+            }
+            for y in 0..height {
+                for &pixel in &pixels[y * stride..y * stride + width] {
+                    for byte in pixel.to_le_bytes() {
+                        hash ^= u64::from(byte);
+                        hash = hash.wrapping_mul(crate::rewind::FNV_PRIME);
+                    }
+                }
+            }
+            hash
+        })
+    }
+
+    /// Puts a previously captured framebuffer back into the renderer after a rewind.
+    ///
+    /// The Game Boy renderer is reinstalled because the machine renderer trait has no
+    /// `putPixels`; the GBA rasterizer has one, so its framebuffer is overwritten in place.
+    pub fn restore_pixels(&mut self, stride: usize, pixels: &[u32]) {
+        if pixels.is_empty() {
+            return;
+        }
+        match self {
+            Self::Gb(session) => session.restore_pixels(stride, pixels),
+            Self::Gba(session) => session.put_pixels(stride, pixels),
+        }
+    }
+
     /// Reads a byte through the bus.
     pub fn bus_read8(&mut self, address: u32) -> u32 {
         match self {

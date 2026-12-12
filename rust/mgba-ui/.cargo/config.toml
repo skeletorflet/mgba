@@ -1,0 +1,14 @@
+# Point ffmpeg-sys-next at the shared, dynamically linked SDK vendored next to the
+# crate (rust/vendor/ffmpeg). `relative = true` resolves against the crate root,
+# which is the parent of this `.cargo` directory.
+#
+# Only the optional `ffmpeg` feature builds feature-ffmpeg, but the variable is
+# harmless for a default build. bindgen also needs libclang; set LIBCLANG_PATH to
+# the directory containing libclang.dll (for example the `libclang` Python
+# wheel's `clang/native` directory). At run time the SDK DLLs must be on PATH:
+#
+#   rust/vendor/ffmpeg/bin
+#
+# See `src/main.rs`'s recording smoke documentation.
+[env]
+FFMPEG_DIR = { value = "../vendor/ffmpeg", relative = true }

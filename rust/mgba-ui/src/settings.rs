@@ -13,6 +13,7 @@
 //! frameskip=0
 //! model=CGB
 //! sgbBorder=0
+//! rewindFrames=600
 //! ```
 //!
 //! Load is total: a missing or malformed file yields the defaults, unknown keys are ignored, and
@@ -36,7 +37,13 @@ pub struct Settings {
     pub model: Option<String>,
     /// Whether to compose the SGB border on Super Game Boy cartridges.
     pub sgb_border: bool,
+    /// Frames of rewind history kept in memory (`0` disables rewind).
+    pub rewind_frames: u32,
 }
+
+/// Most rewind history the settings accept; 1200 frames is 20 seconds and, for a Game Boy
+/// Advance state, roughly half a gigabyte.
+pub const MAX_REWIND_FRAMES: u32 = 1200;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -47,6 +54,7 @@ impl Default for Settings {
             frameskip: 0,
             model: None,
             sgb_border: false,
+            rewind_frames: 600,
         }
     }
 }
@@ -114,6 +122,11 @@ impl Settings {
                 }
                 "model" => settings.model = normalise_model(value),
                 "sgbBorder" => settings.sgb_border = truthy(value),
+                "rewindFrames" => {
+                    if let Ok(frames) = value.parse::<u32>() {
+                        settings.rewind_frames = frames.min(MAX_REWIND_FRAMES);
+                    }
+                }
                 _ => {}
             }
         }
@@ -132,6 +145,7 @@ impl Settings {
         text.push_str(&format!("frameskip={}\n", self.frameskip));
         text.push_str(&format!("model={}\n", self.model.as_deref().unwrap_or("")));
         text.push_str(&format!("sgbBorder={}\n", u8::from(self.sgb_border)));
+        text.push_str(&format!("rewindFrames={}\n", self.rewind_frames));
         text
     }
 
@@ -201,16 +215,20 @@ mod tests {
             frameskip: 2,
             model: Some("CGB".to_owned()),
             sgb_border: true,
+            rewind_frames: 300,
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
     }
 
     #[test]
     fn malformed_values_fall_back_to_defaults() {
-        let settings = Settings::parse("[ui]\nscale=0\nvolume=NaN\nframeskip=99\nmodel=GC\n");
+        let settings = Settings::parse(
+            "[ui]\nscale=0\nvolume=NaN\nframeskip=99\nmodel=GC\nrewindFrames=9999\n",
+        );
         assert_eq!(settings.scale, None);
         assert_eq!(settings.volume, 1.0);
         assert_eq!(settings.frameskip, 10);
         assert_eq!(settings.model, None);
+        assert_eq!(settings.rewind_frames, MAX_REWIND_FRAMES);
     }
 }
