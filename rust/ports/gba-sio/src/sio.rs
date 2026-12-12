@@ -429,6 +429,9 @@ impl Sio {
         // The C code only uses the ID for its debug log, but the driver callback still runs.
         if let Some(driver) = &mut self.driver {
             let _ = driver.device_id();
+            if register == SioRegister::SiomltSend {
+                driver.write_siomlt_send(value);
+            }
         }
 
         let mode = self.mode.expect("mode is set after reset");

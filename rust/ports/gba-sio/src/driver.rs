@@ -51,6 +51,14 @@ pub trait SioDriver {
         None
     }
 
+    /// The `SIOMLT_SEND` word, forwarded on every write to that register.
+    ///
+    /// The C drivers that care about the outgoing multiplayer word (the BattleChip Gate) read it
+    /// back out of `memory.io` when the transfer finishes, because `struct GBASIODriver` has no
+    /// host pointer. The port keeps that state in the driver instead and pushes the value here,
+    /// which is equivalent: the I/O page only changes through this write path.
+    fn write_siomlt_send(&mut self, _value: u16) {}
+
     /// `driver->writeRCNT`; `None` when the callback is null.
     fn write_rcnt(&mut self, _value: u16) -> Option<u16> {
         None

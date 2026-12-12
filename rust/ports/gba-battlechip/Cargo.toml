@@ -1,0 +1,19 @@
+[package]
+name = "gba-battlechip"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GBA BattleChip Gate serial device"
+
+[lib]
+name = "gba_battlechip"
+
+[dependencies]
+gba-sio = { path = "../gba-sio" }
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
