@@ -264,12 +264,13 @@ impl Renderer {
                 time: 0.0,
             }));
             let callback_state = Arc::clone(&state);
-            let callback = Arc::new(CallbackFn::new(move |_info, painter: &Painter| {
-                match callback_state.lock() {
-                    Ok(state) => state.paint(painter.gl()),
-                    Err(poisoned) => poisoned.into_inner().paint(painter.gl()),
-                }
-            }));
+            let callback =
+                Arc::new(CallbackFn::new(
+                    move |_info, painter: &Painter| match callback_state.lock() {
+                        Ok(state) => state.paint(painter.gl()),
+                        Err(poisoned) => poisoned.into_inner().paint(painter.gl()),
+                    },
+                ));
             Ok(Self { state, callback })
         }
     }
@@ -286,13 +287,7 @@ impl Renderer {
     /// storage is refreshed with `glTexSubImage2D`. The `u32` words are uploaded as RGBA bytes
     /// on the little-endian targets this frontend supports, and the shader ignores the unused
     /// alpha byte.
-    pub fn upload(
-        &self,
-        gl: &glow::Context,
-        pixels: &[u32],
-        width: usize,
-        height: usize,
-    ) {
+    pub fn upload(&self, gl: &glow::Context, pixels: &[u32], width: usize, height: usize) {
         let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
             return;
         };
@@ -308,10 +303,7 @@ impl Renderer {
         // SAFETY: `pixels` is a live slice; reading its bytes as `&[u8]` is valid (any bit
         // pattern is a valid byte) and the length is exact. The GL call copies the bytes.
         let bytes = unsafe {
-            std::slice::from_raw_parts(
-                pixels.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(pixels),
-            )
+            std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels))
         };
         // SAFETY: the context is current (called from the UI thread with eframe's glow context),
         // and `texture` was created by this renderer on that context.
@@ -369,7 +361,9 @@ impl Renderer {
         let Self { state, callback } = self;
         drop(callback);
         if let Ok(state) = Arc::try_unwrap(state) {
-            let state = state.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = state
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // SAFETY: the objects were created by this renderer on `gl`; this runs from
             // `on_exit`, before the context is destroyed, and the callback was dropped above.
             unsafe {
@@ -451,9 +445,7 @@ fn sources(version: ShaderVersion) -> (String, String) {
             "texture2D",
             "gl_FragColor",
         ),
-        ShaderVersion::Gl140 | ShaderVersion::Es300 => {
-            ("in", "out", "in", "texture", "frag_color")
-        }
+        ShaderVersion::Gl140 | ShaderVersion::Es300 => ("in", "out", "in", "texture", "frag_color"),
     };
     let mut vertex = String::from(version.version_declaration());
     let vertex_body = if version.is_new_shader_interface() {
@@ -487,11 +479,7 @@ fn sources(version: ShaderVersion) -> (String, String) {
 /// # Safety
 ///
 /// `gl` must be current on the calling thread and `kind` must be a shader stage type.
-unsafe fn compile(
-    gl: &glow::Context,
-    kind: u32,
-    source: &str,
-) -> Result<glow::Shader, String> {
+unsafe fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
     unsafe {
         let shader = gl.create_shader(kind)?;
         gl.shader_source(shader, source);

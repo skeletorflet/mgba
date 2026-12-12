@@ -88,14 +88,13 @@ impl Input {
                         if *repeat {
                             continue;
                         }
-                        // Ctrl+Z / Ctrl+Backspace step the timeline back one frame. Plain
-                        // Backspace is the emulated Select button, so only the modified form
-                        // rewinds; the upstream backquote binding arrives through the mapper.
+                        // Ctrl+Z / Ctrl+Backspace rewind while held; the window reads their
+                        // key state directly so a modifier released first cannot leave the
+                        // hold latched. Plain Backspace stays the emulated Select button.
                         if *pressed
                             && modifiers.command
                             && matches!(key, egui::Key::Z | egui::Key::Backspace)
                         {
-                            actions.push(Action::Rewind(true));
                             continue;
                         }
                         let Some(key) = map_key(*key) else {

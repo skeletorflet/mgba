@@ -24,26 +24,41 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
         [--sgb-border] [--smoke N]
 ```
 
-- **File**: Open ROM, Open ROM with Patch (IPS/UPS), Select BIOS, Quit.
+- **File**: Open ROM, Open ROM with Patch (IPS/UPS), Recent ROMs (persisted MRU
+  of 10, clear), ROM info (title/code/maker/version/size/CRC32/MD5/SHA1/save
+  path), Replace ROM, Save/Load state file to any path, Quick save/quick load of
+  the most recently used state slot, Shutdown (unload the core), Select BIOS,
+  Quit.
 - **Emulation**: Pause/Resume (Ctrl+P), Reset (Ctrl+R), Frame advance (Ctrl+N),
-  Fast-forward (hold Tab; Ctrl+Tab latches it; speed 2x/4x/8x/unlimited in the
-  menu, audio muted while fast-forwarding),
-  Save state… / Load state… slot browsers with PNG thumbnails, timestamps and
-  delete/overwrite confirmation (Shift+F1–F9 / F1–F9 still save/load slots 1–9),
-  Rewind (Ctrl+Z/backquote), Rewind depth, Record video (ffmpeg feature),
+  Fast-forward (hold Tab; Ctrl+Tab latches it; speed 2x/4x/8x/unlimited and
+  Increase/Decrease speed actions in the menu, audio muted while fast-forwarding),
+  GameShark button (held with Ctrl+G or latched in the menu; Game Boy Advance
+  cheats only), Save state… / Load state… slot browsers with PNG thumbnails,
+  timestamps and delete/overwrite confirmation (Shift+F1–F9 / F1–F9 still
+  save/load slots 1–9), Rewind (hold Ctrl+Z/backquote/Ctrl+Backspace for
+  continuous rewinding), Rewind depth, Record video (ffmpeg feature),
   Mute/Volume.
-- **View**: integer scale, SGB border, Shader (None, Scanlines, LCD grid, CRT,
-  Sharp bilinear on the CPU; GPU: None, Scanlines, LCD grid, CRT through GLSL)
-  with an intensity slider. A GPU mode that cannot compile falls back to its CPU
-  counterpart and reports the driver error.
+- **View**: integer scale, SGB border, bilinear filtering, interframe blending,
+  hide menu bar (Ctrl+M; Esc leaves fullscreen and restores it), Shader (None,
+  Scanlines, LCD grid, CRT, Sharp bilinear on the CPU; GPU: None, Scanlines,
+  LCD grid, CRT through GLSL) with an intensity slider. A GPU mode that cannot
+  compile falls back to its CPU counterpart and reports the driver error.
+  Interface > Pause on focus loss / minimize pauses the machine when the window
+  is unfocused or minimized.
 - **Video**: GBA renderer (Software or OpenGL). OpenGL runs the ported
   `gba/renderers/gl.c` pipeline on eframe's context and copies the finished
   RGBA framebuffer back for the existing CPU/GLSL presentation; Game Boy and
   Game Boy Color always use the software renderer. The choice is persisted as
   `gbaRenderer` in the settings file, and a missing context or shader
-  compile/link failure falls back to software with an OSD warning.
+  compile/link failure falls back to software with an OSD warning. Video layers
+  toggles are listed from the core (`list_video_layers`) and persisted per
+  platform.
+- **Audio**: per-channel toggles from the core (`list_audio_channels`), persisted
+  per platform, plus Mute.
 - **Tools**: Debugger (F11), Cheats, Input remapping, Link session,
-  Dolphin, Scan e-Reader dotcodes.
+  Dolphin, Scan e-Reader dotcodes, Convert e-Reader card image to raw blocks,
+  Apply patch to the running game, Game Boy Printer preview of the last print
+  with Save as….
 - **Help**: About.
 
 Keys: X/Z = A/B, A/S = L/R, Enter/Backspace = Start/Select, arrows = d-pad.
@@ -60,13 +75,15 @@ slots whose thumbnail or sidecar is missing or corrupt still appear in the
 browser and can be loaded or deleted.
 
 `--smoke N` runs headlessly and verifies frames, state slots and their thumbnail
-pixels/metadata round trip, cheats, audio (dry run), saves, settings, PNG
+pixels/metadata round trip, cheats, audio (dry run), saves, settings (including
+the recent-ROM MRU), ROM info checksums, video layer/audio channel toggles, PNG
 screenshots and their preview decode, CPU shader identity/determinism and
 per-frame cost, the GPU modes' CPU fallback, OSD add/expire behaviour, rewind
 determinism, recording decode, debugger operations, BIOS/patch/RTC/remap,
-Dolphin/GBP/printer hosts and e-Reader scanning.
+Dolphin/GBP/printer hosts and e-Reader scanning plus raw export.
 
 ## Not covered
 
-Full Qt menu/dialog parity remains out of scope. The ShaderGen preset pipeline
-is not imported; `View > Shader` offers fixed GLSL and CPU presets instead.
+The ShaderGen preset pipeline is not imported; `View > Shader` offers fixed
+GLSL and CPU presets instead. Layer placement and screen-region adjustment are
+not ported.

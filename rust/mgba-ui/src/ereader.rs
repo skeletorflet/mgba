@@ -60,12 +60,32 @@ pub fn smoke() -> Result<(), String> {
             card.len()
         ));
     }
+    // The raw export path: the decoded block stream written to disk, read back byte for byte.
+    let raw_path = std::env::temp_dir().join(format!(
+        "mgba-ui-ereader-{}-{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    std::fs::write(&raw_path, &decoded)
+        .map_err(|error| format!("cannot write {}: {error}", raw_path.display()))?;
+    let exported = std::fs::read(&raw_path)
+        .map_err(|error| format!("cannot read {}: {error}", raw_path.display()))?;
+    let _ = std::fs::remove_file(&raw_path);
+    if exported != decoded {
+        return Err(format!(
+            "the raw export changed the card ({} vs {} bytes)",
+            decoded.len(),
+            exported.len()
+        ));
+    }
     let mut system = gba_core::GbaSystem::new();
     if !system.queue_ereader_card(&decoded) {
         return Err("the e-Reader rejected the queued card".to_owned());
     }
     println!(
-        "e-Reader scan: decode ok ({} blocks, {} bytes, queued)",
+        "e-Reader scan: decode + raw export ok ({} blocks, {} bytes, queued)",
         decoded.len() / 104,
         decoded.len()
     );

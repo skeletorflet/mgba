@@ -124,6 +124,16 @@ impl Cheats {
         }
     }
 
+    /// Sets the synthetic GameShark button condition (`mCheatPressButton`).
+    ///
+    /// Only the Game Boy Advance cheat device evaluates button conditions; the Game Boy device
+    /// has none, so this is a no-op there.
+    pub fn press_button(&mut self, down: bool) {
+        if let Device::Gba(device) = &mut self.device {
+            device.press_button(down);
+        }
+    }
+
     /// Applies every enabled set once.
     pub fn apply(&mut self, emulator: &mut Emulator) {
         if self.entries.is_empty() {

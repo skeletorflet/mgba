@@ -314,6 +314,36 @@ pub fn load(rom: &Path, slot: u8, emulator: &mut Emulator) -> Result<u64, String
     Ok(state.len() as u64)
 }
 
+/// Writes the machine's state to an arbitrary file (`File > Save state file…`).
+///
+/// Returns the number of bytes written. Unlike a slot this is a bare state image: no thumbnail
+/// or sidecar, because the file can live anywhere and is not part of the slot browser.
+pub fn save_file(path: &Path, emulator: &mut Emulator) -> Result<u64, String> {
+    let state = emulator.save_state();
+    if state.is_empty() {
+        return Err("the core produced an empty save state".to_owned());
+    }
+    std::fs::write(path, &state)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(state.len() as u64)
+}
+
+/// Reads an arbitrary state file back into the machine (`File > Load state file…`).
+///
+/// Returns the number of bytes loaded.
+pub fn load_file(path: &Path, emulator: &mut Emulator) -> Result<u64, String> {
+    let state =
+        std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if !emulator.load_state(&state) {
+        return Err(format!(
+            "{} is not a valid save state ({} bytes)",
+            path.display(),
+            state.len()
+        ));
+    }
+    Ok(state.len() as u64)
+}
+
 /// Deletes the state, thumbnail and sidecar of `slot`.
 pub fn delete(rom: &Path, slot: u8) -> Result<(), String> {
     let paths = SlotPaths::for_rom(rom, slot);

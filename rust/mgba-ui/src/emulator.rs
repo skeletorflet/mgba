@@ -31,6 +31,38 @@ impl PlatformKind {
     }
 }
 
+/// A video layer or audio channel the loaded core exposes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Channel {
+    /// The id [`Emulator::enable_video_layer`] / [`Emulator::enable_audio_channel`] takes.
+    pub id: usize,
+    /// The user-visible name (`Background 0`, `PSG Channel 1`, ...).
+    pub name: &'static str,
+    /// A secondary description (`Square/Sweep`), when the core has one.
+    pub detail: Option<&'static str>,
+}
+
+/// The cartridge header and ROM digests behind `File > ROM info…`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RomInfo {
+    /// Internal title.
+    pub title: String,
+    /// Product code.
+    pub code: String,
+    /// Maker code.
+    pub maker: String,
+    /// Cartridge version.
+    pub version: u8,
+    /// ROM size in bytes.
+    pub size: u64,
+    /// CRC-32 of the ROM image.
+    pub crc32: Option<u32>,
+    /// MD5 digest of the ROM image.
+    pub md5: Option<[u8; 16]>,
+    /// SHA-1 digest of the ROM image.
+    pub sha1: Option<[u8; 20]>,
+}
+
 /// A loaded machine.
 pub enum Emulator {
     /// Game Boy / Game Boy Color.
@@ -413,6 +445,123 @@ impl Emulator {
                 });
                 checksum(kind, &bytes)
             }
+        }
+    }
+
+    /// The video layers the loaded core can toggle (`Video > Video layers`).
+    #[must_use]
+    pub fn video_layers(&self) -> Vec<Channel> {
+        match self {
+            Self::Gb(session) => session
+                .core
+                .list_video_layers()
+                .iter()
+                .map(|layer| Channel {
+                    id: layer.id as usize,
+                    name: layer.visible_name,
+                    detail: Some(layer.visible_type).filter(|kind| !kind.is_empty()),
+                })
+                .collect(),
+            Self::Gba(session) => session
+                .core
+                .list_video_layers()
+                .iter()
+                .map(|layer| Channel {
+                    id: layer.id,
+                    name: layer.visible_name,
+                    detail: layer.visible_type,
+                })
+                .collect(),
+        }
+    }
+
+    /// The audio channels the loaded core can toggle (`Audio > Channels`).
+    #[must_use]
+    pub fn audio_channels(&self) -> Vec<Channel> {
+        match self {
+            Self::Gb(session) => session
+                .core
+                .list_audio_channels()
+                .iter()
+                .map(|channel| Channel {
+                    id: channel.id as usize,
+                    name: channel.visible_name,
+                    detail: Some(channel.visible_type).filter(|kind| !kind.is_empty()),
+                })
+                .collect(),
+            Self::Gba(session) => session
+                .core
+                .list_audio_channels()
+                .iter()
+                .map(|channel| Channel {
+                    id: channel.id,
+                    name: channel.visible_name,
+                    detail: channel.visible_type,
+                })
+                .collect(),
+        }
+    }
+
+    /// Enables or disables one video layer, by the id [`Emulator::video_layers`] reports.
+    pub fn enable_video_layer(&mut self, id: usize, enabled: bool) {
+        match self {
+            Self::Gb(session) => session.core.enable_video_layer(id as u32, enabled),
+            Self::Gba(session) => session.core.enable_video_layer(id, enabled),
+        }
+    }
+
+    /// Enables or disables one audio channel, by the id [`Emulator::audio_channels`] reports.
+    pub fn enable_audio_channel(&mut self, id: usize, enabled: bool) {
+        match self {
+            Self::Gb(session) => session.core.enable_audio_channel(id, enabled),
+            Self::Gba(session) => session.core.enable_audio_channel(id, enabled),
+        }
+    }
+
+    /// The cartridge header, ROM size and checksums shown by `File > ROM info…`.
+    pub fn rom_info(&mut self) -> RomInfo {
+        let (title, code, maker, version) = match self {
+            Self::Gb(session) => {
+                let info = session.core.game_info();
+                (
+                    text(&info.title),
+                    text(&info.code),
+                    text(&info.maker),
+                    info.version,
+                )
+            }
+            Self::Gba(session) => {
+                let info = session.core.game_info();
+                (
+                    text(&info.title),
+                    text(&info.code),
+                    text(&info.maker),
+                    info.version,
+                )
+            }
+        };
+        let size = self.rom_size().max(0) as u64;
+        let crc32 = match self.checksum(ChecksumType::Crc32) {
+            Some(Checksum::Crc32(crc)) => Some(crc),
+            _ => None,
+        };
+        let md5 = match self.checksum(ChecksumType::Md5) {
+            Some(Checksum::Md5(digest)) => Some(digest),
+            _ => None,
+        };
+        let sha1 = match self.checksum(ChecksumType::Sha1) {
+            Some(Checksum::Sha1(digest)) => Some(digest),
+            _ => None,
+        };
+        RomInfo {
+            title,
+            code,
+            maker,
+            version,
+            size,
+            crc32,
+            md5,
+            sha1,
         }
     }
 

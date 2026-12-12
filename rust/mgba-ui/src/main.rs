@@ -407,6 +407,67 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     println!("frames: {frames}");
     audio.report();
 
+    // ROM info: header fields, size and all three digests, deterministic across reads.
+    {
+        let info = core.borrow_mut().rom_info();
+        if info.size == 0 {
+            return Err(format!(
+                "ROM info reports no size for the {rom_size} byte image"
+            ));
+        }
+        let crc32 = info
+            .crc32
+            .ok_or_else(|| "ROM info has no CRC32".to_owned())?;
+        let md5 = info
+            .md5
+            .ok_or_else(|| "ROM info has no MD5 digest".to_owned())?;
+        let sha1 = info
+            .sha1
+            .ok_or_else(|| "ROM info has no SHA1 digest".to_owned())?;
+        if md5.len() != 16 || sha1.len() != 20 {
+            return Err("the ROM info digests have the wrong length".to_owned());
+        }
+        if !title.is_empty() && info.title != title {
+            return Err(format!(
+                "ROM info title {:?} differs from the header title {title:?}",
+                info.title
+            ));
+        }
+        if core.borrow_mut().rom_info() != info {
+            return Err("ROM info changed between two reads of the same cartridge".to_owned());
+        }
+        println!(
+            "ROM info: title {:?}, code {:?}, maker {:?}, version {}, {rom_size} bytes, \
+             crc32 {crc32:08x}, md5+sha1 present",
+            info.title, info.code, info.maker, info.version
+        );
+    }
+
+    // Video layers and audio channels: the core lists them and accepts an off/on toggle.
+    {
+        let mut emulator = core.borrow_mut();
+        let layers = emulator.video_layers();
+        let channels = emulator.audio_channels();
+        if layers.is_empty() || channels.is_empty() {
+            return Err(format!(
+                "the core listed {} video layers and {} audio channels",
+                layers.len(),
+                channels.len()
+            ));
+        }
+        let layer = layers[0].id;
+        let channel = channels[0].id;
+        emulator.enable_video_layer(layer, false);
+        emulator.enable_video_layer(layer, true);
+        emulator.enable_audio_channel(channel, false);
+        emulator.enable_audio_channel(channel, true);
+        println!(
+            "layers: {} video layer(s), {} audio channel(s), off/on toggles accepted",
+            layers.len(),
+            channels.len()
+        );
+    }
+
     debugger_check(rom, args)?;
     // Serial peripherals: Dolphin over a local mock TCP server, the Game Boy Player host and
     // the printer's PNG consumer. These use synthetic machines, so they run for either platform.
@@ -490,6 +551,16 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             controller_bindings: vec![(0, 0), (1, 1)],
             fast_forward_speed: 8,
             fast_forward_mute: false,
+            bilinear: true,
+            hide_menu: true,
+            interframe_blend: true,
+            pause_on_focus_loss: true,
+            last_state_slot: 6,
+            recent_roms: vec!["C:/games/one.gba".to_owned(), "C:/games/two.gb".to_owned()],
+            video_layers_gba: vec![0, 2],
+            video_layers_gb: vec![1],
+            audio_channels_gba: vec![3],
+            audio_channels_gb: vec![0],
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);
@@ -499,6 +570,51 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
         println!("settings: write/read ok ({size} bytes, {})", path.display());
         let _ = std::fs::remove_file(&path);
+    }
+
+    // Recent ROMs: the MRU keeps ten newest-first, moves a repeat to the front and persists.
+    {
+        let mut recent = settings::Settings::default();
+        for index in 0..12 {
+            recent.remember_rom(&format!("C:/roms/game{index}.gba"));
+        }
+        recent.remember_rom("C:/roms/game5.gba");
+        if recent.recent_roms.len() != settings::MAX_RECENT {
+            return Err(format!(
+                "the recent list holds {} entries instead of {}",
+                recent.recent_roms.len(),
+                settings::MAX_RECENT
+            ));
+        }
+        if recent.recent_roms[0] != "C:/roms/game5.gba" {
+            return Err(format!(
+                "the recent list did not move the repeat to the front: {:?}",
+                recent.recent_roms[0]
+            ));
+        }
+        if recent
+            .recent_roms
+            .iter()
+            .filter(|path| *path == "C:/roms/game5.gba")
+            .count()
+            != 1
+        {
+            return Err("the recent list kept a duplicate".to_owned());
+        }
+        let path = temp_path("ini");
+        recent.save_to(&path)?;
+        let reloaded = settings::Settings::load_from(&path);
+        let _ = std::fs::remove_file(&path);
+        if reloaded.recent_roms != recent.recent_roms {
+            return Err(format!(
+                "the recent list did not round trip: {:?}",
+                reloaded.recent_roms
+            ));
+        }
+        println!(
+            "recent ROMs: {} entries, newest-first, deduplicated, persisted",
+            recent.recent_roms.len()
+        );
     }
 
     // IPS patching: build a one-record patch, apply it to a copy of the ROM and check the byte.
@@ -522,6 +638,21 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             ));
         }
         println!("state: save/load ok ({} bytes)", state.len());
+    }
+
+    // Arbitrary state file (File > Save/Load state file…): bare image, no slot sidecars.
+    {
+        let path = temp_path("state");
+        let mut emulator = core.borrow_mut();
+        let saved = states::save_file(&path, &mut emulator)?;
+        let loaded = states::load_file(&path, &mut emulator)?;
+        let _ = std::fs::remove_file(&path);
+        if saved != loaded {
+            return Err(format!(
+                "the state file changed size on load ({saved} vs {loaded} bytes)"
+            ));
+        }
+        println!("state file: arbitrary path save/load ok ({saved} bytes)");
     }
 
     // Save-state slots: thumbnail PNG pixels, metadata sidecar round trip, browser model and

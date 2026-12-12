@@ -13,7 +13,7 @@ use crate::audio::{self, Output as AudioOutput};
 use crate::cheats::Cheats;
 use crate::debugger::{Debugger, Request as DebugRequest};
 use crate::effects::{self, Effect};
-use crate::emulator::{Emulator, PlatformKind, write_image};
+use crate::emulator::{Emulator, PlatformKind, RomInfo, write_image};
 use crate::gamepad::Gamepad;
 use crate::input::{Input, map_key};
 use crate::link::{LinkSession, player2_keys};
@@ -119,6 +119,61 @@ enum StateAction {
 
 /// Fixed thumbnail box inside a slot card.
 const THUMBNAIL_BOX: egui::Vec2 = egui::vec2(104.0, 72.0);
+
+/// The values `File > ROM info…` shows, captured when the dialog opens.
+struct RomInfoView {
+    info: RomInfo,
+    rom: PathBuf,
+    save: PathBuf,
+}
+
+/// One label/value row in the ROM info grid.
+fn info_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
+    ui.label(label);
+    ui.monospace(value.into());
+    ui.end_row();
+}
+
+/// Lowercase hex for a digest.
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// Averages two 0x00BBGGRR pixels channel by channel, keeping the current pixel's high byte.
+fn blend_pixel(current: u32, previous: u32) -> u32 {
+    let blend =
+        |shift: u32| ((((current >> shift) & 0xFF) + ((previous >> shift) & 0xFF)) / 2) << shift;
+    (current & 0xFF00_0000) | blend(0) | blend(8) | blend(16)
+}
+
+/// Adds or removes `id` from a sorted disabled-id list.
+fn set_disabled(ids: &mut Vec<u32>, id: usize, enabled: bool) {
+    let id = id as u32;
+    if enabled {
+        ids.retain(|&disabled| disabled != id);
+    } else if !ids.contains(&id) {
+        ids.push(id);
+        ids.sort_unstable();
+    }
+}
+
+/// Applies the persisted layer/channel switches to a freshly loaded machine.
+fn apply_core_toggles(settings: &Settings, emulator: &mut Emulator) {
+    let (layers, channels) = match emulator.kind() {
+        PlatformKind::Gb => (&settings.video_layers_gb, &settings.audio_channels_gb),
+        PlatformKind::Gba => (&settings.video_layers_gba, &settings.audio_channels_gba),
+    };
+    for layer in emulator.video_layers() {
+        emulator.enable_video_layer(layer.id, !layers.contains(&(layer.id as u32)));
+    }
+    for channel in emulator.audio_channels() {
+        emulator.enable_audio_channel(channel.id, !channels.contains(&(channel.id as u32)));
+    }
+}
 
 /// Draws a bordered placeholder and returns its response (for hover text).
 fn state_placeholder(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -250,6 +305,20 @@ pub struct App {
     /// The last GBA OpenGL failure (startup, shader link or readback), shown in the menu; on a
     /// startup failure the machine runs software meanwhile.
     gba_gl_error: Option<String>,
+    /// The last raw frame presented, for `View > Interframe blending`.
+    blend_previous: Vec<u32>,
+    /// The open `File > ROM info…` dialog, if any.
+    rom_info: Option<RomInfoView>,
+    /// The last printed Game Boy Printer PNG shown by the preview window.
+    printer_preview: Option<Preview>,
+    /// Whether the Game Boy Printer preview window is open.
+    show_printer: bool,
+    /// Whether the GameShark button is latched from the menu (Ctrl+G holds it too).
+    game_shark: bool,
+    /// The GameShark button state last sent to the cheat device.
+    game_shark_down: bool,
+    /// Whether a rewind key/action is held for continuous rewinding.
+    rewind_held: bool,
     /// Why the GPU presenter could not be created; the selected mode then runs on the CPU.
     gpu_error: Option<String>,
     preview: Option<Preview>,
@@ -353,6 +422,13 @@ impl App {
             gl_context,
             gpu: None,
             gba_gl_error: None,
+            blend_previous: Vec::new(),
+            rom_info: None,
+            printer_preview: None,
+            show_printer: false,
+            game_shark: false,
+            game_shark_down: false,
+            rewind_held: false,
             gpu_error: None,
             preview: None,
             state_browser: None,
@@ -425,6 +501,10 @@ impl App {
         self.persist_save();
         self.save_path = None;
         self.last_save = None;
+        apply_core_toggles(&self.settings, &mut emulator);
+        if let Some(path) = rom_path.as_deref() {
+            self.record_recent(path);
+        }
         let (width, height) = emulator.screen_size();
         self.sgb_border = self.settings.sgb_border && emulator.supports_sgb_border();
         if self.sgb_border {
@@ -436,14 +516,22 @@ impl App {
         self.rewind = Rewind::new(self.settings.rewind_frames as usize);
         self.rewind.reset(&mut emulator, 0);
         self.audio_frames = 0;
+        self.blend_previous.clear();
+        self.rewind_held = false;
+        self.game_shark = false;
+        self.game_shark_down = false;
+        self.rom_info = None;
+        self.printer_preview = None;
         self.emulator = Some(Rc::new(RefCell::new(emulator)));
         self.script = None;
         self.script_errors.borrow_mut().clear();
         self.image_size = (width, height);
         self.texture = None;
         self.frame_buffer.clear();
+        self.blend_previous.clear();
         self.preview = None;
         self.state_browser = None;
+        self.show_printer = false;
         self.osd.clear();
         self.osd_error = None;
         self.gba_gl_error = None;
@@ -474,8 +562,7 @@ impl App {
             Ok(mut output) => {
                 output.set_volume(self.settings.volume);
                 output.set_muted(
-                    self.settings.mute
-                        || (self.turbo_active && self.settings.fast_forward_mute),
+                    self.settings.mute || (self.turbo_active && self.settings.fast_forward_mute),
                 );
                 self.audio = Some(output);
             }
@@ -526,6 +613,347 @@ impl App {
                 self.last_save = Some(bytes);
             }
             Err(error) => self.error = Some(format!("cannot write {}: {error}", path.display())),
+        }
+    }
+
+    /// Moves `path` to the front of the recent list and persists it.
+    fn record_recent(&mut self, path: &Path) {
+        let before = self.settings.recent_roms.clone();
+        self.settings.remember_rom(&path.to_string_lossy());
+        if self.settings.recent_roms != before {
+            self.settings_dirty = true;
+        }
+    }
+
+    /// `File > Recent ROMs > Clear`.
+    fn clear_recent(&mut self) {
+        if self.settings.recent_roms.is_empty() {
+            return;
+        }
+        self.settings.recent_roms.clear();
+        self.settings_dirty = true;
+        self.notify("cleared the recent ROM list");
+    }
+
+    /// `File > Shutdown`: unloads the core, keeping the window and the settings open.
+    fn shutdown(&mut self) {
+        if self.emulator.is_none() {
+            return;
+        }
+        self.stop_link();
+        self.stop_recording();
+        self.persist_save();
+        self.emulator = None;
+        self.cheats = None;
+        self.rom_path = None;
+        self.save_path = None;
+        self.last_save = None;
+        self.audio = None;
+        self.texture = None;
+        self.link_texture = None;
+        self.frame_buffer.clear();
+        self.blend_previous.clear();
+        self.preview = None;
+        self.state_browser = None;
+        self.rom_info = None;
+        self.printer_preview = None;
+        self.show_printer = false;
+        self.rewind = Rewind::new(self.settings.rewind_frames as usize);
+        self.rewind_held = false;
+        self.paused = false;
+        self.turbo_toggle = false;
+        self.turbo_active = false;
+        self.frames_run = 0;
+        self.audio_frames = 0;
+        self.fps = 0.0;
+        self.frame_dirty = true;
+        self.debugger.clear_hit();
+        self.notify("cartridge shut down");
+    }
+
+    /// `File > ROM info…`: snapshots the header, size and digests for the dialog.
+    fn open_rom_info(&mut self) {
+        let Some(rom) = self.rom_path.clone() else {
+            self.error = Some("open a ROM to inspect its header".to_owned());
+            return;
+        };
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("open a ROM to inspect its header".to_owned());
+            return;
+        };
+        let info = emulator.borrow_mut().rom_info();
+        let save = self
+            .save_path
+            .clone()
+            .unwrap_or_else(|| rom.with_extension("sav"));
+        self.rom_info = Some(RomInfoView { info, rom, save });
+    }
+
+    /// `File > Replace ROM…`: swaps the cartridge without closing the window.
+    fn replace_rom_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Game Boy / Game Boy Advance", &["gb", "gbc", "gba"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_rom(&path);
+    }
+
+    /// `File > Save state file…`: writes the state wherever the user picks.
+    fn save_state_file_dialog(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("open a ROM before saving a state".to_owned());
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("mGBA state", &["ss", "savestate", "bin"])
+            .add_filter("All files", &["*"]);
+        if let Some(rom) = self.rom_path.as_ref() {
+            let stem = rom
+                .file_stem()
+                .map_or_else(|| "state".into(), |stem| stem.to_string_lossy());
+            dialog = dialog.set_file_name(format!("{stem}.ss"));
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        match states::save_file(&path, &mut emulator.borrow_mut()) {
+            Ok(bytes) => self.notify(format!(
+                "saved state file: {} ({bytes} bytes)",
+                path.display()
+            )),
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// `File > Load state file…`: reads a state image from an arbitrary path.
+    fn load_state_file_dialog(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("open a ROM before loading a state".to_owned());
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("mGBA state", &["ss", "savestate", "bin"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        match states::load_file(&path, &mut emulator.borrow_mut()) {
+            Ok(bytes) => {
+                self.rewind
+                    .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
+                self.reapply_core_toggles();
+                self.frame_dirty = true;
+                self.notify(format!(
+                    "loaded state file: {} ({bytes} bytes)",
+                    path.display()
+                ));
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// `File > Quick save`: writes the most recently used slot.
+    fn quick_save(&mut self) {
+        let slot = self.settings.last_state_slot;
+        self.save_slot(slot);
+    }
+
+    /// `File > Quick load`: restores the most recently used slot.
+    fn quick_load(&mut self) {
+        let slot = self.settings.last_state_slot;
+        self.load_slot(slot);
+    }
+
+    /// The fast-forward speed as menu/status text (`unlimited` or `8x`).
+    fn fast_forward_label(&self) -> String {
+        if self.settings.fast_forward_speed == 0 {
+            "unlimited".to_owned()
+        } else {
+            format!("{}x", self.settings.fast_forward_speed)
+        }
+    }
+
+    /// `Emulation > Increase/Decrease fast-forward speed`.
+    fn adjust_fast_forward_speed(&mut self, increase: bool) {
+        let current = self.settings.fast_forward_speed;
+        let next = if increase {
+            if current == 0 {
+                current
+            } else {
+                (current + 1).min(64)
+            }
+        } else if current == 0 {
+            64
+        } else {
+            current.saturating_sub(1).max(2)
+        };
+        if next == current {
+            return;
+        }
+        self.settings.fast_forward_speed = next;
+        self.settings_dirty = true;
+        let label = self.fast_forward_label();
+        self.notify(format!("fast-forward speed: {label}"));
+    }
+
+    /// `View > Bilinear filtering`.
+    fn set_bilinear(&mut self, enabled: bool) {
+        if self.settings.bilinear == enabled {
+            return;
+        }
+        self.settings.bilinear = enabled;
+        self.settings_dirty = true;
+        self.frame_dirty = true;
+    }
+
+    /// `View > Interframe blending`.
+    fn set_interframe_blend(&mut self, enabled: bool) {
+        if self.settings.interframe_blend == enabled {
+            return;
+        }
+        self.settings.interframe_blend = enabled;
+        self.settings_dirty = true;
+        if !enabled {
+            self.blend_previous.clear();
+        }
+        self.frame_dirty = true;
+    }
+
+    /// `View > Interface > Pause on focus loss / minimize`.
+    fn set_pause_on_focus_loss(&mut self, enabled: bool) {
+        self.settings.pause_on_focus_loss = enabled;
+        self.settings_dirty = true;
+        self.notify(if enabled {
+            "pausing when the window loses focus or is minimized"
+        } else {
+            "focus/minimize pause disabled"
+        });
+    }
+
+    /// `View > Hide menu bar` (also Ctrl+M and Esc out of fullscreen).
+    fn set_hide_menu(&mut self, hidden: bool) {
+        if self.settings.hide_menu == hidden {
+            return;
+        }
+        self.settings.hide_menu = hidden;
+        self.settings_dirty = true;
+        if hidden {
+            self.notify("menu hidden (Ctrl+M shows it)");
+        }
+    }
+
+    /// Records a disabled/enabled video layer for the loaded platform and applies it live.
+    fn set_video_layer(&mut self, id: usize, enabled: bool) {
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        let disabled = match emulator.borrow().kind() {
+            PlatformKind::Gb => &mut self.settings.video_layers_gb,
+            PlatformKind::Gba => &mut self.settings.video_layers_gba,
+        };
+        set_disabled(disabled, id, enabled);
+        self.settings_dirty = true;
+        emulator.borrow_mut().enable_video_layer(id, enabled);
+        self.frame_dirty = true;
+    }
+
+    /// Records a disabled/enabled audio channel for the loaded platform and applies it live.
+    fn set_audio_channel(&mut self, id: usize, enabled: bool) {
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        let disabled = match emulator.borrow().kind() {
+            PlatformKind::Gb => &mut self.settings.audio_channels_gb,
+            PlatformKind::Gba => &mut self.settings.audio_channels_gba,
+        };
+        set_disabled(disabled, id, enabled);
+        self.settings_dirty = true;
+        emulator.borrow_mut().enable_audio_channel(id, enabled);
+    }
+
+    /// `Tools > Convert e-Reader card image to raw…`: decodes a photo and saves the raw blocks.
+    fn export_ereader_raw(&mut self) {
+        let Some(image) = rfd::FileDialog::new()
+            .add_filter("e-Reader dotcode", &["png", "bmp"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let raw = match crate::ereader::scan_image(&image) {
+            Ok(raw) => raw,
+            Err(message) => {
+                self.error = Some(format!("cannot scan {}: {message}", image.display()));
+                return;
+            }
+        };
+        let blocks = raw.len() / 104;
+        let stem = image
+            .file_stem()
+            .map_or_else(|| "card".into(), |stem| stem.to_string_lossy());
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Raw e-Reader card", &["bin", "raw"])
+            .add_filter("All files", &["*"])
+            .set_file_name(format!("{stem}.bin"))
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, &raw) {
+            Ok(()) => self.notify(format!(
+                "e-Reader: wrote {blocks} raw block(s), {} bytes, to {}",
+                raw.len(),
+                path.display()
+            )),
+            Err(error) => self.error = Some(format!("cannot write {}: {error}", path.display())),
+        }
+    }
+
+    /// `Tools > Apply patch to running game…`: reloads the cartridge with an IPS/UPS/BPS patch.
+    fn apply_patch_dialog(&mut self) {
+        let Some(rom) = self.rom_path.clone() else {
+            self.error = Some("open a ROM before applying a patch".to_owned());
+            return;
+        };
+        let Some(patch) = rfd::FileDialog::new()
+            .add_filter("IPS/UPS/BPS patch", &["ips", "ups", "bps"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.notify(format!("applying patch {}", patch.display()));
+        self.open_rom_with_patch(&rom, Some(&patch));
+    }
+
+    /// Re-applies the persisted layer/channel switches after a state restore or reset.
+    fn reapply_core_toggles(&mut self) {
+        if let Some(emulator) = self.emulator.as_ref() {
+            apply_core_toggles(&self.settings, &mut emulator.borrow_mut());
+        }
+    }
+
+    /// `Tools > Game Boy Printer preview`: shows the last printed PNG.
+    fn open_printer_preview(&mut self) {
+        let Some(path) = self
+            .emulator
+            .as_ref()
+            .and_then(|emulator| emulator.borrow().printer_status())
+            .and_then(|status| status.last_path)
+        else {
+            self.warn("the Game Boy Printer has not printed anything yet");
+            return;
+        };
+        match Preview::load(&path) {
+            Ok(preview) => {
+                self.printer_preview = Some(preview);
+                self.show_printer = true;
+            }
+            Err(message) => self.error = Some(message),
         }
     }
 
@@ -736,14 +1164,16 @@ impl App {
     }
 
     /// Steps the timeline back one frame, redrawing the restored position.
-    fn rewind_one(&mut self) {
+    ///
+    /// Returns whether a frame was restored; holding the key calls this every update.
+    fn rewind_one(&mut self) -> bool {
         let Some(emulator) = self.emulator.as_ref() else {
             self.warn("open a ROM before rewinding");
-            return;
+            return false;
         };
         if self.script.is_some() {
             self.warn("rewind is unavailable while a Lua script is running");
-            return;
+            return false;
         }
         let emulator = Rc::clone(emulator);
         let position = self.frames_run as u32;
@@ -755,6 +1185,7 @@ impl App {
                 self.frames_run = u64::from(restored.position);
                 self.audio_frames = restored.audio_frames;
                 self.frameskip_counter = 0;
+                self.reapply_core_toggles();
                 self.frame_dirty = true;
                 if let Some(audio) = self.audio.as_mut() {
                     audio.rewind();
@@ -763,8 +1194,12 @@ impl App {
                     "rewound to frame {} ({:016x})",
                     restored.position, restored.hash
                 ));
+                true
             }
-            Err(message) => self.warn(message),
+            Err(message) => {
+                self.warn(message);
+                false
+            }
         }
     }
 
@@ -1262,6 +1697,8 @@ impl App {
         };
         match states::save(&rom, slot, &mut emulator.borrow_mut()) {
             Ok(info) => {
+                self.settings.last_state_slot = slot;
+                self.settings_dirty = true;
                 self.notify(format!(
                     "saved slot {slot}: {} (+ thumbnail)",
                     info.paths.state.display()
@@ -1293,7 +1730,10 @@ impl App {
                 // stay contiguous and the pre-load future cannot be rewound into.
                 self.rewind
                     .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
+                self.reapply_core_toggles();
                 let path = states::SlotPaths::for_rom(&rom, slot).state;
+                self.settings.last_state_slot = slot;
+                self.settings_dirty = true;
                 self.notify(format!("loaded slot {slot}: {}", path.display()));
                 self.frame_dirty = true;
                 self.refresh_state_browser();
@@ -1439,9 +1879,10 @@ impl App {
                 Action::TogglePause => self.set_paused(!self.paused),
                 Action::Pause => self.set_paused(true),
                 Action::Reset => {
-                    if let Some(emulator) = self.emulator.as_ref() {
+                    if let Some(emulator) = self.emulator.clone() {
                         emulator.borrow_mut().reset();
                         self.rewind.reset(&mut emulator.borrow_mut(), 0);
+                        self.reapply_core_toggles();
                         self.audio_frames = 0;
                         self.frames_run = 0;
                         self.frame_dirty = true;
@@ -1469,9 +1910,9 @@ impl App {
                 Action::AudioWait(_) | Action::None => {}
                 Action::Debugger => self.debugger.open = true,
                 Action::Rewind(down) => {
-                    if down {
-                        self.rewind_one();
-                    }
+                    // The update loop steps back once per update while this is held, so a
+                    // press/repeat is not applied twice in the same frame.
+                    self.rewind_held = down;
                 }
                 Action::Emulated { .. } => {}
             }
@@ -1588,6 +2029,23 @@ impl App {
         if !copied {
             return;
         }
+        let pixels = width * height;
+        if self.settings.interframe_blend {
+            if self.blend_previous.len() == pixels {
+                // Qt draws the previous raw frame, then the current one at 50% over it; the
+                // stored frame stays unblended so trails do not accumulate.
+                for index in 0..pixels {
+                    let current = self.frame_buffer[index];
+                    let previous = self.blend_previous[index];
+                    self.blend_previous[index] = current;
+                    self.frame_buffer[index] = blend_pixel(current, previous);
+                }
+            } else {
+                self.blend_previous.clear();
+                self.blend_previous
+                    .extend_from_slice(&self.frame_buffer[..pixels]);
+            }
+        }
         let gl_error = emulator.borrow().take_gl_error();
         if let Some(message) = gl_error
             && self.gba_gl_error.as_deref() != Some(message.as_str())
@@ -1628,11 +2086,15 @@ impl App {
             .collect();
         self.image_size = (width, height);
         let image = egui::ColorImage::new([width, height], pixels);
+        let options = if self.settings.bilinear {
+            egui::TextureOptions::LINEAR
+        } else {
+            egui::TextureOptions::NEAREST
+        };
         match self.texture.as_mut() {
-            Some(texture) => texture.set(image, egui::TextureOptions::NEAREST),
+            Some(texture) => texture.set(image, options),
             None => {
-                self.texture =
-                    Some(ctx.load_texture("framebuffer", image, egui::TextureOptions::NEAREST));
+                self.texture = Some(ctx.load_texture("framebuffer", image, options));
             }
         }
         self.frame_dirty = false;
@@ -1758,11 +2220,7 @@ impl App {
         let image_rect = egui::Rect::from_center_size(rect.center(), size);
         if let Some(gpu) = gpu {
             let time = ui.input(|input| input.time) as f32;
-            gpu.set_uniforms(
-                self.settings.shader,
-                self.settings.shader_intensity,
-                time,
-            );
+            gpu.set_uniforms(self.settings.shader, self.settings.shader_intensity, time);
             ui.painter().add(egui::PaintCallback {
                 rect: image_rect,
                 callback: gpu.callback(),
@@ -1781,6 +2239,9 @@ impl App {
     }
 
     fn menus(&mut self, ui: &mut egui::Ui) {
+        if self.settings.hide_menu {
+            return;
+        }
         let ctx = ui.ctx().clone();
         egui::Panel::top("menubar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -1792,6 +2253,90 @@ impl App {
                     if ui.button("Open ROM with Patch…").clicked() {
                         ui.close();
                         self.open_patch_dialog();
+                    }
+                    ui.menu_button("Recent ROMs", |ui| {
+                        if self.settings.recent_roms.is_empty() {
+                            ui.label("No recent ROMs");
+                        }
+                        let mut open = None;
+                        for path in self.settings.recent_roms.clone() {
+                            let candidate = PathBuf::from(&path);
+                            let label = candidate.file_name().map_or_else(
+                                || path.clone(),
+                                |name| name.to_string_lossy().into_owned(),
+                            );
+                            if ui
+                                .add_enabled(candidate.is_file(), egui::Button::new(label))
+                                .on_hover_text(&path)
+                                .clicked()
+                            {
+                                open = Some(candidate);
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                !self.settings.recent_roms.is_empty(),
+                                egui::Button::new("Clear recent ROMs"),
+                            )
+                            .clicked()
+                        {
+                            self.clear_recent();
+                        }
+                        if let Some(path) = open {
+                            ui.close();
+                            self.open_rom(&path);
+                        }
+                    });
+                    ui.separator();
+                    let loaded = self.emulator.is_some();
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("ROM info…"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.open_rom_info();
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Replace ROM…"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.replace_rom_dialog();
+                    }
+                    ui.separator();
+                    ui.add_enabled_ui(loaded, |ui| {
+                        if ui.button("Save state file…").clicked() {
+                            ui.close();
+                            self.save_state_file_dialog();
+                        }
+                        if ui.button("Load state file…").clicked() {
+                            ui.close();
+                            self.load_state_file_dialog();
+                        }
+                    });
+                    let slot = self.settings.last_state_slot;
+                    if ui
+                        .add_enabled(
+                            loaded,
+                            egui::Button::new(format!("Quick save (slot {slot})")),
+                        )
+                        .on_hover_text("Save the state slot used most recently")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.quick_save();
+                    }
+                    if ui
+                        .add_enabled(
+                            loaded,
+                            egui::Button::new(format!("Quick load (slot {slot})")),
+                        )
+                        .on_hover_text("Load the state slot used most recently")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.quick_load();
                     }
                     ui.separator();
                     if ui.button("Select BIOS…").clicked() {
@@ -1814,6 +2359,14 @@ impl App {
                         ui.small("BIOS: not selected");
                     }
                     ui.separator();
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Shutdown"))
+                        .on_hover_text("Unload the cartridge and stop the core")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.shutdown();
+                    }
                     if ui.button("Quit").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -1833,6 +2386,41 @@ impl App {
                         self.handle_actions(&ctx, vec![Action::Reset]);
                     }
                     ui.separator();
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Increase fast-forward speed"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.adjust_fast_forward_speed(true);
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Decrease fast-forward speed"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.adjust_fast_forward_speed(false);
+                    }
+                    let is_gba = self
+                        .emulator
+                        .as_ref()
+                        .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+                    let mut game_shark = self.game_shark;
+                    if ui
+                        .add_enabled(
+                            loaded && is_gba,
+                            egui::Checkbox::new(&mut game_shark, "GameShark button (hold Ctrl+G)"),
+                        )
+                        .on_disabled_hover_text(
+                            "the GameShark button is a Game Boy Advance feature",
+                        )
+                        .on_hover_text(
+                            "Presses the synthetic GameShark button cheat conditions test",
+                        )
+                        .changed()
+                    {
+                        self.game_shark = game_shark;
+                    }
+                    ui.separator();
                     let mut turbo = self.turbo_toggle;
                     if ui
                         .add_enabled(
@@ -1844,17 +2432,9 @@ impl App {
                         self.turbo_toggle = turbo;
                         self.set_turbo(turbo && loaded && !self.paused);
                     }
-                    let speed_label = if self.settings.fast_forward_speed == 0 {
-                        "Fast-forward speed: unlimited".to_owned()
-                    } else {
-                        format!(
-                            "Fast-forward speed: {}x",
-                            self.settings.fast_forward_speed
-                        )
-                    };
+                    let speed_label = format!("Fast-forward speed: {}", self.fast_forward_label());
                     ui.menu_button(speed_label, |ui| {
-                        for (speed, label) in
-                            [(2u32, "2x"), (4, "4x"), (8, "8x"), (0, "Unlimited")]
+                        for (speed, label) in [(2u32, "2x"), (4, "4x"), (8, "8x"), (0, "Unlimited")]
                         {
                             if ui
                                 .radio(self.settings.fast_forward_speed == speed, label)
@@ -2008,6 +2588,40 @@ impl App {
                         }
                         self.frame_dirty = true;
                     }
+                    let mut bilinear = self.settings.bilinear;
+                    if ui
+                        .checkbox(&mut bilinear, "Bilinear filtering")
+                        .on_hover_text("Linear texture filtering for the framebuffer")
+                        .changed()
+                    {
+                        self.set_bilinear(bilinear);
+                    }
+                    let mut interframe = self.settings.interframe_blend;
+                    if ui
+                        .checkbox(&mut interframe, "Interframe blending")
+                        .on_hover_text("Blend each presented frame with the previous one")
+                        .changed()
+                    {
+                        self.set_interframe_blend(interframe);
+                    }
+                    let mut hidden = self.settings.hide_menu;
+                    if ui
+                        .checkbox(&mut hidden, "Hide menu bar")
+                        .on_hover_text("Ctrl+M shows the menu again; Esc leaves fullscreen")
+                        .changed()
+                    {
+                        self.set_hide_menu(hidden);
+                    }
+                    ui.menu_button("Interface", |ui| {
+                        let mut pause = self.settings.pause_on_focus_loss;
+                        if ui
+                            .checkbox(&mut pause, "Pause on focus loss / minimize")
+                            .changed()
+                        {
+                            self.set_pause_on_focus_loss(pause);
+                        }
+                        ui.small("Pauses when the window is unfocused or minimized.");
+                    });
                     ui.menu_button("Shader", |ui| {
                         let current = self.settings.shader;
                         for effect in Effect::ALL {
@@ -2076,6 +2690,28 @@ impl App {
                         }
                     });
                     ui.separator();
+                    ui.menu_button("Video layers", |ui| {
+                        let Some(emulator) = self.emulator.clone() else {
+                            ui.label("open a ROM to toggle its video layers");
+                            return;
+                        };
+                        let layers = emulator.borrow().video_layers();
+                        let disabled = match emulator.borrow().kind() {
+                            PlatformKind::Gb => self.settings.video_layers_gb.clone(),
+                            PlatformKind::Gba => self.settings.video_layers_gba.clone(),
+                        };
+                        for layer in layers {
+                            let mut enabled = !disabled.contains(&(layer.id as u32));
+                            let label = match layer.detail {
+                                Some(detail) => format!("{} ({detail})", layer.name),
+                                None => layer.name.to_owned(),
+                            };
+                            if ui.checkbox(&mut enabled, label).changed() {
+                                self.set_video_layer(layer.id, enabled);
+                            }
+                        }
+                    });
+                    ui.separator();
                     let active = match self.emulator.as_ref() {
                         Some(emulator) => match emulator.borrow().gl_version() {
                             Some(version) => format!("active: OpenGL ({version})"),
@@ -2086,6 +2722,34 @@ impl App {
                     ui.small(active);
                     if let Some(error) = self.gba_gl_error.as_deref() {
                         ui.small(format!("OpenGL: {error}"));
+                    }
+                });
+                ui.menu_button("Audio", |ui| {
+                    let Some(emulator) = self.emulator.clone() else {
+                        ui.label("open a ROM to toggle its audio channels");
+                        return;
+                    };
+                    let channels = emulator.borrow().audio_channels();
+                    let disabled = match emulator.borrow().kind() {
+                        PlatformKind::Gb => self.settings.audio_channels_gb.clone(),
+                        PlatformKind::Gba => self.settings.audio_channels_gba.clone(),
+                    };
+                    for channel in channels {
+                        let mut enabled = !disabled.contains(&(channel.id as u32));
+                        let label = match channel.detail {
+                            Some(detail) => format!("{} ({detail})", channel.name),
+                            None => channel.name.to_owned(),
+                        };
+                        if ui.checkbox(&mut enabled, label).changed() {
+                            self.set_audio_channel(channel.id, enabled);
+                        }
+                    }
+                    ui.separator();
+                    let mut muted = self.settings.mute;
+                    if ui.checkbox(&mut muted, "Mute").changed() {
+                        self.settings.mute = muted;
+                        self.settings_dirty = true;
+                        self.update_audio_mute();
                     }
                 });
                 ui.menu_button("Tools", |ui| {
@@ -2135,6 +2799,39 @@ impl App {
                     {
                         ui.close();
                         self.scan_ereader();
+                    }
+                    if ui
+                        .add_enabled(
+                            loaded,
+                            egui::Button::new("Convert e-Reader card image to raw…"),
+                        )
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_ereader_raw();
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Apply patch to running game…"))
+                        .on_hover_text("Reloads the open cartridge with an IPS, UPS or BPS patch")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.apply_patch_dialog();
+                    }
+                    let printed = self
+                        .emulator
+                        .as_ref()
+                        .and_then(|emulator| emulator.borrow().printer_status())
+                        .and_then(|status| status.last_path)
+                        .is_some();
+                    if ui
+                        .add_enabled(printed, egui::Button::new("Game Boy Printer preview…"))
+                        .on_disabled_hover_text("attach the printer and print something first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.open_printer_preview();
                     }
                     ui.separator();
                     if ui
@@ -2292,12 +2989,7 @@ impl App {
                 ui.label(format!("{:.1} fps", self.fps));
                 if self.turbo_active {
                     ui.separator();
-                    let label = if self.settings.fast_forward_speed == 0 {
-                        "turbo: unlimited".to_owned()
-                    } else {
-                        format!("turbo: {}x", self.settings.fast_forward_speed)
-                    };
-                    ui.label(label);
+                    ui.label(format!("turbo: {}", self.fast_forward_label()));
                 }
                 ui.separator();
                 ui.label(format!("frames: {}", self.frames_run));
@@ -2936,6 +3628,156 @@ impl App {
         self.show_dolphin = open;
     }
 
+    /// The `File > ROM info…` dialog: header, size, digests and save path.
+    fn rom_info_window(&mut self, ctx: &egui::Context) {
+        if self.rom_info.is_none() {
+            return;
+        }
+        let mut open = true;
+        if let Some(view) = self.rom_info.as_ref() {
+            egui::Window::new("ROM info")
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    egui::Grid::new("rom-info")
+                        .num_columns(2)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            let unknown = |value: &str| {
+                                if value.is_empty() {
+                                    "(unknown)".to_owned()
+                                } else {
+                                    value.to_owned()
+                                }
+                            };
+                            info_row(ui, "Title", unknown(&view.info.title));
+                            info_row(ui, "Code", unknown(&view.info.code));
+                            info_row(ui, "Maker", unknown(&view.info.maker));
+                            info_row(ui, "Version", view.info.version.to_string());
+                            info_row(ui, "Size", format!("{} bytes", view.info.size));
+                            info_row(
+                                ui,
+                                "CRC32",
+                                view.info.crc32.map_or_else(
+                                    || "(unknown)".to_owned(),
+                                    |crc| format!("{crc:08x}"),
+                                ),
+                            );
+                            info_row(
+                                ui,
+                                "MD5",
+                                view.info.md5.as_ref().map_or_else(
+                                    || "(unknown)".to_owned(),
+                                    |digest| hex_digest(digest),
+                                ),
+                            );
+                            info_row(
+                                ui,
+                                "SHA1",
+                                view.info.sha1.as_ref().map_or_else(
+                                    || "(unknown)".to_owned(),
+                                    |digest| hex_digest(digest),
+                                ),
+                            );
+                            info_row(ui, "ROM", view.rom.display().to_string());
+                            info_row(ui, "Save", view.save.display().to_string());
+                        });
+                });
+        }
+        if !open {
+            self.rom_info = None;
+        }
+    }
+
+    /// The `Tools > Game Boy Printer preview…` window: the last printed PNG.
+    ///
+    /// Reloads the image when a newer print lands while the window is open.
+    fn printer_window(&mut self, ctx: &egui::Context) {
+        if !self.show_printer {
+            return;
+        }
+        let last = self
+            .emulator
+            .as_ref()
+            .and_then(|emulator| emulator.borrow().printer_status())
+            .and_then(|status| status.last_path);
+        if let Some(path) = last.as_ref() {
+            let stale = self
+                .printer_preview
+                .as_ref()
+                .is_none_or(|preview| preview.path() != path);
+            if stale {
+                match Preview::load(path) {
+                    Ok(preview) => self.printer_preview = Some(preview),
+                    Err(message) => {
+                        self.error = Some(message);
+                        self.show_printer = false;
+                        self.printer_preview = None;
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(preview) = self.printer_preview.as_mut() else {
+            self.show_printer = false;
+            return;
+        };
+        let mut open = true;
+        let mut save_as = false;
+        egui::Window::new("Game Boy Printer")
+            .open(&mut open)
+            .resizable(true)
+            .show(ctx, |ui| {
+                let (width, height) = preview.size();
+                ui.horizontal(|ui| {
+                    ui.label(format!("{width}x{height}"));
+                    ui.small(preview.path().display().to_string());
+                    if ui.button("Save as…").clicked() {
+                        save_as = true;
+                    }
+                });
+                let texture = preview.texture(ctx).id();
+                let available = ui.available_size();
+                let scale = (available.x / width as f32)
+                    .min(available.y / height as f32)
+                    .clamp(0.25, 8.0);
+                let size = egui::vec2(width as f32 * scale, height as f32 * scale);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().image(
+                    texture,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            });
+        if save_as {
+            let default_name = self.printer_preview.as_ref().and_then(|preview| {
+                preview
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+            let mut dialog = rfd::FileDialog::new().add_filter("PNG image", &["png"]);
+            if let Some(name) = default_name {
+                dialog = dialog.set_file_name(name);
+            }
+            let result = dialog.save_file().and_then(|target| {
+                self.printer_preview
+                    .as_ref()
+                    .map(|preview| preview.save_as(&target))
+            });
+            match result {
+                Some(Ok(())) => self.notify("saved printer image copy"),
+                Some(Err(message)) => self.error = Some(message),
+                None => {}
+            }
+        }
+        if !open {
+            self.show_printer = false;
+            self.printer_preview = None;
+        }
+    }
+
     fn about_window(&mut self, ctx: &egui::Context) {
         if !self.show_about {
             return;
@@ -2953,10 +3795,14 @@ impl App {
                 ui.monospace("X / Z: A / B      A / S: L / R");
                 ui.monospace("Enter / Backspace: Start / Select");
                 ui.monospace("Ctrl+P: pause      Ctrl+R: reset      Tab: hold fast-forward");
-                ui.monospace("Ctrl+Tab: toggle fast-forward (speed in Emulation > Fast-forward speed)");
+                ui.monospace(
+                    "Ctrl+Tab: toggle fast-forward (speed in Emulation > Fast-forward speed)",
+                );
                 ui.monospace("Arrows: d-pad      F1-F9 / Shift+F1-F9: load/save slot");
                 ui.monospace("Emulation > Save/Load state…: slot browser with PNG thumbnails");
-                ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
+                ui.monospace("Ctrl+Z / Ctrl+Backspace / `: hold to rewind continuously");
+                ui.monospace("Ctrl+G: hold the GameShark button");
+                ui.monospace("Ctrl+M: show/hide the menu bar      Esc: leave fullscreen");
                 ui.monospace("F11: debugger window");
                 ui.monospace("F12: screenshot (PNG) with preview and Save as…");
                 ui.monospace("View > Shader: GPU GLSL (None/scanlines/LCD/CRT) or CPU effects");
@@ -3014,6 +3860,52 @@ impl eframe::App for App {
         };
         self.handle_actions(&ctx, actions);
 
+        let typing = ctx.egui_wants_keyboard_input();
+        let (escape, toggle_menu, ctrl_rewind, shark_held, focused, minimized) =
+            ctx.input(|input| {
+                let ctrl = input.modifiers.ctrl || input.modifiers.command;
+                (
+                    input.key_pressed(egui::Key::Escape),
+                    input.key_pressed(egui::Key::M) && ctrl,
+                    !typing
+                        && ctrl
+                        && (input.key_down(egui::Key::Z) || input.key_down(egui::Key::Backspace)),
+                    !typing && input.key_down(egui::Key::G) && ctrl,
+                    input.focused,
+                    input.viewport().minimized.unwrap_or(false),
+                )
+            });
+        if !focused || typing {
+            self.rewind_held = false;
+        }
+        if toggle_menu {
+            let hidden = self.settings.hide_menu;
+            self.set_hide_menu(!hidden);
+        }
+        if escape && self.remap_capture.is_none() && !typing {
+            let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+            if fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            if self.settings.hide_menu {
+                self.set_hide_menu(false);
+            }
+        }
+        if self.settings.pause_on_focus_loss
+            && self.emulator.is_some()
+            && (!focused || minimized)
+            && !self.paused
+        {
+            self.set_paused(true);
+        }
+        let shark_down = self.game_shark || shark_held;
+        if shark_down != self.game_shark_down {
+            if let Some(cheats) = self.cheats.as_mut() {
+                cheats.press_button(shark_down);
+            }
+            self.game_shark_down = shark_down;
+        }
+
         // Tab holds fast-forward; Ctrl+Tab latches it. Remapping and text fields take priority.
         let (turbo_held, turbo_toggled) = if capturing || !ctx.input(|input| input.focused) {
             (false, false)
@@ -3046,7 +3938,22 @@ impl eframe::App for App {
         let running = !self.paused && self.emulator.is_some();
         let turboing = running && (self.turbo_toggle || turbo_held);
         self.set_turbo(turboing);
-        if running {
+        let rewinding = (self.rewind_held || ctrl_rewind)
+            && self.emulator.is_some()
+            && self.frames_run > 0
+            && self.rewind.len() > 1
+            && self.script.is_none()
+            && self.state_browser.is_none()
+            && self.remap_capture.is_none()
+            && !turboing;
+        if rewinding {
+            // Holding the rewind key steps back every update instead of once per press.
+            self.rewind_one();
+            self.last_update = now;
+            self.frame_accumulator = Duration::ZERO;
+            self.update_texture(&ctx);
+            ctx.request_repaint();
+        } else if running {
             let speed = self.settings.fast_forward_speed;
             let mut advanced = 0;
             if turboing && speed == 0 {
@@ -3102,6 +4009,8 @@ impl eframe::App for App {
         self.dolphin_window(&ctx);
         self.debugger_window(&ctx);
         self.preview_window(&ctx);
+        self.printer_window(&ctx);
+        self.rom_info_window(&ctx);
         self.state_window(&ctx);
         self.error_window(&ctx);
         self.about_window(&ctx);

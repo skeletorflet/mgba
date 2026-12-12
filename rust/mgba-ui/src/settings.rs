@@ -20,6 +20,14 @@
 //! bios=C:\bios\gba_bios.bin
 //! keyboard=0:23,1:24,2:2,3:3,4:7,5:6,6:5,7:4,8:18,9:0
 //! controller=0:0,1:1,2:6,3:4,4:14,5:13,6:11,7:12,8:9,9:10
+//! bilinear=0
+//! hideMenu=0
+//! interframeBlend=0
+//! pauseOnFocusLoss=0
+//! lastStateSlot=1
+//! recent=C:\games\one.gba|C:\games\two.gb
+//! videoLayersGba=0,2
+//! audioChannelsGb=3
 //! ```
 //!
 //! The binding lines are `slot:key` pairs for the game input map, stored in the order the
@@ -109,7 +117,30 @@ pub struct Settings {
     pub fast_forward_speed: u32,
     /// Whether audio is muted while fast-forwarding.
     pub fast_forward_mute: bool,
+    /// Whether the framebuffer texture uses bilinear filtering (`View > Bilinear filtering`).
+    pub bilinear: bool,
+    /// Whether the menu bar is hidden (`View > Hide menu bar`, Ctrl+M).
+    pub hide_menu: bool,
+    /// Whether each presented frame is blended with the previous one.
+    pub interframe_blend: bool,
+    /// Whether losing focus or minimizing the window pauses the machine.
+    pub pause_on_focus_loss: bool,
+    /// The state slot the quick save/load actions use.
+    pub last_state_slot: u8,
+    /// Most recently opened cartridges, newest first (`File > Recent`).
+    pub recent_roms: Vec<String>,
+    /// Disabled Game Boy Advance video layer ids.
+    pub video_layers_gba: Vec<u32>,
+    /// Disabled Game Boy video layer ids.
+    pub video_layers_gb: Vec<u32>,
+    /// Disabled Game Boy Advance audio channel ids.
+    pub audio_channels_gba: Vec<u32>,
+    /// Disabled Game Boy audio channel ids.
+    pub audio_channels_gb: Vec<u32>,
 }
+
+/// How many cartridges the recent list keeps (`ConfigController::MRU_LIST_SIZE`).
+pub const MAX_RECENT: usize = 10;
 
 /// Most rewind history the settings accept; 1200 frames is 20 seconds and, for a Game Boy
 /// Advance state, roughly half a gigabyte.
@@ -133,6 +164,16 @@ impl Default for Settings {
             controller_bindings: Vec::new(),
             fast_forward_speed: 0,
             fast_forward_mute: true,
+            bilinear: false,
+            hide_menu: false,
+            interframe_blend: false,
+            pause_on_focus_loss: false,
+            last_state_slot: 1,
+            recent_roms: Vec::new(),
+            video_layers_gba: Vec::new(),
+            video_layers_gb: Vec::new(),
+            audio_channels_gba: Vec::new(),
+            audio_channels_gb: Vec::new(),
         }
     }
 }
@@ -232,6 +273,22 @@ impl Settings {
                     }
                 }
                 "fastForwardMute" => settings.fast_forward_mute = truthy(value),
+                "bilinear" => settings.bilinear = truthy(value),
+                "hideMenu" => settings.hide_menu = truthy(value),
+                "interframeBlend" => settings.interframe_blend = truthy(value),
+                "pauseOnFocusLoss" => settings.pause_on_focus_loss = truthy(value),
+                "lastStateSlot" => {
+                    if let Ok(slot) = value.parse::<u8>() {
+                        settings.last_state_slot = slot.min(9);
+                    }
+                }
+                "recent" => {
+                    settings.recent_roms = parse_paths(value);
+                }
+                "videoLayersGba" => settings.video_layers_gba = parse_ids(value),
+                "videoLayersGb" => settings.video_layers_gb = parse_ids(value),
+                "audioChannelsGba" => settings.audio_channels_gba = parse_ids(value),
+                "audioChannelsGb" => settings.audio_channels_gb = parse_ids(value),
                 _ => {}
             }
         }
@@ -254,14 +311,35 @@ impl Settings {
         text.push_str(&format!("shader={}\n", self.shader.key()));
         text.push_str(&format!("shaderIntensity={}\n", self.shader_intensity));
         text.push_str(&format!("gbaRenderer={}\n", self.gba_renderer.key()));
-        text.push_str(&format!(
-            "fastForwardSpeed={}\n",
-            self.fast_forward_speed
-        ));
+        text.push_str(&format!("fastForwardSpeed={}\n", self.fast_forward_speed));
         text.push_str(&format!(
             "fastForwardMute={}\n",
             u8::from(self.fast_forward_mute)
         ));
+        text.push_str(&format!("bilinear={}\n", u8::from(self.bilinear)));
+        text.push_str(&format!("hideMenu={}\n", u8::from(self.hide_menu)));
+        text.push_str(&format!(
+            "interframeBlend={}\n",
+            u8::from(self.interframe_blend)
+        ));
+        text.push_str(&format!(
+            "pauseOnFocusLoss={}\n",
+            u8::from(self.pause_on_focus_loss)
+        ));
+        text.push_str(&format!("lastStateSlot={}\n", self.last_state_slot));
+        if !self.recent_roms.is_empty() {
+            text.push_str(&format!("recent={}\n", self.recent_roms.join("|")));
+        }
+        for (key, ids) in [
+            ("videoLayersGba", &self.video_layers_gba),
+            ("videoLayersGb", &self.video_layers_gb),
+            ("audioChannelsGba", &self.audio_channels_gba),
+            ("audioChannelsGb", &self.audio_channels_gb),
+        ] {
+            if !ids.is_empty() {
+                text.push_str(&format!("{key}={}\n", format_ids(ids)));
+            }
+        }
         if let Some(bios) = self.bios_path.as_deref() {
             text.push_str(&format!("bios={bios}\n"));
         }
@@ -278,6 +356,19 @@ impl Settings {
             ));
         }
         text
+    }
+
+    /// Records `path` as the newest cartridge in [`Settings::recent_roms`].
+    ///
+    /// Duplicates move to the front and the list is capped at [`MAX_RECENT`].
+    pub fn remember_rom(&mut self, path: &str) {
+        let path = path.trim();
+        if path.is_empty() {
+            return;
+        }
+        self.recent_roms.retain(|recent| recent != path);
+        self.recent_roms.insert(0, path.to_owned());
+        self.recent_roms.truncate(MAX_RECENT);
     }
 
     /// Writes these settings to `path`, creating its directory if needed.
@@ -333,6 +424,33 @@ fn normalise_model(value: &str) -> Option<String> {
     }
 }
 
+/// Parses a `|`-separated list of cartridge paths, dropping empty entries.
+fn parse_paths(value: &str) -> Vec<String> {
+    value
+        .split('|')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .take(MAX_RECENT)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Parses a comma-separated id list, dropping duplicates and malformed entries.
+fn parse_ids(value: &str) -> Vec<u32> {
+    let mut ids: Vec<u32> = value
+        .split(',')
+        .filter_map(|id| id.trim().parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Formats an id list the way [`parse_ids`] reads it.
+fn format_ids(ids: &[u32]) -> String {
+    ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
 /// Parses a `slot:key,slot:key` binding list, dropping malformed pairs.
 fn parse_bindings(value: &str) -> Vec<Binding> {
     value
@@ -375,8 +493,39 @@ mod tests {
             controller_bindings: vec![(0, 0), (1, 1)],
             fast_forward_speed: 8,
             fast_forward_mute: false,
+            bilinear: true,
+            hide_menu: true,
+            interframe_blend: true,
+            pause_on_focus_loss: true,
+            last_state_slot: 7,
+            recent_roms: vec!["C:/games/one.gba".to_owned(), "C:/games/two.gb".to_owned()],
+            video_layers_gba: vec![0, 2],
+            video_layers_gb: vec![1],
+            audio_channels_gba: vec![3],
+            audio_channels_gb: vec![0],
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
+    }
+
+    #[test]
+    fn remembers_recent_roms() {
+        let mut settings = Settings::default();
+        for index in 0..12 {
+            settings.remember_rom(&format!("C:/games/game{index}.gba"));
+        }
+        assert_eq!(settings.recent_roms.len(), MAX_RECENT);
+        assert_eq!(settings.recent_roms[0], "C:/games/game11.gba");
+        settings.remember_rom("C:/games/game5.gba");
+        assert_eq!(settings.recent_roms.len(), MAX_RECENT);
+        assert_eq!(settings.recent_roms[0], "C:/games/game5.gba");
+        assert_eq!(
+            settings
+                .recent_roms
+                .iter()
+                .filter(|p| *p == "C:/games/game5.gba")
+                .count(),
+            1
+        );
     }
 
     #[test]
