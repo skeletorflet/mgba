@@ -1,0 +1,23 @@
+[package]
+name = "gba-gl-renderer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's OpenGL backend and GBA GL video renderer, checked against the software renderer"
+
+[lib]
+name = "gba_gl_renderer"
+
+[dependencies]
+glow = "0.17"
+
+[dev-dependencies]
+gba-software-renderer = { path = "../gba-software-renderer" }
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+winit = "0.30"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
