@@ -6,6 +6,9 @@
 //! site below. A state produced here round-trips through [`self::deserialize_system`].
 
 use arm_core::{ExecutionMode as ArmExecutionMode, PrivilegeMode};
+use gba_cart_hardware::{
+    CARTRIDGE_STATE_SIZE, HARDWARE_STATE_SIZE, MATRIX_STATE_SIZE, SioState, UnlCartType,
+};
 use gba_serialize::{
     CpuState as SerializedCpu, GbaState, RestoreTarget, Savestate, Segment, deserialize, serialize,
 };
@@ -79,7 +82,7 @@ impl GbaState for GbaStateView<'_> {
         }
     }
     fn rom_size(&self) -> u64 {
-        self.system.host().rom.len() as u64
+        self.system.host().rom_size as u64
     }
     fn cpu(&self) -> SerializedCpu {
         let state = &self.system.host().cpu.state;
@@ -122,7 +125,7 @@ impl GbaState for GbaStateView<'_> {
         self.system.host().bios_stall
     }
     fn has_matrix(&self) -> bool {
-        self.system.host().matrix_size != 0
+        self.system.host().matrix.size != 0
     }
 
     fn serialize_memory(&self, state: &mut Savestate) {
@@ -198,11 +201,29 @@ impl GbaState for GbaStateView<'_> {
                 segment[base + 12..base + 16].copy_from_slice(&channel.when.to_le_bytes());
             }
             let hardware = state.segment_mut(Segment::Hardware);
-            hardware[0..4].copy_from_slice(&dma.transfer_register.to_le_bytes());
+            hardware[0x38..0x3C].copy_from_slice(&dma.transfer_register.to_le_bytes());
+            hardware[0x3C..0x40].copy_from_slice(&dma.block_pc.to_le_bytes());
+            let bus = state.segment_mut(Segment::Bus);
             for (index, latch) in dma.latches.iter().enumerate() {
-                hardware[4 + index * 4..8 + index * 4].copy_from_slice(&latch.to_le_bytes());
+                bus[4 + index * 4..8 + index * 4].copy_from_slice(&latch.to_le_bytes());
             }
-            hardware[16..20].copy_from_slice(&dma.block_pc.to_le_bytes());
+            for (index, count) in dma.count.iter().enumerate() {
+                bus[16 + index * 2..18 + index * 2].copy_from_slice(&count.to_le_bytes());
+            }
+        }
+        {
+            let host = self.system.host();
+            state.segment_mut(Segment::Bus)[0..4].copy_from_slice(&host.bus.to_le_bytes());
+            let now = self.system.current_time();
+            let sio = SioState {
+                gbp_inputs_posted: 0,
+                gbp_tx_position: 0,
+                next_event: host
+                    .sio_event_at
+                    .map_or(0, |when| when.wrapping_sub(now)),
+            };
+            host.cart_hw
+                .serialize(state.segment_mut(Segment::Hardware), sio);
         }
 
         // Savedata: type/command/flash state/read bits/addresses/settling.
@@ -265,9 +286,28 @@ impl GbaState for GbaStateView<'_> {
         }
     }
 
-    fn serialize_unl_cart(&self, _state: &mut Savestate) {
-        // The unlicensed cart union is owned by `cart/unlicensed.c`; the board keeps its type
-        // and the multicart flag is reflected in the override path.
+    fn serialize_unl_cart(&self, state: &mut Savestate) {
+        let host = self.system.host();
+        let mut hw = [0u8; HARDWARE_STATE_SIZE];
+        let mut cartridge = [0u8; 0x10];
+        host.cart_unl.serialize(&mut hw, &mut cartridge);
+        match host.cart_unl.typ {
+            UnlCartType::None => {}
+            UnlCartType::Vfame => {
+                state.segment_mut(Segment::Hardware)[0x32..0x34]
+                    .copy_from_slice(&hw[0x32..0x34]);
+                // `GBAUnlCartSerialize` stores the 16-bit flags with `STORE_32`, which on
+                // little-endian targets also zeroes the low half of `sioNextEvent`.
+                state.segment_mut(Segment::Hardware)[0x34..0x36].fill(0);
+                state.segment_mut(Segment::Cartridge)[..10].copy_from_slice(&cartridge[..10]);
+            }
+            UnlCartType::Multicart => {
+                state.segment_mut(Segment::Hardware)[0x32..0x34]
+                    .copy_from_slice(&hw[0x32..0x34]);
+                state.segment_mut(Segment::Hardware)[0x34..0x36].fill(0);
+                state.segment_mut(Segment::Cartridge)[..0x10].copy_from_slice(&cartridge);
+            }
+        }
     }
 
     fn serialize_video(&self, state: &mut Savestate) {
@@ -303,7 +343,17 @@ impl GbaState for GbaStateView<'_> {
         // Filled by `serialize_io` above.
     }
 
-    fn serialize_matrix(&self, _state: &mut Savestate) {}
+    fn serialize_matrix(&self, state: &mut Savestate) {
+        let host = self.system.host();
+        if host.matrix.size == 0 {
+            return;
+        }
+        let mut matrix = [0u8; MATRIX_STATE_SIZE];
+        let mut cartridge = [0u8; CARTRIDGE_STATE_SIZE];
+        host.matrix.serialize(&mut matrix, &mut cartridge);
+        state.segment_mut(Segment::Matrix).copy_from_slice(&matrix);
+        state.segment_mut(Segment::Cartridge)[..0x40].copy_from_slice(&cartridge[..0x40]);
+    }
 }
 
 impl GbaState for GbaSystem {
@@ -415,7 +465,19 @@ impl RestoreTarget for GbaSystem {
             .set_privilege_mode(PrivilegeMode(i32::from(mode)));
     }
 
-    fn deserialize_unl_cart(&mut self, _state: &Savestate) {}
+    fn deserialize_unl_cart(&mut self, state: &Savestate) {
+        let now = self.current_time();
+        let hw = state.segment(Segment::Hardware);
+        let cartridge = state.segment(Segment::Cartridge);
+        let full_size = self.host().rom_file.len();
+        let window = self
+            .host_mut()
+            .cart_unl
+            .deserialize(hw, cartridge, now, full_size);
+        if let Some((offset, size)) = window {
+            self.apply_rom_window(offset, size);
+        }
+    }
 
     fn invalidate_active_region(&mut self) {
         // `memory.activeRegion = -1`; the ported bus selects a region on the next access, and
@@ -559,6 +621,8 @@ impl RestoreTarget for GbaSystem {
         // DMA.
         let dma_segment = state.segment(Segment::Dma);
         let hardware = state.segment(Segment::Hardware);
+        let bus_segment = state.segment(Segment::Bus);
+        host.bus = u32::from_le_bytes(bus_segment[0..4].try_into().expect("in bounds"));
         host.with_dma(|unit, host| {
             *unit = gba_dma::Dma::new();
             let mut dma = gba_dma::DmaSavestate::default();
@@ -583,17 +647,38 @@ impl RestoreTarget for GbaSystem {
                 );
             }
             dma.transfer_register =
-                u32::from_le_bytes(hardware[0..4].try_into().expect("in bounds"));
+                u32::from_le_bytes(hardware[0x38..0x3C].try_into().expect("in bounds"));
             for index in 0..3 {
                 dma.latches[index] = u32::from_le_bytes(
-                    hardware[4 + index * 4..8 + index * 4]
+                    bus_segment[4 + index * 4..8 + index * 4]
                         .try_into()
                         .expect("in bounds"),
                 );
             }
-            dma.block_pc = u32::from_le_bytes(hardware[16..20].try_into().expect("in bounds"));
+            for index in 0..4 {
+                dma.count[index] = u16::from_le_bytes(
+                    bus_segment[16 + index * 2..18 + index * 2]
+                        .try_into()
+                        .expect("in bounds"),
+                );
+            }
+            dma.block_pc = u32::from_le_bytes(hardware[0x3C..0x40].try_into().expect("in bounds"));
             unit.deserialize(host, &dma, state.version_magic());
         });
+        // `GBAHardwareDeserialize` runs at the end of `GBAIODeserialize`.
+        let has_window =
+            host.cart_unl.typ != UnlCartType::Multicart && host.rom.len() >= 0xCA;
+        let gpio_base = if has_window {
+            Some(&mut host.rom[0xC4..0xCA])
+        } else {
+            None
+        };
+        let sio = host.cart_hw.deserialize(hardware, gpio_base);
+        let siocnt = host.io.io()[0x128 >> 1];
+        if siocnt & 0x80 != 0 && (sio.next_event as u32) < 0x20000 {
+            let when = host.current_time().wrapping_add(sio.next_event);
+            host.sio_event_at = Some(when);
+        }
 
         // Savedata.
         let segment = state.segment(Segment::Savedata);
@@ -657,7 +742,21 @@ impl RestoreTarget for GbaSystem {
         // Restored by `deserialize_io`, which owns the segment slot.
     }
 
-    fn deserialize_matrix(&mut self, _state: &Savestate) {}
+    fn deserialize_matrix(&mut self, state: &Savestate) {
+        if self.host().matrix.size == 0 {
+            return;
+        }
+        let matrix = state.segment(Segment::Matrix);
+        let cartridge = state.segment(Segment::Cartridge);
+        let host = self.host_mut();
+        let source = if host.rom_file.is_empty() {
+            None
+        } else {
+            Some(host.rom_file.as_slice())
+        };
+        host.matrix
+            .deserialize(matrix, cartridge, source, &mut host.rom);
+    }
 
     fn interrupt_timing(&mut self) {
         self.host_mut().irq_pending = None;

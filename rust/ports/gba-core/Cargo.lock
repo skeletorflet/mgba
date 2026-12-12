@@ -48,6 +48,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-cart-hardware"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "gba-cheats"
 version = "0.1.0"
 dependencies = [
@@ -63,6 +70,7 @@ dependencies = [
  "cc",
  "core-config",
  "gba-audio",
+ "gba-cart-hardware",
  "gba-cheats",
  "gba-dma",
  "gba-hle-bios",

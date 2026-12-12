@@ -12,6 +12,10 @@ use std::rc::Rc;
 
 use arm_core::{Arm, ExecutionMode, InterruptHandler, LsmDirection, PrivilegeMode};
 use gba_audio::{Audio, AudioEvent, AudioHost, StereoSample};
+use gba_cart_hardware::{
+    Hardware as CartHardware, Host as CartHost, Matrix, UnlCart, UnlCartType, HW_GPIO, HW_RTC,
+    HW_TILT,
+};
 use gba_dma::{Dma, SavedataKind};
 use gba_io::{Io, IoHost, RegisterHost};
 use gba_memory::{
@@ -308,8 +312,14 @@ pub struct SystemHost {
     pub keys_last: u16,
     /// `gba->allowOpposingDirections`.
     pub allow_opposing_directions: bool,
-    /// `gba->memory.hw.devices`.
-    pub hardware_devices: u32,
+    /// `gba->memory.hw`: GPIO pins, RTC and the sensor devices.
+    pub cart_hw: CartHardware,
+    /// `gba->memory.matrix`.
+    pub matrix: Matrix,
+    /// `gba->memory.unl`.
+    pub cart_unl: UnlCart,
+    /// The pristine cartridge file, when it can differ from [`Self::rom`] (`romVf`).
+    pub rom_file: Vec<u8>,
     /// `gba->idleLoop`.
     pub idle_loop: u32,
     /// `gba->idleOptimization`.
@@ -360,10 +370,6 @@ pub struct SystemHost {
     pub debug: bool,
     /// `gba->debugString`.
     pub debug_string: [u8; 0x100],
-    /// `memory.unl.type`; the unlicensed cart detection belongs to `cart/unlicensed.c`.
-    pub unl_type: gba_overrides::UnlCartType,
-    /// `memory.matrix.size`.
-    pub matrix_size: u32,
     /// Waitstate parameters written through the I/O hook, drained into the bus by the system.
     pub pending_waitstates: Option<u16>,
     /// EWRAM waitstate parameters, drained like [`Self::pending_waitstates`].
@@ -425,7 +431,10 @@ impl SystemHost {
             keys_active: 0,
             keys_last: 0x400,
             allow_opposing_directions: true,
-            hardware_devices: 0,
+            cart_hw: CartHardware::new(),
+            matrix: Matrix::default(),
+            cart_unl: UnlCart::default(),
+            rom_file: Vec::new(),
             idle_loop: 0xFFFF_FFFF,
             idle_optimization: gba_overrides::IDLE_LOOP_REMOVE,
             vba_bug_compat: false,
@@ -451,8 +460,6 @@ impl SystemHost {
             active_mask: 0,
             debug: false,
             debug_string: [0; 0x100],
-            unl_type: gba_overrides::UnlCartType::None,
-            matrix_size: 0,
             pending_waitstates: None,
             pending_ewram_waitstates: None,
             early_exit: false,
@@ -872,15 +879,26 @@ impl SystemHost {
         info
     }
 
+    /// The cartridge header base: a bootleg multicart keeps the header at the start of the
+    /// backing file, not at the current bank window (`GBAUnlCartSerialize` in C).
+    fn cartridge_base(&self) -> &[u8] {
+        if self.cart_unl.typ == UnlCartType::Multicart && !self.rom_file.is_empty() {
+            &self.rom_file
+        } else {
+            &self.rom
+        }
+    }
+
     /// The loaded cartridge id (`struct GBACartridge::id`), or zero.
     #[must_use]
     pub fn cartridge_id(&self) -> u32 {
-        if self.rom.len() >= 0xB0 {
+        let cartridge = self.cartridge_base();
+        if cartridge.len() >= 0xB0 {
             u32::from_le_bytes([
-                self.rom[0xAC],
-                self.rom[0xAD],
-                self.rom[0xAE],
-                self.rom[0xAF],
+                cartridge[0xAC],
+                cartridge[0xAD],
+                cartridge[0xAE],
+                cartridge[0xAF],
             ])
         } else {
             0
@@ -891,8 +909,9 @@ impl SystemHost {
     #[must_use]
     pub fn cartridge_title(&self) -> [u8; 12] {
         let mut title = [0; 12];
-        if self.rom.len() >= 0xAC {
-            title.copy_from_slice(&self.rom[0xA0..0xAC]);
+        let cartridge = self.cartridge_base();
+        if cartridge.len() >= 0xAC {
+            title.copy_from_slice(&cartridge[0xA0..0xAC]);
         }
         title
     }
@@ -1055,6 +1074,34 @@ impl GbaSystem {
         self.memory.set_rom_geometry(rom_size, rom_mask);
     }
 
+    /// Installs a ROM window backed by [`SystemHost::rom_file`] (`_multicartSettle` and
+    /// `GBAUnlCartDeserialize`). Returns whether the window was in range.
+    pub(crate) fn apply_rom_window(&mut self, offset: usize, size: usize) -> bool {
+        let host = self.host_mut();
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > host.rom_file.len())
+            || size > host.rom.len()
+        {
+            return false;
+        }
+        if size != 0 {
+            host.rom[..size].copy_from_slice(&host.rom_file[offset..offset + size]);
+        }
+        host.rom_size = size;
+        let rom_size = host.rom_size;
+        self.memory.set_rom_size(rom_size);
+        true
+    }
+
+    /// `_multicartSettle`: copies the selected page into the ROM window.
+    fn dispatch_multicart_settle(&mut self) {
+        let window = self.host_mut().cart_unl.settle();
+        if let Some((offset, size)) = window {
+            self.apply_rom_window(offset, size);
+        }
+    }
+
     /// `GBASetActiveRegion`: re-points the bus's active region and mirrors `memory.activeRegion`
     /// for the BIOS-only I/O checks. [`crate::bus::BusMemory`] also records the region the CPU
     /// fetches from.
@@ -1201,8 +1248,24 @@ impl GbaSystem {
             sio.reset();
         });
 
-        // GB Player detection stays off until the SIO unit detects it.
-        host.hardware_devices &= !(gba_overrides::HW_GB_PLAYER as u32);
+        // GBAMemoryReset tail: cartridge hardware, unlicensed cart and matrix.
+        host.cart_hw.reset();
+        host.cart_hw.devices &= !(gba_overrides::HW_GB_PLAYER as u32);
+        host.cart_unl.reset();
+        host.cart_unl.multi.settle_scheduled = false;
+        host.matrix = Matrix::default();
+        if host.cart_unl.typ == UnlCartType::Multicart {
+            let size = GBA_SIZE_ROM0.min(host.rom_file.len()).min(host.rom.len());
+            if size != 0 {
+                host.rom[..size].copy_from_slice(&host.rom_file[..size]);
+            }
+            host.rom_size = GBA_SIZE_ROM0;
+        }
+
+        // A 32 MiB+ image with the Matrix marker initialises the page map (`GBAReset`).
+        if host.rom_file.len() > GBA_SIZE_ROM0 && host.rom_file.get(0xAC) == Some(&b'M') {
+            host.matrix.reset(Some(&host.rom_file), &mut host.rom);
+        }
 
         // A multiboot image is staged in EWRAM.
         if host.rom.is_empty() && !host.wram.is_empty() {
@@ -1215,6 +1278,8 @@ impl GbaSystem {
         // `GBAMemoryReset` ends with `GBAMemoryClearAGBPrint`, which drops the active region.
         self.memory.clear_agb_print();
         self.memory.host_mut().active_region = -1;
+        let rom_size = self.host().rom_size;
+        self.memory.set_rom_size(rom_size);
     }
 
     fn drain_waitstates(&mut self) {
@@ -1294,6 +1359,7 @@ impl GbaSystem {
             return;
         }
         let mut dma_event = None;
+        let mut multicart_settle = false;
         {
             let host = self.host_mut();
             host.clock.advance(cycles);
@@ -1330,6 +1396,11 @@ impl GbaSystem {
                 host.with_audio(|audio, host| audio.on_sample_event(host, 0));
             }
 
+            // Unlicensed multicart settling (priority 0x71).
+            if host.cart_unl.settle_due(now) {
+                multicart_settle = true;
+            }
+
             // DMA (priority 0x80). The transfer needs the bus itself, so it runs after the
             // host borrow ends; the remaining events keep their order around it.
             if let Some(when) = host.dma_event_at
@@ -1338,6 +1409,9 @@ impl GbaSystem {
                 host.dma_event_at = None;
                 dma_event = Some(now.wrapping_sub(when) as u32);
             }
+        }
+        if multicart_settle {
+            self.dispatch_multicart_settle();
         }
         if let Some(late) = dma_event {
             self.dispatch_dma_event(late);
@@ -1431,24 +1505,29 @@ impl GbaSystem {
         self.host_mut().active_region = -1;
         let host = self.host_mut();
         host.unload_rom();
+        // `GBALoadROM` ends with `GBAHardwareInit`.
+        host.cart_hw.clear();
         host.pristine_size = read;
         host.is_pristine = true;
         host.rom_crc32 = 0;
 
         let mut rom;
+        let mut rom_file = Vec::new();
         let mut rom_size = read;
         let mut pristine_size = read;
         if read > GBA_SIZE_ROM0 {
             let ident = bytes.get(0xAC).copied().unwrap_or(0);
+            rom = bytes[..GBA_SIZE_ROM0].to_vec();
             if ident == b'M' {
                 host.is_pristine = false;
                 rom_size = 0x0100_0000;
-                rom = bytes[..GBA_SIZE_ROM0].to_vec();
             } else {
-                rom = bytes[..GBA_SIZE_ROM0].to_vec();
                 rom_size = GBA_SIZE_ROM0;
             }
             pristine_size = GBA_SIZE_ROM0;
+            // The matrix and bootleg multicart paths read the full cartridge file, not the
+            // 32 MiB window (`gba->romVf`).
+            rom_file = bytes;
         } else if read == 0x0010_0000 {
             host.is_pristine = false;
             rom = vec![0u8; GBA_SIZE_ROM0];
@@ -1458,12 +1537,15 @@ impl GbaSystem {
                 rom[mirror * 0x10_0000..(mirror + 1) * 0x10_0000]
                     .copy_from_slice(&bytes[..0x10_0000]);
             }
+            // 1 MiB images are mirrored in memory but the file stays 1 MiB.
+            rom_file = bytes;
         } else {
-            rom = bytes.clone();
+            rom = bytes;
         }
         if rom.is_empty() {
             return false;
         }
+        host.rom_file = rom_file;
         host.rom = rom;
         host.rom_size = rom_size;
         host.rom_mask = to_pow2(rom_size as u32) - 1;
@@ -1772,24 +1854,39 @@ impl Default for GbaSystem {
 impl SystemHost {
     fn unload_rom(&mut self) {
         self.rom.clear();
+        self.rom_file.clear();
         self.rom_size = 0;
         self.rom_mask = 0;
         self.pristine_size = 0;
         self.is_pristine = false;
         self.rom_crc32 = 0;
-        self.unl_type = gba_overrides::UnlCartType::None;
+        self.cart_unl = UnlCart::default();
+        self.matrix = Matrix::default();
     }
 
     fn detect_unlicensed_cart(&mut self) {
-        // `GBAUnlCartDetect` returns none unless the header carries a known unlicensed marker.
-        // The full detector lives in `cart/unlicensed.c`; the header check is reproduced here so
-        // overrides see the multicart flag.
-        self.unl_type =
-            if self.rom.len() > 0xAC && self.rom[0xAC] == b'M' && self.rom_size > 0x0100_0000 {
-                gba_overrides::UnlCartType::Multicart
-            } else {
-                gba_overrides::UnlCartType::None
-            };
+        if self.rom.is_empty() {
+            return;
+        }
+        // `gba->romVf->size()`: the file length, not the 32 MiB window.
+        let file_size = if self.rom_file.is_empty() {
+            self.pristine_size
+        } else {
+            self.rom_file.len()
+        };
+        let multicart = self
+            .cart_unl
+            .detect(&self.rom, self.rom_size, file_size, self.rom_crc32);
+        if multicart {
+            // `GBAUnlCartDetect` makes the cartridge file the ROM backing store and leaves
+            // `romSize` alone; `GBASavedataInitSRAM` supplies the save medium.
+            self.is_pristine = false;
+            self.init_sram();
+            let size = self.rom_size.min(self.rom.len()).min(self.rom_file.len());
+            if size != 0 {
+                self.rom[..size].copy_from_slice(&self.rom_file[..size]);
+            }
+        }
     }
 }
 
@@ -1970,16 +2067,121 @@ impl MemoryHost for SystemHost {
         self.with_savedata(|savedata, _| savedata.mark_dirty());
     }
 
+    fn has_gpio(&self) -> bool {
+        self.cart_hw.devices & HW_GPIO != 0
+    }
+    fn gpio_write(&mut self, address: u32, value: u16) {
+        let now = self.current_time();
+        let mut host = CartRuntime {
+            vba_bug_compat: self.vba_bug_compat,
+            now,
+            has_rumble: self.rumble.is_some(),
+            last_rumble: &mut self.last_rumble,
+        };
+        let base = if self.cart_unl.typ == UnlCartType::Multicart || self.rom.len() < 0xCA {
+            None
+        } else {
+            Some(&mut self.rom[0xC4..0xCA])
+        };
+        self.cart_hw.gpio_write(address, value, &mut host, base);
+    }
+    fn has_tilt(&self) -> bool {
+        self.cart_hw.devices & HW_TILT != 0
+    }
+    fn tilt_read(&mut self, address: u32) -> u8 {
+        self.cart_hw.tilt_read(address)
+    }
+    fn tilt_write(&mut self, address: u32, value: u8) {
+        let now = self.current_time();
+        let mut host = CartRuntime {
+            vba_bug_compat: self.vba_bug_compat,
+            now,
+            has_rumble: self.rumble.is_some(),
+            last_rumble: &mut self.last_rumble,
+        };
+        self.cart_hw.tilt_write(address, value, &mut host);
+    }
+
     fn matrix_size(&self) -> u32 {
-        self.matrix_size
+        self.matrix.size
     }
-    fn matrix_write(&mut self, _address: u32, _value: u32) {}
-    fn matrix_write16(&mut self, _address: u32, _value: u16) {}
+    fn matrix_write(&mut self, address: u32, value: u32) {
+        let source = if self.rom_file.is_empty() {
+            None
+        } else {
+            Some(self.rom_file.as_slice())
+        };
+        self.matrix.write(address, value, source, &mut self.rom);
+    }
+    fn matrix_write16(&mut self, address: u32, value: u16) {
+        let source = if self.rom_file.is_empty() {
+            None
+        } else {
+            Some(self.rom_file.as_slice())
+        };
+        self.matrix
+            .write16(address, value, source, &mut self.rom);
+    }
     fn unl_type(&self) -> gba_memory::UnlType {
-        memory_unl_type(self.unl_type)
+        memory_unl_type(self.cart_unl.typ)
     }
-    fn unl_write_rom(&mut self, _address: u32, _value: u16) {}
-    fn unl_write_sram(&mut self, _address: u32, _value: u8) {}
+    fn unl_write_rom(&mut self, address: u32, value: u16) {
+        self.cart_unl.write_rom(address, value);
+    }
+    fn unl_write_sram(&mut self, address: u32, value: u8) {
+        if self.save.len() < gba_cart_hardware::GBA_SIZE_SRAM {
+            self.save.resize(gba_cart_hardware::GBA_SIZE_SRAM, 0);
+        }
+        let now = self.current_time();
+        self.cart_unl
+            .write_sram(address & 0xFFFF, value, &mut self.save, now);
+    }
+    fn vfame_pattern(&self, address: u32, bits: u32) -> u32 {
+        gba_cart_hardware::vfame_pattern_value(address, bits)
+    }
+}
+
+/// The cartridge host handed to [`gba_cart_hardware`] while a GPIO register is written.
+struct CartRuntime<'a> {
+    vba_bug_compat: bool,
+    now: i32,
+    has_rumble: bool,
+    last_rumble: &'a mut i32,
+}
+
+impl CartHost for CartRuntime<'_> {
+    fn vba_bug_compat(&self) -> bool {
+        self.vba_bug_compat
+    }
+    fn unix_time(&mut self) -> i64 {
+        unix_now()
+    }
+    fn current_time(&self) -> i32 {
+        self.now
+    }
+    fn has_rumble(&self) -> bool {
+        self.has_rumble
+    }
+    fn set_rumble(&mut self, _enable: bool, now: i32) {
+        let _since_last = now.wrapping_sub(*self.last_rumble);
+        *self.last_rumble = now;
+    }
+    fn gyro_z(&mut self) -> Option<i32> {
+        None
+    }
+    fn tilt(&mut self) -> Option<(i32, i32)> {
+        None
+    }
+    fn luminance(&mut self) -> Option<u8> {
+        None
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn memory_savedata_type(savedata_type: SavedataType) -> MemorySavedataType {
@@ -1995,11 +2197,19 @@ fn memory_savedata_type(savedata_type: SavedataType) -> MemorySavedataType {
     }
 }
 
-fn memory_unl_type(unl_type: gba_overrides::UnlCartType) -> gba_memory::UnlType {
+fn memory_unl_type(unl_type: UnlCartType) -> gba_memory::UnlType {
     match unl_type {
-        gba_overrides::UnlCartType::None => gba_memory::UnlType::None,
-        gba_overrides::UnlCartType::Multicart => gba_memory::UnlType::Multicart,
-        _ => gba_memory::UnlType::None,
+        UnlCartType::None => gba_memory::UnlType::None,
+        UnlCartType::Vfame => gba_memory::UnlType::Vfame,
+        UnlCartType::Multicart => gba_memory::UnlType::Multicart,
+    }
+}
+
+fn overrides_unl_type(unl_type: UnlCartType) -> gba_overrides::UnlCartType {
+    match unl_type {
+        UnlCartType::None => gba_overrides::UnlCartType::None,
+        UnlCartType::Vfame => gba_overrides::UnlCartType::Vfame,
+        UnlCartType::Multicart => gba_overrides::UnlCartType::Multicart,
     }
 }
 
@@ -2515,6 +2725,19 @@ impl SaveHost for SystemHost {
         self.dust_at.unwrap_or(0)
     }
     fn memory_blocks_changed(&mut self) {}
+    fn savedata_synced(&mut self) {
+        // `GBASavedataRTCWrite`: append/refresh the RTC snapshot past the save data.
+        if self.cart_hw.devices & HW_RTC == 0 || !self.save_writeable {
+            return;
+        }
+        let offset = self.save.len() & !0xFF;
+        let buffer = self.cart_hw.rtc.save_buffer();
+        let end = offset + buffer.len();
+        if end > self.save.len() {
+            self.save.resize(end, 0);
+        }
+        self.save[offset..end].copy_from_slice(&buffer);
+    }
 }
 
 impl gba_dma::Gba for SystemHost {
@@ -2612,34 +2835,46 @@ impl gba_dma::Gba for SystemHost {
 
 impl gba_overrides::Gba for SystemHost {
     fn clear_hardware(&mut self) {
-        self.hardware_devices = (self.hardware_devices
-            & gba_overrides::HW_GB_PLAYER_DETECTION as u32)
-            | gba_overrides::HW_NO_OVERRIDE as u32;
+        self.cart_hw.clear();
     }
     fn hardware_devices(&self) -> u32 {
-        self.hardware_devices
+        self.cart_hw.devices
     }
     fn set_hardware_devices(&mut self, devices: u32) {
-        self.hardware_devices = devices;
+        self.cart_hw.devices = devices;
     }
     fn init_rtc(&mut self) {
-        self.hardware_devices |= gba_overrides::HW_RTC as u32;
+        self.cart_hw.init_rtc();
     }
-    fn rtc_read(&mut self) {}
+    fn rtc_read(&mut self) {
+        // `GBASavedataRTCRead`: the 16-byte RTC snapshot sits at `size & ~0xFF`.
+        if !self.save_present {
+            return;
+        }
+        let offset = self.savedata_size() & !0xFF;
+        let Some(buffer) = self
+            .save
+            .get(offset..offset + gba_cart_hardware::RTC_SAVE_BUFFER_SIZE)
+        else {
+            return;
+        };
+        self.cart_hw.rtc.read_save_buffer(buffer);
+    }
     fn init_gyro(&mut self) {
-        self.hardware_devices |= gba_overrides::HW_GYRO as u32;
+        self.cart_hw.init_gyro();
     }
     fn init_rumble(&mut self) {
-        self.hardware_devices |= gba_overrides::HW_RUMBLE as u32;
+        self.cart_hw.init_rumble();
     }
     fn init_light(&mut self) {
-        self.hardware_devices |= gba_overrides::HW_LIGHT_SENSOR as u32;
+        self.cart_hw.init_light();
     }
     fn init_tilt(&mut self) {
-        self.hardware_devices |= gba_overrides::HW_TILT as u32;
+        self.cart_hw.init_tilt();
     }
     fn init_ereader(&mut self) {
-        self.hardware_devices |= gba_overrides::HW_EREADER as u32;
+        // The e-Reader mapper is out of scope; the device flag still reaches the bus.
+        self.cart_hw.devices |= gba_overrides::HW_EREADER as u32;
     }
     fn force_savedata(&mut self, save_type: gba_overrides::SaveType) {
         let savedata_type = match save_type {
@@ -2670,7 +2905,7 @@ impl gba_overrides::Gba for SystemHost {
         self.rom_crc32
     }
     fn unl_cart_type(&self) -> gba_overrides::UnlCartType {
-        self.unl_type
+        overrides_unl_type(self.cart_unl.typ)
     }
     fn rom(&self) -> Option<&[u8]> {
         if self.rom.is_empty() {

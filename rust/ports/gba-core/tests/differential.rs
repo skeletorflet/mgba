@@ -391,7 +391,7 @@ fn config_and_options_match_c() {
         rust.load_config(&force);
         rust.reset();
         assert_ne!(gcor_hardware_devices(core.ptr()) & 0x40, 0);
-        assert_ne!(rust.system().unwrap().host().hardware_devices & 0x40, 0);
+        assert_ne!(rust.system().unwrap().host().cart_hw.devices & 0x40, 0);
         assert!(!gcor_vba_bug_compat(core.ptr()));
         assert!(!rust.system().unwrap().host().vba_bug_compat);
     }
@@ -1072,7 +1072,7 @@ fn override_application_matches_c() {
         );
         assert_eq!(
             gcor_hardware_devices(core.ptr()),
-            rust.system().unwrap().host().hardware_devices
+            rust.system().unwrap().host().cart_hw.devices
         );
         assert!(gcor_vba_bug_compat(core.ptr()));
         assert!(rust.system().unwrap().host().vba_bug_compat);

@@ -732,6 +732,11 @@ impl<H: MemoryHost> Memory<H> {
         self.rom_mask = rom_mask;
     }
 
+    /// `GBAMemory::romSize` alone (the multicart bank switch changes the window length).
+    pub fn set_rom_size(&mut self, rom_size: usize) {
+        self.rom_size = rom_size;
+    }
+
     /// `memory.agbPrintProtect`.
     #[must_use]
     pub fn agb_print_protect(&self) -> u16 {

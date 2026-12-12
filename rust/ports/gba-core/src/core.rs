@@ -1237,7 +1237,7 @@ impl GbaCore {
 
         if !force_gbp {
             let host = self.board_mut().host_mut();
-            host.hardware_devices &= !(gba_overrides::HW_GB_PLAYER_DETECTION as u32);
+            host.cart_hw.devices &= !(gba_overrides::HW_GB_PLAYER_DETECTION as u32);
         }
 
         if self.has_override {
@@ -1255,7 +1255,7 @@ impl GbaCore {
 
         if force_gbp {
             let host = self.board_mut().host_mut();
-            host.hardware_devices |= gba_overrides::HW_GB_PLAYER_DETECTION as u32;
+            host.cart_hw.devices |= gba_overrides::HW_GB_PLAYER_DETECTION as u32;
         }
         if !vba_bug_compat {
             self.board_mut().host_mut().vba_bug_compat = false;

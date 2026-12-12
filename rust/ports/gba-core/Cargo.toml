@@ -14,6 +14,7 @@ arm-core = { path = "../arm-core" }
 arm-decoder = { path = "../arm-decoder" }
 core-config = { path = "../core-config" }
 gba-audio = { path = "../gba-audio" }
+gba-cart-hardware = { path = "../gba-cart-hardware" }
 gba-cheats = { path = "../gba-cheats" }
 gba-hle-bios = { path = "../gba-hle-bios" }
 gba-dma = { path = "../gba-dma" }
