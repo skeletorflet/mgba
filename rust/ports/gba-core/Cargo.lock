@@ -27,6 +27,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheats"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "core-config"
 version = "0.1.0"
 dependencies = [
@@ -39,6 +46,14 @@ name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "gb-peripherals"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cheats",
+]
 
 [[package]]
 name = "gba-audio"
@@ -84,6 +99,7 @@ dependencies = [
  "gba-timer",
  "gba-video",
  "mgba-util",
+ "sio-drivers",
 ]
 
 [[package]]
@@ -175,3 +191,20 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "sio-drivers"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "gb-peripherals",
+ "gba-sio",
+ "sync",
+]
+
+[[package]]
+name = "sync"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]

@@ -5,6 +5,7 @@
 //! callback list, the cached memory-block table, the override and the cheat device.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use core_config::CoreConfig;
 use gba_audio::StereoSample;
@@ -1452,6 +1453,43 @@ impl GbaCore {
     /// Attaches the SIO driver state object used by the extra-state path.
     pub fn set_sio_driver_state(&mut self, driver: Option<Box<dyn ExtraState>>) {
         self.sio_driver_state = driver;
+    }
+
+    /// Installs a GBA lockstep peer on the machine's serial unit.
+    pub fn attach_lockstep(
+        &mut self,
+        coordinator: &Arc<Mutex<sio_drivers::GbaLockstepCoordinator>>,
+        requested_id: Option<i32>,
+    ) -> bool {
+        self.system
+            .as_mut()
+            .is_some_and(|system| system.attach_lockstep(coordinator, requested_id))
+    }
+
+    /// Removes the lockstep driver installed by [`Self::attach_lockstep`].
+    pub fn detach_lockstep(&mut self) {
+        if let Some(system) = self.system.as_mut() {
+            system.detach_lockstep();
+        }
+    }
+
+    /// Whether the lockstep coordinator is sleeping this machine.
+    #[must_use]
+    pub fn link_asleep(&self) -> bool {
+        self.system.as_ref().is_some_and(GbaSystem::link_asleep)
+    }
+
+    /// The next serial driver event deadline.
+    #[must_use]
+    pub fn link_next_event(&self) -> Option<i32> {
+        self.system.as_ref().and_then(GbaSystem::link_next_event)
+    }
+
+    /// Runs the serial driver's timing event.
+    pub fn run_link_event(&mut self, cycles_late: u32) {
+        if let Some(system) = self.system.as_mut() {
+            system.run_link_event(cycles_late);
+        }
     }
 
     /// `GBACartEReaderQueueCard`: hand a raw e-Reader card image to the next scan.

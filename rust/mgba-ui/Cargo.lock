@@ -871,6 +871,7 @@ dependencies = [
  "gb-overrides",
  "gb-peripherals",
  "gb-video",
+ "sio-drivers",
  "sm83",
 ]
 
@@ -941,6 +942,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-cart-hardware"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "gba-cheats"
 version = "0.1.0"
 dependencies = [
@@ -956,8 +964,10 @@ dependencies = [
  "cc",
  "core-config",
  "gba-audio",
+ "gba-cart-hardware",
  "gba-cheats",
  "gba-dma",
+ "gba-ereader",
  "gba-hle-bios",
  "gba-io",
  "gba-memory",
@@ -968,10 +978,18 @@ dependencies = [
  "gba-timer",
  "gba-video",
  "mgba-util",
+ "sio-drivers",
 ]
 
 [[package]]
 name = "gba-dma"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-ereader"
 version = "0.1.0"
 dependencies = [
  "cc",
@@ -1540,6 +1558,7 @@ dependencies = [
  "png",
  "rfd",
  "scripting",
+ "sio-drivers",
  "sm83-decoder",
 ]
 
@@ -2499,6 +2518,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "sio-drivers"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "gb-peripherals",
+ "gba-sio",
+ "sync",
+]
+
+[[package]]
 name = "skrifa"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2578,6 +2607,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sync"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

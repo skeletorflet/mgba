@@ -19,20 +19,24 @@
 //! [`gb_printer::Printer`] additionally implement the driver traits of their units, so they can
 //! be installed with `gba_sio::Sio::set_driver` / `gb_peripherals::sio::Sio::set_driver`.
 //!
-//! ### Remaining host wiring
+//! ### Host wiring
 //!
-//! The driver-side event nodes are owned by the drivers here, not by `gba_sio::Sio` /
-//! `gb_peripherals::sio::Sio`. A board that wants a live link session must (a) implement the
-//! host traits in this crate over its scheduler and I/O page, (b) call
-//! [`gba_lockstep::LockstepDriver::run_event`] / [`gb_lockstep::LockstepNode::run_event`] when
-//! the host's driver deadline fires, and (c) pass peer callbacks through the host. The unit
-//! crates expose the same driver callbacks either way, so the register semantics do not change.
+//! [`link::GbaLinkHost`] and [`link::GbLinkHost`] implement the lockstep host traits over a
+//! shared block that a board mirrors around every serial-unit call. `gba-core` and `gb-machine`
+//! do that mirroring, schedule the driver event next to the transfer-complete event and expose
+//! `attach_lockstep`/`run_link_event`/`detach_lockstep`. [`link::GbLinkSync`] supplies the
+//! single-threaded `mLockstep` sleep/wake callbacks the GB driver expects.
+//!
+//! The Dolphin, Game Boy Player and printer drivers still need their platform side: a real
+//! socket implementation for Dolphin, the GBP key/rumble/input plumbing and a printer backend
+//! that consumes the decoded packets. Their `Host`/callback traits are the seams for that work.
 
 pub mod gba_dolphin;
 pub mod gba_gbp;
 pub mod gba_lockstep;
 pub mod gb_lockstep;
 pub mod gb_printer;
+pub mod link;
 
 pub use gba_lockstep::{
     Coordinator as GbaLockstepCoordinator, Event as GbaLockstepEvent, EventType as GbaLockstepEventType,

@@ -1421,6 +1421,47 @@ impl GbCore {
         }
     }
 
+    /// Installs a GB lockstep node on the machine's serial unit.
+    pub fn attach_lockstep(
+        &mut self,
+        lockstep: &gb_machine::GbLockstep,
+        sync: gb_machine::GbLinkSync,
+    ) -> bool {
+        self.machine
+            .as_mut()
+            .is_some_and(|machine| machine.system_mut().attach_lockstep(lockstep, sync))
+    }
+
+    /// Removes the lockstep node installed by [`Self::attach_lockstep`].
+    pub fn detach_lockstep(&mut self) {
+        if let Some(machine) = self.machine.as_mut() {
+            machine.system_mut().detach_lockstep();
+        }
+    }
+
+    /// Whether the lockstep callbacks are sleeping this machine.
+    #[must_use]
+    pub fn link_asleep(&self) -> bool {
+        self.machine
+            .as_ref()
+            .is_some_and(|machine| machine.system.borrow().link_asleep())
+    }
+
+    /// The serial driver's next event deadline.
+    #[must_use]
+    pub fn link_next_event(&self) -> Option<i32> {
+        self.machine
+            .as_ref()
+            .and_then(|machine| machine.system.borrow().link_next_event())
+    }
+
+    /// Runs the serial driver's timing event.
+    pub fn run_link_event(&mut self, cycles_late: u32) {
+        if let Some(machine) = self.machine.as_mut() {
+            machine.system_mut().run_link_event(cycles_late);
+        }
+    }
+
     /// `_GBCoreRunLoop`.
     pub fn run_loop(&mut self) {
         if let Some(machine) = self.machine.as_mut() {

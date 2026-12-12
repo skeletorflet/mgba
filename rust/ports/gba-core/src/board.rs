@@ -9,12 +9,13 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use arm_core::{Arm, ExecutionMode, InterruptHandler, LsmDirection, PrivilegeMode};
 use gba_audio::{Audio, AudioEvent, AudioHost, StereoSample};
 use gba_cart_hardware::{
-    Hardware as CartHardware, Host as CartHost, Matrix, UnlCart, UnlCartType, HW_GPIO, HW_RTC,
-    HW_TILT,
+    HW_GPIO, HW_RTC, HW_TILT, Hardware as CartHardware, Host as CartHost, Matrix, UnlCart,
+    UnlCartType,
 };
 use gba_dma::{Dma, SavedataKind};
 use gba_ereader::{Ereader, HW_EREADER};
@@ -23,9 +24,10 @@ use gba_memory::{
     AccessSource as MemoryAccessSource, Memory, MemoryHost, SavedataType as MemorySavedataType,
 };
 use gba_savedata::{SaveData, SaveHost, SavedataType};
-use gba_sio::{Sio, SioHost, SioRegister};
+use gba_sio::{Sio, SioHost, SioMode, SioRegister};
 use gba_timer::{TimerHost, TimerRegister, Timers};
 use gba_video::{Video, VideoHost};
+use sio_drivers::link::{GBA_IO_WORDS, GbaLinkHost, GbaLinkSnapshot};
 
 use crate::renderer::{SoftwareRenderer, VideoMemoryUpdates};
 use crate::util::{crc32, popcount32, to_pow2};
@@ -73,8 +75,6 @@ const GBA_REG_IF: usize = 0x202 >> 1;
 const GBA_REG_IME: usize = 0x208 >> 1;
 const GBA_REG_POSTFLG: usize = 0x300 >> 1;
 const GBA_REG_SOUNDCNT_X: usize = 0x084 >> 1;
-const GBA_REG_RCNT: usize = 0x134 >> 1;
-const GBA_REG_SIOCNT: usize = 0x128 >> 1;
 
 const GBA_BASE_ROM0: u32 = 0x0800_0000;
 const GBA_BASE_EWRAM: u32 = 0x0200_0000;
@@ -347,6 +347,10 @@ pub struct SystemHost {
     pub dma_event_at: Option<i32>,
     /// Pending SIO event deadline (`sio.completeEvent.when`).
     pub sio_event_at: Option<i32>,
+    /// Pending SIO driver event deadline (`driver->event.when`).
+    pub sio_driver_event_at: Option<i32>,
+    /// The installed serial driver's machine-side host, when it is a lockstep peer.
+    pub sio_link: Option<GbaLinkHost>,
     /// `gba->bus`.
     pub bus: u32,
     /// `gba->dmaPC`.
@@ -451,6 +455,8 @@ impl SystemHost {
             irq_pending: None,
             dma_event_at: None,
             sio_event_at: None,
+            sio_driver_event_at: None,
+            sio_link: None,
             bus: 0,
             dma_pc: 0,
             performing_dma: 0,
@@ -606,7 +612,37 @@ impl SystemHost {
 
     pub(crate) fn with_sio<R>(&mut self, f: impl FnOnce(&mut Sio, &mut Self) -> R) -> R {
         let mut sio = self.take_sio();
+        let link = self.sio_link.clone();
+        if let Some(link) = &link {
+            let mut io = [0u16; GBA_IO_WORDS];
+            let source = self.io.io();
+            let len = source.len().min(GBA_IO_WORDS);
+            io[..len].copy_from_slice(&source[..len]);
+            link.push(GbaLinkSnapshot {
+                time: self.current_time(),
+                mode: sio.mode().unwrap_or(SioMode::Normal8),
+                siocnt: sio.siocnt(),
+                rcnt: sio.rcnt(),
+                io,
+                driver_event_at: self.sio_driver_event_at,
+                complete_event_at: self.sio_event_at,
+            });
+        }
         let result = f(&mut sio, self);
+        if let Some(link) = &link {
+            let effects = link.pull();
+            if effects.siocnt_changed {
+                sio.set_siocnt(effects.siocnt);
+            }
+            if effects.rcnt_changed {
+                sio.set_rcnt(effects.rcnt);
+            }
+            self.sio_event_at = effects.complete_event_at;
+            self.sio_driver_event_at = effects.driver_event_at;
+            if effects.interrupt {
+                self.early_exit = true;
+            }
+        }
         self.put_sio(sio);
         result
     }
@@ -1025,6 +1061,68 @@ impl GbaSystem {
         self.executor = None;
     }
 
+    /// Installs a GBA lockstep peer on the serial unit.
+    ///
+    /// The board builds the driver's machine-side host from its own SIO page and scheduler, so
+    /// the caller only supplies the shared coordinator and this player's requested id.
+    pub fn attach_lockstep(
+        &mut self,
+        coordinator: &Arc<Mutex<sio_drivers::GbaLockstepCoordinator>>,
+        requested_id: Option<i32>,
+    ) -> bool {
+        if self.host().sio_link.is_some() {
+            return false;
+        }
+        let link = GbaLinkHost::new();
+        link.set_requested_id(requested_id);
+        let mut driver = link.new_driver();
+        if !driver.attach(coordinator) {
+            return false;
+        }
+        let host = self.host_mut();
+        host.sio_link = Some(link);
+        host.with_sio(|sio, _| sio.set_driver(Some(Box::new(driver))));
+        true
+    }
+
+    /// Removes the lockstep driver from the serial unit and the coordinator.
+    pub fn detach_lockstep(&mut self) {
+        if self.host().sio_link.is_none() {
+            return;
+        }
+        let host = self.host_mut();
+        host.sio_driver_event_at = None;
+        host.with_sio(|sio, _| sio.set_driver(None));
+        host.sio_driver_event_at = None;
+        host.sio_event_at = None;
+        host.sio_link = None;
+    }
+
+    /// The installed lockstep host, when the serial unit has one.
+    #[must_use]
+    pub fn link(&self) -> Option<&GbaLinkHost> {
+        self.host().sio_link.as_ref()
+    }
+
+    /// Whether the lockstep coordinator is sleeping this player.
+    #[must_use]
+    pub fn link_asleep(&self) -> bool {
+        self.link().is_some_and(GbaLinkHost::asleep)
+    }
+
+    /// The driver event deadline, or `None` when it is descheduled.
+    #[must_use]
+    pub fn link_next_event(&self) -> Option<i32> {
+        self.host().sio_driver_event_at
+    }
+
+    /// Runs the driver-owned event with the given lateness.
+    pub fn run_link_event(&mut self, cycles_late: u32) {
+        let host = self.host_mut();
+        host.sio_driver_event_at = None;
+        host.with_sio(|sio, _| sio.run_driver_event(cycles_late));
+    }
+
     /// The bus host (`struct GBA` storage).
     #[must_use]
     pub fn host(&self) -> &SystemHost {
@@ -1207,6 +1305,7 @@ impl GbaSystem {
         host.irq_pending = None;
         host.dma_event_at = None;
         host.sio_event_at = None;
+        host.sio_driver_event_at = None;
         host.audio_events = [None; 2];
 
         // GBAMemoryReset.
@@ -1429,8 +1528,19 @@ impl GbaSystem {
         let host = self.host_mut();
         let now = host.current_time();
 
+        // The serial driver's own event (priority 0x80). The lockstep coordinator reschedules
+        // it on every event, so it has to be pumped before the transfer-complete event.
+        if let Some(when) = host.sio_driver_event_at
+            && now.wrapping_sub(when) >= 0
+        {
+            host.sio_driver_event_at = None;
+            let late = now.wrapping_sub(when) as u32;
+            host.with_sio(|sio, _| sio.run_driver_event(late));
+        }
+
         // SIO (priority 0x40).
-        if let Some(when) = host.sio_event_at
+        if !host.early_exit
+            && let Some(when) = host.sio_event_at
             && now.wrapping_sub(when) >= 0
         {
             host.sio_event_at = None;
@@ -1456,6 +1566,9 @@ impl GbaSystem {
                 }
             }
         }
+
+        // `GBAProcessEvents` clears the early-exit latch at the end of the pump.
+        host.early_exit = false;
     }
 
     /// `_dmaEvent`: services the scheduled transfer through the memory bus.
@@ -2165,8 +2278,7 @@ impl MemoryHost for SystemHost {
         } else {
             Some(self.rom_file.as_slice())
         };
-        self.matrix
-            .write16(address, value, source, &mut self.rom);
+        self.matrix.write16(address, value, source, &mut self.rom);
     }
     fn unl_type(&self) -> gba_memory::UnlType {
         memory_unl_type(self.cart_unl.typ)
@@ -2436,10 +2548,18 @@ impl IoHost for SystemHost {
         }
     }
     fn sio_read_siocnt(&self) -> u16 {
-        self.io.io()[GBA_REG_SIOCNT]
+        self.units
+            .borrow()
+            .sio
+            .as_ref()
+            .map_or(0, gba_sio::Sio::siocnt)
     }
     fn sio_read_rcnt(&self) -> u16 {
-        self.io.io()[GBA_REG_RCNT]
+        self.units
+            .borrow()
+            .sio
+            .as_ref()
+            .map_or(0, gba_sio::Sio::rcnt)
     }
     fn read_keys(&mut self) {
         // `GBAIORead` only refreshes `gba->keysActive` from the key callback; `gba->keysLast`
@@ -2719,9 +2839,15 @@ impl SioHost for SystemHost {
     }
     fn schedule_transfer(&mut self, cycles: i32) {
         self.sio_event_at = Some(self.current_time().wrapping_add(cycles));
+        if let Some(link) = &self.sio_link {
+            link.set_complete_event(self.sio_event_at);
+        }
     }
     fn deschedule_transfer(&mut self) {
         self.sio_event_at = None;
+        if let Some(link) = &self.sio_link {
+            link.set_complete_event(None);
+        }
     }
     fn raise_irq(&mut self, irq: u8, cycles_late: u32) {
         SystemHost::raise_irq(self, irq, cycles_late);

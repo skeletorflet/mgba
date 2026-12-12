@@ -66,3 +66,7 @@ pub use gb_mbc::MbcType;
 pub use gb_memory::GbModel;
 /// `struct GBTimer`, re-exported for state inspection.
 pub use gb_peripherals::timer::Timer;
+/// `struct GBSIOLockstep`, re-exported for link sessions.
+pub use sio_drivers::gb_lockstep::GbLockstep;
+/// The single-threaded `mLockstep` callbacks used by a GB link session.
+pub use sio_drivers::link::GbLinkSync;

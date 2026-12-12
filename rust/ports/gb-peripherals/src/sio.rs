@@ -74,10 +74,28 @@ pub trait SioDriver {
     }
     /// `driver->deinit`.
     fn deinit(&mut self) {}
+
+    /// Detaches a driver that is registered outside the unit, such as a lockstep node.
+    ///
+    /// `GBSIOSetDriver(NULL)` only runs `deinit`; the C frontend removes lockstep nodes with
+    /// `GBSIOLockstepDetachNode` beforehand. The Rust unit owns the driver object, so this hook
+    /// lets a board perform that removal without exposing the concrete driver type.
+    fn detach(&mut self) {}
     /// `driver->writeSB(driver, value)`.
     fn write_sb(&mut self, host: &mut dyn SioHost, value: u8);
     /// `driver->writeSC(driver, value)`; the return value is ignored by `sio.c`.
     fn write_sc(&mut self, host: &mut dyn SioHost, value: u8) -> u8;
+
+    /// Delay until the driver's own timing event, when it owns one.
+    ///
+    /// `sio.c` never inspects a driver event; a host that lets the driver schedule internal
+    /// work (the lockstep nodes do) uses this hook to find the next deadline.
+    fn next_event(&self) -> Option<i32> {
+        None
+    }
+
+    /// Runs the driver's own timing event (`cycles_late` cycles after its deadline).
+    fn run_event(&mut self, _cycles_late: u32) {}
 
     /// `driver->p->pendingSB = value` performed by a driver inside `writeSC`.
     ///
@@ -155,6 +173,14 @@ impl Sio {
                 driver.deinit();
             }
         }
+    }
+
+    /// Runs the driver's external-detach hook and then installs no driver.
+    pub fn detach_driver(&mut self) {
+        if let Some(driver) = &mut self.driver {
+            driver.detach();
+        }
+        self.set_driver(None);
     }
 
     /// `GBSIOReset`: clears the bit counter and reattaches the current driver.
@@ -255,6 +281,19 @@ impl Sio {
         } else {
             let period = self.period * (2 - host.double_speed() as i32);
             self.schedule_event(host, period);
+        }
+    }
+
+    /// The next deadline of the driver-owned event, if any.
+    #[must_use]
+    pub fn next_driver_event(&self) -> Option<i32> {
+        self.driver.as_ref().and_then(|driver| driver.next_event())
+    }
+
+    /// Runs the driver-owned event when its deadline has passed.
+    pub fn run_driver_event(&mut self, cycles_late: u32) {
+        if let Some(driver) = &mut self.driver {
+            driver.run_event(cycles_late);
         }
     }
 

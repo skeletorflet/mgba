@@ -9,7 +9,7 @@ use gb_mbc::{MbcHost, MbcState, MbcType as MbcMapper};
 use gb_memory::{
     GB_SIZE_IO, GB_SIZE_VRAM_BANK0, MbcType as MemoryMbcType, MemoryAccessSource, MemoryHost,
 };
-use gb_peripherals::sio::{Sio, SioHost};
+use gb_peripherals::sio::SioHost;
 use gb_peripherals::timer::{Timer, TimerHost};
 use gb_video::{GbModel as VideoModel, VideoHost, VideoRenderer};
 
@@ -702,15 +702,11 @@ impl IoHost for GbSystem {
     }
 
     fn sio_write_sb(&mut self, value: u8) {
-        let mut sio = core::mem::replace(&mut self.sio, Sio::new());
-        sio.write_sb(self, value);
-        self.sio = sio;
+        GbSystem::sio_write_sb(self, value);
     }
 
     fn sio_write_sc(&mut self, value: u8) {
-        let mut sio = core::mem::replace(&mut self.sio, Sio::new());
-        sio.write_sc(self, value);
-        self.sio = sio;
+        GbSystem::sio_write_sc(self, value);
     }
 
     fn timer_div_reset(&mut self) {

@@ -971,6 +971,7 @@ impl GbaExecutor {
             host.irq_pending,
             host.dma_event_at,
             host.sio_event_at,
+            host.sio_driver_event_at,
             host.dust_at,
         ]
         .into_iter()
@@ -1130,6 +1131,9 @@ impl gba_core::CpuExecutor for GbaExecutor {
         self.enter(system);
         let mut steps = 0u32;
         loop {
+            if unsafe { (*system).link_asleep() } {
+                break;
+            }
             self.sync_clock(system);
             let next = self.next_event(system);
             if self.cpu.core.state.cycles >= next {

@@ -18,11 +18,13 @@ use gb_memory::{
     GB_REG_IF, GB_SIZE_CART_BANK0, GB_SIZE_HRAM, GB_SIZE_IO, GB_SIZE_OAM, GB_SIZE_VRAM, Memory,
     MemoryAccessSource,
 };
-use gb_peripherals::sio::Sio;
+use gb_peripherals::sio::{GB_REG_SB, GB_REG_SC, Sio};
 use gb_peripherals::timer::{GB_DMG_DIV_PERIOD, Timer};
 use gb_video::{
     DummyRenderer, GB_VIDEO_TOTAL_LENGTH, GbModel as VideoModel, SgbMemory, Video, VideoRenderer,
 };
+use sio_drivers::gb_lockstep::{GbLockstep, Node};
+use sio_drivers::link::{GbLink, GbLinkHost, GbLinkSnapshot, GbLinkSync};
 use sm83::{CpuState, ExecutionState, Flags};
 
 use crate::vfs::{File, SeekWhence, read_at};
@@ -495,6 +497,10 @@ pub struct GbSystem {
     pub audio: Audio,
     /// `gb->sio`.
     pub sio: Sio,
+    /// The installed serial driver's machine-side host, when it is a lockstep node.
+    pub link: Option<GbLink>,
+    /// Pending serial driver event deadline (`node->event.when`).
+    pub link_event_at: Option<i32>,
     /// The renderer handle shared with the video proxy.
     pub renderer: RendererHandle,
 
@@ -661,6 +667,8 @@ impl GbSystem {
             timer: Timer::new(),
             audio: Audio::new(2048, AudioStyle::Dmg),
             sio: Sio::new(),
+            link: None,
+            link_event_at: None,
             renderer,
             io: [0; GB_SIZE_IO],
             ie: 0,
@@ -826,6 +834,71 @@ impl GbSystem {
         self.video.frame_counter
     }
 
+    /// Installs a GB lockstep node on the serial unit.
+    ///
+    /// The board builds the node's machine-side host from its own `SB`/`SC`, scheduler and
+    /// timing state; the caller supplies the shared lockstep and its sleep/wake callbacks.
+    pub fn attach_lockstep(&mut self, lockstep: &GbLockstep, sync: GbLinkSync) -> bool {
+        if self.link.is_some() {
+            return false;
+        }
+        let host = GbLinkHost::new();
+        let mut node = Node::new(host.host_box());
+        lockstep.set_callbacks(Box::new(sync.clone()));
+        if !lockstep.attach(&mut node) {
+            return false;
+        }
+        self.link = Some(GbLink::new(host, node.id_handle(), sync));
+        self.with_sio(|sio, _| sio.set_driver(Some(Box::new(node))));
+        true
+    }
+
+    /// Removes the lockstep node from the serial unit and the shared player table.
+    pub fn detach_lockstep(&mut self) {
+        if self.link.is_none() {
+            return;
+        }
+        self.with_sio(|sio, _| sio.detach_driver());
+        self.link = None;
+        self.link_event_at = None;
+    }
+
+    /// The installed lockstep node, when the serial unit has one.
+    #[must_use]
+    pub const fn link(&self) -> Option<&GbLink> {
+        self.link.as_ref()
+    }
+
+    /// Whether the lockstep callbacks are sleeping this machine.
+    #[must_use]
+    pub fn link_asleep(&self) -> bool {
+        self.link.as_ref().is_some_and(GbLink::asleep)
+    }
+
+    /// The serial driver's next event deadline.
+    #[must_use]
+    pub const fn link_next_event(&self) -> Option<i32> {
+        self.link_event_at
+    }
+
+    /// Runs the serial driver's timing event.
+    pub fn run_link_event(&mut self, cycles_late: u32) {
+        self.link_event_at = None;
+        self.with_sio(|sio, _| sio.run_driver_event(cycles_late));
+    }
+
+    /// `GBSIOWriteSB` through the I/O path.
+    pub fn sio_write_sb(&mut self, value: u8) {
+        self.io[usize::from(GB_REG_SB)] = value;
+        self.with_sio(|sio, host| sio.write_sb(host, value));
+    }
+
+    /// `GBSIOWriteSC` through the I/O path.
+    pub fn sio_write_sc(&mut self, value: u8) {
+        self.io[usize::from(GB_REG_SC)] = value;
+        self.with_sio(|sio, host| sio.write_sc(host, value));
+    }
+
     /// Runs `f` with the bus moved out, syncing shared I/O/IE/IME state around it.
     pub fn with_memory<R>(&mut self, f: impl FnOnce(&mut Memory, &mut Self) -> R) -> R {
         let mut bus = self.memory.take().expect("memory is present");
@@ -956,8 +1029,10 @@ impl GbSystem {
         } else {
             self.with_timer(|timer, host| timer.schedule_update(host, 0));
         }
-        self.sio.deschedule_event();
-        self.sio.reset();
+        self.with_sio(|sio, _| {
+            sio.deschedule_event();
+            sio.reset();
+        });
 
         self.with_memory(|bus, host| bus.set_active_region(host, host.cpu.regs.pc));
 
@@ -1501,7 +1576,7 @@ impl GbSystem {
         self.unmap_bios();
         self.unload_rom();
         self.bios_file = None;
-        self.sio.deinit();
+        self.with_sio(|sio, _| sio.deinit());
         self.video.deinit();
     }
 
@@ -1822,6 +1897,7 @@ impl GbSystem {
         self.timer.deschedule_irq();
         self.sio.master_cycles = 0;
         self.sio.deschedule_event();
+        self.link_event_at = None;
         self.with_memory(|bus, _| {
             bus.master_cycles = 0;
             bus.deschedule_dma();
@@ -1864,6 +1940,9 @@ impl GbSystem {
         next = next.min(self.video.next_event_time(self));
         next = next.min(self.timer.next_event_time(self));
         next = next.min(self.sio.next_event_time(self));
+        if let Some(when) = self.link_event_at {
+            next = next.min(when.wrapping_sub(now));
+        }
         next = next.min(self.memory().next_event_time(self));
         if let Some(when) = self.audio_sample_when {
             next = next.min(when.wrapping_sub(now));
@@ -1894,6 +1973,9 @@ impl GbSystem {
         }
         if self.sio.event_scheduled() {
             next = next.min(self.sio.event_when().wrapping_sub(master));
+        }
+        if let Some(when) = self.link_event_at {
+            next = next.min(when.wrapping_sub(master));
         }
         let memory = self.memory();
         let dma = memory.dma_event();
@@ -1966,6 +2048,9 @@ impl GbSystem {
                 if self.sio.event_scheduled() {
                     consider(self.sio.next_event_time(self), 0x30, EventKind::Sio);
                 }
+                if let Some(when) = self.link_event_at {
+                    consider(when.wrapping_sub(now), 0x80, EventKind::Link);
+                }
                 let memory = self.memory();
                 let dma = memory.dma_event();
                 if dma.scheduled {
@@ -2008,6 +2093,12 @@ impl GbSystem {
                         sio.tick(host, 0);
                     });
                 }
+                EventKind::Link => {
+                    let when = self.link_event_at.unwrap_or(now);
+                    self.link_event_at = None;
+                    let late = now.wrapping_sub(when) as u32;
+                    self.with_sio(|sio, _| sio.run_driver_event(late));
+                }
                 EventKind::Memory => {
                     self.with_memory(|bus, host| {
                         bus.tick(host, 0);
@@ -2047,7 +2138,43 @@ impl GbSystem {
 
     fn with_sio<R>(&mut self, f: impl FnOnce(&mut Sio, &mut Self) -> R) -> R {
         let mut sio = core::mem::replace(&mut self.sio, Sio::new());
+        let link = self.link.as_ref().map(|link| link.host().clone());
+        if let Some(host) = &link {
+            host.push(GbLinkSnapshot {
+                time: self.current_time(),
+                double_speed: self.double_speed as i32,
+                period: sio.period,
+                remaining_bits: sio.remaining_bits,
+                pending_sb: sio.pending_sb,
+                sc: self.io[usize::from(GB_REG_SC)],
+                driver_event_at: self.link_event_at,
+                sio_event_at: sio.event_scheduled().then(|| sio.event_when()),
+            });
+        }
         let result = f(&mut sio, self);
+        if let Some(host) = &link {
+            let effects = host.pull();
+            if let Some(bits) = effects.remaining_bits {
+                sio.remaining_bits = bits;
+            }
+            if let Some(pending) = effects.pending_sb {
+                sio.pending_sb = pending;
+            }
+            if let Some(when) = effects.sio_event_at {
+                match when {
+                    Some(when) => {
+                        let delta = when.wrapping_sub(sio.current_time(self));
+                        sio.deschedule_event();
+                        sio.schedule_event(self, delta);
+                    }
+                    None => sio.deschedule_event(),
+                }
+            }
+            self.link_event_at = effects.driver_event_at;
+            if effects.interrupt {
+                self.interrupt();
+            }
+        }
         self.sio = sio;
         result
     }
@@ -2151,6 +2278,7 @@ enum EventKind {
     Timer,
     Video,
     Sio,
+    Link,
     Memory,
 }
 

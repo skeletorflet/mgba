@@ -15,6 +15,7 @@ use crate::debugger::{Debugger, Request as DebugRequest};
 use crate::emulator::{Emulator, PlatformKind, write_image};
 use crate::gamepad::Gamepad;
 use crate::input::{Input, map_key};
+use crate::link::{LinkSession, player2_keys};
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
 #[cfg(feature = "ffmpeg")]
 use crate::recorder::Recorder;
@@ -80,6 +81,11 @@ pub struct App {
     frameskip_counter: u32,
     rewind: Rewind,
     audio_frames: u64,
+    link: Option<LinkSession>,
+    link_texture: Option<egui::TextureHandle>,
+    link_size: (usize, usize),
+    link_dirty: bool,
+    link_keys: u32,
     #[cfg(feature = "ffmpeg")]
     recorder: Option<Recorder>,
 }
@@ -149,6 +155,11 @@ impl App {
             frameskip_counter: 0,
             rewind,
             audio_frames: 0,
+            link: None,
+            link_texture: None,
+            link_size: (160, 144),
+            link_dirty: false,
+            link_keys: 0,
             #[cfg(feature = "ffmpeg")]
             recorder: None,
         };
@@ -166,6 +177,7 @@ impl App {
 
     fn install(&mut self, mut emulator: Emulator, rom_path: Option<PathBuf>) {
         // Persist the cartridge that is being replaced before its machine is dropped.
+        self.stop_link();
         self.stop_recording();
         self.persist_save();
         self.save_path = None;
@@ -519,6 +531,75 @@ impl App {
         }
     }
 
+    /// `Tools > Link session…`: picks player 2's ROM and attaches both machines.
+    fn start_link(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("load a ROM before starting a link session".to_owned());
+            return;
+        };
+        if self.link.is_some() {
+            self.error = Some("a link session is already running".to_owned());
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Game Boy / Game Boy Advance", &["gb", "gbc", "gba"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let rom = match Emulator::read_rom(&path) {
+            Ok(rom) => rom,
+            Err(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        let bios = match self.settings.bios_path.as_deref().map(Path::new) {
+            Some(path) => Emulator::read_bios(path).ok(),
+            None => None,
+        };
+        let model = self.settings.model.clone();
+        let mut result = Emulator::from_rom_gui(rom.clone(), model.as_deref(), bios.as_deref());
+        if result.is_err() && bios.is_some() {
+            result = Emulator::from_rom_gui(rom, model.as_deref(), None);
+        }
+        let player2 = match result {
+            Ok(player2) => player2,
+            Err(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        let mut player1 = emulator.borrow_mut();
+        match LinkSession::new(&mut player1, player2) {
+            Ok(session) => {
+                let platform = session.platform();
+                self.link = Some(session);
+                self.link_texture = None;
+                self.link_dirty = true;
+                self.notice = format!(
+                    "link session: {} player 1 / player 2 (player 2: U/O A/B, P Start, Y Select, I/J/K/L d-pad)",
+                    platform.label()
+                );
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// `Tools > Stop link session`.
+    fn stop_link(&mut self) {
+        let Some(mut link) = self.link.take() else {
+            return;
+        };
+        if let Some(emulator) = self.emulator.clone() {
+            link.stop(&mut emulator.borrow_mut());
+        }
+        self.link_texture = None;
+        self.link_dirty = false;
+        self.notice = "link session stopped".to_owned();
+    }
+
     fn open_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Game Boy / Game Boy Advance", &["gb", "gbc", "gba"])
@@ -789,7 +870,12 @@ impl App {
         emulator.borrow_mut().set_keys(keys);
         let before = emulator.borrow().frame_counter();
         let hooked = self.debugger.has_run_hooks();
-        let hit = if let Some(script) = self.script.as_ref() {
+        let link_keys = self.link_keys;
+        let hit = if let Some(link) = self.link.as_mut() {
+            link.step(&mut emulator.borrow_mut(), keys, link_keys);
+            self.link_dirty = true;
+            None
+        } else if let Some(script) = self.script.as_ref() {
             script.run_frame();
             None
         } else {
@@ -818,7 +904,7 @@ impl App {
         if emulator.borrow().frame_counter() != before {
             self.frames_run += 1;
             self.audio_frames += samples as u64;
-            if self.rewind.is_enabled() {
+            if self.rewind.is_enabled() && self.link.is_none() {
                 self.rewind.capture(
                     &mut emulator.borrow_mut(),
                     self.frames_run as u32,
@@ -849,6 +935,14 @@ impl App {
     }
 
     fn update_texture(&mut self, ctx: &egui::Context) {
+        if self.link_dirty {
+            self.link_dirty = false;
+            if let Some(link) = self.link.as_ref()
+                && let Some(size) = link.update_texture(ctx, &mut self.link_texture)
+            {
+                self.link_size = size;
+            }
+        }
         let Some(emulator) = self.emulator.as_ref() else {
             self.texture = None;
             return;
@@ -897,7 +991,34 @@ impl App {
     fn view(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
-            let Some(texture) = self.texture.as_ref() else {
+            if self.link.is_some() {
+                let gap = 4.0;
+                let half = ((rect.width() - gap) / 2.0).max(1.0);
+                let left = egui::Rect::from_min_size(rect.min, egui::vec2(half, rect.height()));
+                let right = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + half + gap, rect.min.y),
+                    egui::vec2(half, rect.height()),
+                );
+                self.paint_buffer(ui, left, true);
+                self.paint_buffer(ui, right, false);
+                let painter = ui.painter();
+                painter.text(
+                    left.min + egui::vec2(6.0, 4.0),
+                    egui::Align2::LEFT_TOP,
+                    "Player 1",
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    egui::Color32::WHITE,
+                );
+                painter.text(
+                    right.min + egui::vec2(6.0, 4.0),
+                    egui::Align2::LEFT_TOP,
+                    "Player 2",
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    egui::Color32::WHITE,
+                );
+                return;
+            }
+            if self.texture.is_none() {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -906,27 +1027,51 @@ impl App {
                     egui::Color32::GRAY,
                 );
                 return;
-            };
-            let (width, height) = self.image_size;
-            if width == 0 || height == 0 {
-                return;
             }
-            let available = rect.size();
-            let fit = (available.x / width as f32).min(available.y / height as f32);
-            let scale = if self.integer_scale {
-                fit.floor().max(1.0)
-            } else {
-                fit
-            };
-            let size = egui::vec2(width as f32 * scale, height as f32 * scale);
-            let image_rect = egui::Rect::from_center_size(rect.center(), size);
-            ui.painter().image(
-                texture.id(),
-                image_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
+            self.paint_buffer(ui, rect, true);
         });
+    }
+
+    /// Draws one machine's framebuffer centred inside `rect`.
+    fn paint_buffer(&self, ui: &egui::Ui, rect: egui::Rect, player1: bool) {
+        let (texture, (width, height)) = if player1 {
+            (self.texture.as_ref(), self.image_size)
+        } else {
+            (self.link_texture.as_ref(), self.link_size)
+        };
+        let Some(texture) = texture else {
+            let label = if player1 {
+                "player 1"
+            } else {
+                "player 2 starting…"
+            };
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::TextStyle::Body.resolve(ui.style()),
+                egui::Color32::GRAY,
+            );
+            return;
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        let available = rect.size();
+        let fit = (available.x / width as f32).min(available.y / height as f32);
+        let scale = if self.integer_scale {
+            fit.floor().max(1.0)
+        } else {
+            fit
+        };
+        let size = egui::vec2(width as f32 * scale, height as f32 * scale);
+        let image_rect = egui::Rect::from_center_size(rect.center(), size);
+        ui.painter().image(
+            texture.id(),
+            image_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
     }
 
     fn menus(&mut self, ui: &mut egui::Ui) {
@@ -1163,6 +1308,28 @@ impl App {
                         self.screenshot();
                     }
                     ui.separator();
+                    if ui
+                        .add_enabled(
+                            loaded && self.link.is_none(),
+                            egui::Button::new("Link session…"),
+                        )
+                        .on_disabled_hover_text("load a ROM, then pick player 2's ROM")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.start_link();
+                    }
+                    if ui
+                        .add_enabled(self.link.is_some(), egui::Button::new("Stop link session"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.stop_link();
+                    }
+                    if let Some(link) = self.link.as_ref() {
+                        ui.small(link.status());
+                    }
+                    ui.separator();
                     #[cfg(feature = "ffmpeg")]
                     {
                         let recording = self.recorder.is_some();
@@ -1270,6 +1437,17 @@ impl App {
                 {
                     ui.separator();
                     ui.label("SGB border");
+                }
+                if let Some(link) = self.link.as_ref() {
+                    ui.separator();
+                    ui.colored_label(
+                        if link.connected() {
+                            egui::Color32::LIGHT_GREEN
+                        } else {
+                            egui::Color32::from_rgb(0xE0, 0xA0, 0x30)
+                        },
+                        link.status(),
+                    );
                 }
                 if !self.notice.is_empty() {
                     ui.separator();
@@ -1651,6 +1829,11 @@ impl eframe::App for App {
             Vec::new()
         } else {
             self.input.events(&ctx)
+        };
+        self.link_keys = if capturing || self.link.is_none() {
+            0
+        } else {
+            player2_keys(&ctx)
         };
         self.handle_actions(&ctx, actions);
 

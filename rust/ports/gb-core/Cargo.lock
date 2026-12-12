@@ -78,6 +78,7 @@ dependencies = [
  "gb-overrides",
  "gb-peripherals",
  "gb-video",
+ "sio-drivers",
  "sm83",
 ]
 
@@ -125,6 +126,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-sio"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "mgba-util"
 version = "0.1.0"
 dependencies = [
@@ -145,7 +153,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "sio-drivers"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "gb-peripherals",
+ "gba-sio",
+ "sync",
+]
+
+[[package]]
 name = "sm83"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "sync"
 version = "0.1.0"
 dependencies = [
  "cc",

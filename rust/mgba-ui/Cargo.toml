@@ -47,6 +47,7 @@ patch = { path = "../ports/patch" }
 png = "0.18"
 rfd = "0.17"
 scripting = { path = "../ports/scripting" }
+sio-drivers = { path = "../ports/sio-drivers" }
 sm83-decoder = { path = "../ports/sm83-decoder" }
 
 [lints.clippy]

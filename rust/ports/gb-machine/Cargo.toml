@@ -16,6 +16,7 @@ gb-mbc = { path = "../gb-mbc" }
 gb-memory = { path = "../gb-memory" }
 gb-overrides = { path = "../gb-overrides" }
 gb-peripherals = { path = "../gb-peripherals" }
+sio-drivers = { path = "../sio-drivers" }
 gb-video = { path = "../gb-video" }
 sm83 = { path = "../sm83" }
 

@@ -29,6 +29,7 @@ mod gamepad;
 mod gb;
 mod gba;
 mod input;
+mod link;
 mod lua;
 mod patcher;
 #[cfg(feature = "ffmpeg")]

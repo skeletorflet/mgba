@@ -57,6 +57,11 @@ pub trait Host {
 
     /// `driver->p->p->memory.io[GB_REG_SC]`.
     fn sc(&self) -> u8;
+
+    /// Delay until the node's own event, when one is scheduled.
+    fn next_event_delay(&self) -> Option<i32> {
+        None
+    }
 }
 
 struct Shared {
@@ -68,6 +73,31 @@ struct Shared {
 
 fn lock_shared(shared: &Rc<RefCell<Shared>>) -> RefMut<'_, Shared> {
     shared.borrow_mut()
+}
+
+/// `GBSIOLockstepDetachNode` against the shared player table.
+fn detach_from_shared(shared: &Rc<RefCell<Shared>>, id: &Rc<AtomicI32>) {
+    let mut shared = lock_shared(shared);
+    let attached = shared.lockstep.attached;
+    if attached == 0 {
+        return;
+    }
+    for i in 0..attached as usize {
+        let matches = shared.players[i]
+            .as_ref()
+            .is_some_and(|player| Rc::ptr_eq(player, id));
+        if !matches {
+            continue;
+        }
+        for j in i + 1..attached as usize {
+            shared.players[j - 1] = shared.players[j].take();
+            if let Some(player) = &shared.players[j - 1] {
+                player.store((j - 1) as i32, Ordering::SeqCst);
+            }
+        }
+        shared.lockstep.attached -= 1;
+        break;
+    }
 }
 
 /// `struct GBSIOLockstep`.
@@ -116,27 +146,7 @@ impl GbLockstep {
 
     /// `GBSIOLockstepDetachNode`.
     pub fn detach(&self, node: &Node) {
-        let mut shared = lock_shared(&self.shared);
-        let attached = shared.lockstep.attached;
-        if attached == 0 {
-            return;
-        }
-        for i in 0..attached as usize {
-            let matches = shared.players[i]
-                .as_ref()
-                .is_some_and(|id| Rc::ptr_eq(id, &node.id));
-            if !matches {
-                continue;
-            }
-            for j in i + 1..attached as usize {
-                shared.players[j - 1] = shared.players[j].take();
-                if let Some(id) = &shared.players[j - 1] {
-                    id.store((j - 1) as i32, Ordering::SeqCst);
-                }
-            }
-            shared.lockstep.attached -= 1;
-            break;
-        }
+        detach_from_shared(&self.shared, &node.id);
     }
 
     /// `mLockstep::attached`.
@@ -198,6 +208,12 @@ impl Node {
     #[must_use]
     pub fn id(&self) -> i32 {
         self.id.load(Ordering::SeqCst)
+    }
+
+    /// A shared handle to the player id, which changes when a node claims the master clock.
+    #[must_use]
+    pub fn id_handle(&self) -> Rc<AtomicI32> {
+        Rc::clone(&self.id)
     }
 
     /// `node->nextEvent`.
@@ -379,11 +395,25 @@ impl SioDriver for Node {
         self.host.deschedule_event();
     }
 
+    fn detach(&mut self) {
+        if let Some(shared) = self.shared.clone() {
+            detach_from_shared(&shared, &self.id);
+        }
+    }
+
     fn write_sb(&mut self, _host: &mut dyn SioHost, value: u8) {
         if let Some(shared) = self.shared.clone() {
             let id = self.id.load(Ordering::SeqCst) as usize;
             lock_shared(&shared).pending_sb[id] = value;
         }
+    }
+
+    fn next_event(&self) -> Option<i32> {
+        self.host.next_event_delay()
+    }
+
+    fn run_event(&mut self, cycles_late: u32) {
+        Node::run_event(self, cycles_late);
     }
 
     fn write_sc(&mut self, _host: &mut dyn SioHost, value: u8) -> u8 {

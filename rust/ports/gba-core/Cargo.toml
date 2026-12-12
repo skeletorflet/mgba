@@ -25,6 +25,7 @@ gba-overrides = { path = "../gba-overrides" }
 gba-savedata = { path = "../gba-savedata" }
 gba-serialize = { path = "../gba-serialize" }
 gba-sio = { path = "../gba-sio" }
+sio-drivers = { path = "../sio-drivers" }
 gba-timer = { path = "../gba-timer" }
 gba-video = { path = "../gba-video" }
 mgba-util = { path = "../../mgba-util" }
