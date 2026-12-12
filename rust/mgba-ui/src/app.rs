@@ -30,6 +30,10 @@ use crate::states;
 const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
 /// Never run more than this many frames in one UI update (avoids a spiral after a stall).
 const MAX_CATCH_UP: u32 = 4;
+/// Wall-clock budget for an unthrottled fast-forward burst in one UI update.
+const TURBO_BUDGET: Duration = Duration::from_millis(20);
+/// Hard cap on frames per unthrottled burst, so a stalled clock cannot lock the UI.
+const TURBO_MAX_FRAMES: u32 = 2000;
 /// How often an in-memory save medium is compared against its `.sav` file.
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -252,6 +256,10 @@ pub struct App {
     state_browser: Option<StateBrowser>,
     image_size: (usize, usize),
     paused: bool,
+    /// Fast-forward latch toggled with Ctrl+Tab (Tab alone holds it).
+    turbo_toggle: bool,
+    /// Whether the last update ran fast-forward; drives the audio mute transition.
+    turbo_active: bool,
     integer_scale: bool,
     sgb_border: bool,
     error: Option<String>,
@@ -350,6 +358,8 @@ impl App {
             state_browser: None,
             image_size: (width, height),
             paused: false,
+            turbo_toggle: false,
+            turbo_active: false,
             integer_scale: true,
             sgb_border: false,
             error: startup_error,
@@ -463,7 +473,10 @@ impl App {
         match AudioOutput::start(native_rate, request) {
             Ok(mut output) => {
                 output.set_volume(self.settings.volume);
-                output.set_muted(self.settings.mute);
+                output.set_muted(
+                    self.settings.mute
+                        || (self.turbo_active && self.settings.fast_forward_mute),
+                );
                 self.audio = Some(output);
             }
             Err(message) => eprintln!("mgba-ui: audio: {message}; continuing without sound"),
@@ -513,6 +526,23 @@ impl App {
                 self.last_save = Some(bytes);
             }
             Err(error) => self.error = Some(format!("cannot write {}: {error}", path.display())),
+        }
+    }
+
+    /// Enters or leaves fast-forward, muting audio when configured.
+    fn set_turbo(&mut self, active: bool) {
+        if active == self.turbo_active {
+            return;
+        }
+        self.turbo_active = active;
+        self.update_audio_mute();
+    }
+
+    /// Applies the mute switch, including the fast-forward mute rule.
+    fn update_audio_mute(&mut self) {
+        let muted = self.settings.mute || (self.turbo_active && self.settings.fast_forward_mute);
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_muted(muted);
         }
     }
 
@@ -1490,7 +1520,7 @@ impl App {
         if emulator.borrow().frame_counter() != before {
             self.frames_run += 1;
             self.audio_frames += samples as u64;
-            if self.rewind.is_enabled() && self.link.is_none() {
+            if self.rewind.is_enabled() && self.link.is_none() && !self.turbo_active {
                 self.rewind.capture(
                     &mut emulator.borrow_mut(),
                     self.frames_run as u32,
@@ -1803,13 +1833,54 @@ impl App {
                         self.handle_actions(&ctx, vec![Action::Reset]);
                     }
                     ui.separator();
+                    let mut turbo = self.turbo_toggle;
+                    if ui
+                        .add_enabled(
+                            loaded,
+                            egui::Checkbox::new(&mut turbo, "Fast-forward (Ctrl+Tab)"),
+                        )
+                        .changed()
+                    {
+                        self.turbo_toggle = turbo;
+                        self.set_turbo(turbo && loaded && !self.paused);
+                    }
+                    let speed_label = if self.settings.fast_forward_speed == 0 {
+                        "Fast-forward speed: unlimited".to_owned()
+                    } else {
+                        format!(
+                            "Fast-forward speed: {}x",
+                            self.settings.fast_forward_speed
+                        )
+                    };
+                    ui.menu_button(speed_label, |ui| {
+                        for (speed, label) in
+                            [(2u32, "2x"), (4, "4x"), (8, "8x"), (0, "Unlimited")]
+                        {
+                            if ui
+                                .radio(self.settings.fast_forward_speed == speed, label)
+                                .clicked()
+                            {
+                                self.settings.fast_forward_speed = speed;
+                                self.settings_dirty = true;
+                            }
+                        }
+                    });
+                    let mut fast_forward_mute = self.settings.fast_forward_mute;
+                    if ui
+                        .checkbox(&mut fast_forward_mute, "Mute while fast-forwarding")
+                        .changed()
+                    {
+                        self.settings.fast_forward_mute = fast_forward_mute;
+                        self.settings_dirty = true;
+                        self.update_audio_mute();
+                    }
+                    ui.small("Hold Tab for temporary fast-forward");
+                    ui.separator();
                     let mut muted = self.settings.mute;
                     if ui.checkbox(&mut muted, "Mute").changed() {
                         self.settings.mute = muted;
                         self.settings_dirty = true;
-                        if let Some(audio) = self.audio.as_mut() {
-                            audio.set_muted(muted);
-                        }
+                        self.update_audio_mute();
                     }
                     let mut volume = self.settings.volume;
                     if ui
@@ -2219,6 +2290,15 @@ impl App {
                 }
                 ui.separator();
                 ui.label(format!("{:.1} fps", self.fps));
+                if self.turbo_active {
+                    ui.separator();
+                    let label = if self.settings.fast_forward_speed == 0 {
+                        "turbo: unlimited".to_owned()
+                    } else {
+                        format!("turbo: {}x", self.settings.fast_forward_speed)
+                    };
+                    ui.label(label);
+                }
                 ui.separator();
                 ui.label(format!("frames: {}", self.frames_run));
                 if !self.settings.shader.is_noop() {
@@ -2872,8 +2952,9 @@ impl App {
                 ui.separator();
                 ui.monospace("X / Z: A / B      A / S: L / R");
                 ui.monospace("Enter / Backspace: Start / Select");
-                ui.monospace("Arrows: d-pad      Ctrl+P: pause");
-                ui.monospace("Ctrl+R: reset      F1-F9 / Shift+F1-F9: load/save slot");
+                ui.monospace("Ctrl+P: pause      Ctrl+R: reset      Tab: hold fast-forward");
+                ui.monospace("Ctrl+Tab: toggle fast-forward (speed in Emulation > Fast-forward speed)");
+                ui.monospace("Arrows: d-pad      F1-F9 / Shift+F1-F9: load/save slot");
                 ui.monospace("Emulation > Save/Load state…: slot browser with PNG thumbnails");
                 ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
                 ui.monospace("F11: debugger window");
@@ -2933,32 +3014,76 @@ impl eframe::App for App {
         };
         self.handle_actions(&ctx, actions);
 
+        // Tab holds fast-forward; Ctrl+Tab latches it. Remapping and text fields take priority.
+        let (turbo_held, turbo_toggled) = if capturing || !ctx.input(|input| input.focused) {
+            (false, false)
+        } else {
+            ctx.input(|input| {
+                let ctrl = input.modifiers.ctrl || input.modifiers.command;
+                let toggled = input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Tab,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if modifiers.ctrl || modifiers.command
+                    )
+                });
+                (input.key_down(egui::Key::Tab) && !ctrl, toggled)
+            })
+        };
+        if turbo_toggled {
+            self.turbo_toggle = !self.turbo_toggle;
+        }
+
         let now = Instant::now();
         self.osd.expire(now);
         // Install or remove the GL sink before any frame runs, and after a live menu switch.
         self.apply_gba_renderer();
-        if !self.paused && self.emulator.is_some() {
-            // Fixed 60 Hz step driven by wall-clock time, so a 30 Hz UI update still runs two
-            // emulated frames and a 144 Hz one still runs exactly sixty.
-            self.frame_accumulator += now
-                .saturating_duration_since(self.last_update)
-                .min(Duration::from_millis(250));
-            self.last_update = now;
+        let running = !self.paused && self.emulator.is_some();
+        let turboing = running && (self.turbo_toggle || turbo_held);
+        self.set_turbo(turboing);
+        if running {
+            let speed = self.settings.fast_forward_speed;
             let mut advanced = 0;
-            while self.frame_accumulator >= FRAME_TIME && advanced < MAX_CATCH_UP {
-                self.step_frame();
-                self.frame_accumulator -= FRAME_TIME;
-                advanced += 1;
-                if self.paused {
-                    // A breakpoint (or Ctrl+P) stopped the run mid-frame.
-                    self.frame_accumulator = Duration::ZERO;
-                    break;
+            if turboing && speed == 0 {
+                // Unthrottled: fill the update budget instead of following wall-clock time.
+                let burst = Instant::now();
+                while advanced < TURBO_MAX_FRAMES && burst.elapsed() < TURBO_BUDGET {
+                    self.step_frame();
+                    advanced += 1;
+                    if self.paused {
+                        break;
+                    }
+                }
+                self.frame_accumulator = Duration::ZERO;
+            } else {
+                let multiplier = if turboing { speed.max(1) } else { 1 };
+                let step = FRAME_TIME / multiplier;
+                let catch_up = MAX_CATCH_UP.saturating_mul(multiplier);
+                self.frame_accumulator += now
+                    .saturating_duration_since(self.last_update)
+                    .min(Duration::from_millis(250));
+                while self.frame_accumulator >= step && advanced < catch_up {
+                    self.step_frame();
+                    self.frame_accumulator -= step;
+                    advanced += 1;
+                    if self.paused {
+                        // A breakpoint (or Ctrl+P) stopped the run mid-frame.
+                        self.frame_accumulator = Duration::ZERO;
+                        break;
+                    }
                 }
             }
+            self.last_update = now;
             self.update_texture(&ctx);
             ctx.request_repaint();
         } else {
             // Refresh the dialogs and the status bar while paused.
+            self.last_update = now;
             self.update_texture(&ctx);
             ctx.request_repaint_after(Duration::from_millis(100));
         }

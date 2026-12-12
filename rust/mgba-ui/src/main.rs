@@ -488,6 +488,8 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             bios_path: Some("C:/bios/test-bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],
+            fast_forward_speed: 8,
+            fast_forward_mute: false,
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);

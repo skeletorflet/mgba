@@ -105,6 +105,10 @@ pub struct Settings {
     pub keyboard_bindings: Vec<Binding>,
     /// Game-action controller bindings (`slot:button` pairs); empty keeps the SDL defaults.
     pub controller_bindings: Vec<Binding>,
+    /// Fast-forward multiplier (`0` = unthrottled, otherwise `2..=64`).
+    pub fast_forward_speed: u32,
+    /// Whether audio is muted while fast-forwarding.
+    pub fast_forward_mute: bool,
 }
 
 /// Most rewind history the settings accept; 1200 frames is 20 seconds and, for a Game Boy
@@ -127,6 +131,8 @@ impl Default for Settings {
             bios_path: None,
             keyboard_bindings: Vec::new(),
             controller_bindings: Vec::new(),
+            fast_forward_speed: 0,
+            fast_forward_mute: true,
         }
     }
 }
@@ -220,6 +226,12 @@ impl Settings {
                 }
                 "keyboard" => settings.keyboard_bindings = parse_bindings(value),
                 "controller" => settings.controller_bindings = parse_bindings(value),
+                "fastForwardSpeed" => {
+                    if let Ok(speed) = value.parse::<u32>() {
+                        settings.fast_forward_speed = speed.min(64);
+                    }
+                }
+                "fastForwardMute" => settings.fast_forward_mute = truthy(value),
                 _ => {}
             }
         }
@@ -242,6 +254,14 @@ impl Settings {
         text.push_str(&format!("shader={}\n", self.shader.key()));
         text.push_str(&format!("shaderIntensity={}\n", self.shader_intensity));
         text.push_str(&format!("gbaRenderer={}\n", self.gba_renderer.key()));
+        text.push_str(&format!(
+            "fastForwardSpeed={}\n",
+            self.fast_forward_speed
+        ));
+        text.push_str(&format!(
+            "fastForwardMute={}\n",
+            u8::from(self.fast_forward_mute)
+        ));
         if let Some(bios) = self.bios_path.as_deref() {
             text.push_str(&format!("bios={bios}\n"));
         }
@@ -353,6 +373,8 @@ mod tests {
             bios_path: Some("C:/bios/gb_bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],
+            fast_forward_speed: 8,
+            fast_forward_mute: false,
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
     }
