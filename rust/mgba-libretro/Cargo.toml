@@ -1,0 +1,35 @@
+[package]
+name = "mgba-libretro"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Libretro core over the pure-Rust mGBA ports (GB/GBC/GBA)"
+
+# Standalone: this crate is intentionally not part of any Cargo workspace.
+[workspace]
+
+[lib]
+name = "mgba_libretro"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+arm-core = { path = "../ports/arm-core" }
+arm-isa = { path = "../ports/arm-isa" }
+gb-core = { path = "../ports/gb-core" }
+gb-machine = { path = "../ports/gb-machine" }
+gb-peripherals = { path = "../ports/gb-peripherals" }
+gb-software-renderer = { path = "../ports/gb-software-renderer" }
+gb-video = { path = "../ports/gb-video" }
+gba-bios = { path = "../ports/gba-bios" }
+gba-cheats = { path = "../ports/gba-cheats" }
+gba-core = { path = "../ports/gba-core" }
+gba-memory = { path = "../ports/gba-memory" }
+gba-software-renderer = { path = "../ports/gba-software-renderer" }
+gba-video = { path = "../ports/gba-video" }
+
+[dev-dependencies]
+png = "0.17"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
