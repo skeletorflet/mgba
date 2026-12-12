@@ -26,8 +26,10 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
 
 - **File**: Open ROM, Open ROM with Patch (IPS/UPS), Select BIOS, Quit.
 - **Emulation**: Pause/Resume (Ctrl+P), Reset (Ctrl+R), Frame advance (Ctrl+N),
-  Save/Load state slots (Shift+F1–F9 / F1–F9), Rewind (Ctrl+Z/backquote),
-  Rewind depth, Record video (ffmpeg feature), Mute/Volume.
+  Save state… / Load state… slot browsers with PNG thumbnails, timestamps and
+  delete/overwrite confirmation (Shift+F1–F9 / F1–F9 still save/load slots 1–9),
+  Rewind (Ctrl+Z/backquote), Rewind depth, Record video (ffmpeg feature),
+  Mute/Volume.
 - **View**: integer scale, SGB border, Shader (None, Scanlines, LCD grid, CRT,
   Sharp bilinear on the CPU; GPU: None, Scanlines, LCD grid, CRT through GLSL)
   with an intensity slider. A GPU mode that cannot compile falls back to its CPU
@@ -44,16 +46,19 @@ messages appear as a transient on-screen OSD stack over the framebuffer.
 
 Saves (`<rom>.sav`, GB MBC3 RTC suffix) and settings
 (`%APPDATA%\mgba-ui\mgba-ui.ini`) are written automatically. `MGBA_UI_CONFIG_DIR`
-overrides the settings directory.
+overrides the settings directory. Save states write `<rom>.ssN`, a
+`<rom>.ssN.png` thumbnail and a `<rom>.ssN.meta` timestamp/platform/size sidecar;
+slots whose thumbnail or sidecar is missing or corrupt still appear in the
+browser and can be loaded or deleted.
 
-`--smoke N` runs headlessly and verifies frames, state slots, cheats, audio
-(dry run), saves, settings, PNG screenshots and their preview decode, CPU shader
-identity/determinism and per-frame cost, the GPU modes' CPU fallback, OSD
-add/expire behaviour, rewind determinism, recording decode, debugger operations,
-BIOS/patch/RTC/remap, Dolphin/GBP/printer hosts and e-Reader scanning.
+`--smoke N` runs headlessly and verifies frames, state slots and their thumbnail
+pixels/metadata round trip, cheats, audio (dry run), saves, settings, PNG
+screenshots and their preview decode, CPU shader identity/determinism and
+per-frame cost, the GPU modes' CPU fallback, OSD add/expire behaviour, rewind
+determinism, recording decode, debugger operations, BIOS/patch/RTC/remap,
+Dolphin/GBP/printer hosts and e-Reader scanning.
 
 ## Not covered
 
-Save-state thumbnails and full Qt menu/dialog parity remain out of scope. The
-ShaderGen preset pipeline is not imported; `View > Shader` offers fixed GLSL and
-CPU presets instead.
+Full Qt menu/dialog parity remains out of scope. The ShaderGen preset pipeline
+is not imported; `View > Shader` offers fixed GLSL and CPU presets instead.

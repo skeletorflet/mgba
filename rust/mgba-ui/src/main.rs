@@ -3,12 +3,12 @@
 //! A ROM path is optional; without one the window opens empty and File > Open ROM… loads a
 //! cartridge. `--smoke N` runs N frames headlessly (no window, no event loop), exercises the
 //! audio dry run, the save-game round trip, the settings file (including the BIOS path and
-//! remapped bindings), the savestate/cheat paths, rewind determinism, the debugger (memory
-//! read/write/restore, breakpoint/watchpoint models and a single step), an IPS patch, the
-//! MBC3 RTC save suffix, the key mapper, the e-Reader dot-code scanner, a PNG screenshot with
-//! its preview decode, the shader effects (CPU identity/determinism and per-frame cost, plus
-//! the GPU modes' exact CPU fallback) and the OSD message stack, prints the frame count and
-//! exits 0 for CI.
+//! remapped bindings), the savestate paths with their PNG thumbnails and metadata sidecars,
+//! cheats, rewind determinism, the debugger (memory read/write/restore, breakpoint/watchpoint
+//! models and a single step), an IPS patch, the MBC3 RTC save suffix, the key mapper, the
+//! e-Reader dot-code scanner, a PNG screenshot with its preview decode, the shader effects (CPU
+//! identity/determinism and per-frame cost, plus the GPU modes' exact CPU fallback) and the OSD
+//! message stack, prints the frame count and exits 0 for CI.
 //!
 //! With `--features ffmpeg` the smoke run also encodes a short FFV1/Matroska recording and
 //! decodes it back, checking the frame count and dimensions. Building that feature needs the
@@ -45,6 +45,7 @@ mod recorder;
 mod rewind;
 mod rtc;
 mod settings;
+mod states;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -518,6 +519,10 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         }
         println!("state: save/load ok ({} bytes)", state.len());
     }
+
+    // Save-state slots: thumbnail PNG pixels, metadata sidecar round trip, browser model and
+    // deletion. Temp prefix so the run leaves the tree alone.
+    states::smoke(&temp_path("rom"), &mut core.borrow_mut())?;
 
     // Cheat list round trip with a platform-valid throwaway line. The machine is restored from
     // a fresh state afterwards so the write cannot outlive the check.

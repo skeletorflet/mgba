@@ -24,6 +24,7 @@ use crate::preview::Preview;
 use crate::recorder::Recorder;
 use crate::rewind::Rewind;
 use crate::settings::Settings;
+use crate::states;
 
 /// One 60 Hz emulated frame.
 const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
@@ -38,6 +39,178 @@ fn empty_interface_map() -> InputMap {
         "gba",
         std::iter::empty::<String>(),
     ))
+}
+
+/// Whether a state browser writes or reads slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateMode {
+    Save,
+    Load,
+}
+
+/// A destructive slot action waiting for its confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateConfirm {
+    Overwrite(u8),
+    Delete(u8),
+}
+
+/// One slot card: the model plus its lazily decoded thumbnail.
+struct SlotView {
+    info: states::SlotInfo,
+    /// `None` when there is no thumbnail file; `Some(Err)` when it exists but does not decode.
+    preview: Option<Result<Preview, String>>,
+}
+
+/// The `Save state…` / `Load state…` slot grid.
+struct StateBrowser {
+    mode: StateMode,
+    rom: PathBuf,
+    slots: Vec<SlotView>,
+    confirm: Option<StateConfirm>,
+}
+
+impl StateBrowser {
+    fn open(rom: PathBuf, mode: StateMode) -> Self {
+        let mut browser = Self {
+            mode,
+            rom,
+            slots: Vec::new(),
+            confirm: None,
+        };
+        browser.reload();
+        browser
+    }
+
+    fn reload(&mut self) {
+        self.confirm = None;
+        self.slots = states::scan(&self.rom)
+            .into_iter()
+            .map(|info| {
+                let preview = if info.occupied() && info.thumbnail_size.is_some() {
+                    Some(Preview::load(&info.paths.thumbnail))
+                } else {
+                    None
+                };
+                SlotView { info, preview }
+            })
+            .collect();
+    }
+
+    const fn title(&self) -> &'static str {
+        match self.mode {
+            StateMode::Save => "Save state",
+            StateMode::Load => "Load state",
+        }
+    }
+}
+
+/// An action chosen in a state browser, applied after its window closes for the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateAction {
+    Save(u8),
+    Load(u8),
+    Delete(u8),
+}
+
+/// Fixed thumbnail box inside a slot card.
+const THUMBNAIL_BOX: egui::Vec2 = egui::vec2(104.0, 72.0);
+
+/// Draws a bordered placeholder and returns its response (for hover text).
+fn state_placeholder(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(THUMBNAIL_BOX, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::TextStyle::Small.resolve(ui.style()),
+        egui::Color32::GRAY,
+    );
+    response
+}
+
+/// One slot card: thumbnail, timestamp/platform/size, and the mode's buttons.
+fn state_slot_card(
+    ui: &mut egui::Ui,
+    view: &mut SlotView,
+    mode: StateMode,
+    confirm: &mut Option<StateConfirm>,
+    action: &mut Option<StateAction>,
+) {
+    let slot = view.info.slot;
+    let occupied = view.info.occupied();
+    ui.group(|ui| {
+        ui.set_width(THUMBNAIL_BOX.x + 8.0);
+        ui.strong(format!("Slot {slot}"));
+        match view.preview.as_mut() {
+            Some(Ok(preview)) => {
+                let (width, height) = preview.size();
+                let scale = (THUMBNAIL_BOX.x / width as f32).min(THUMBNAIL_BOX.y / height as f32);
+                let size = egui::vec2(width as f32 * scale, height as f32 * scale);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().image(
+                    preview.texture(ui.ctx()).id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            Some(Err(message)) => {
+                state_placeholder(ui, "thumbnail\nunreadable").on_hover_text(message.as_str());
+            }
+            None if occupied => {
+                state_placeholder(ui, "no thumbnail");
+            }
+            None => {
+                state_placeholder(ui, "empty");
+            }
+        }
+        if occupied {
+            ui.small(states::format_timestamp(view.info.timestamp));
+            if let Some(metadata) = view.info.metadata {
+                ui.small(format!(
+                    "{} · {}",
+                    metadata.platform.label(),
+                    states::format_size(metadata.state_size)
+                ));
+                ui.small(format!("{}x{}", metadata.width, metadata.height));
+            } else if view.info.metadata_error {
+                ui.small("metadata unreadable");
+            } else {
+                ui.small("metadata missing");
+            }
+        } else {
+            ui.small("Empty");
+        }
+        ui.horizontal_wrapped(|ui| match mode {
+            StateMode::Save => {
+                let label = if occupied { "Overwrite" } else { "Save" };
+                if ui.button(label).clicked() {
+                    if occupied {
+                        *confirm = Some(StateConfirm::Overwrite(slot));
+                    } else {
+                        *action = Some(StateAction::Save(slot));
+                    }
+                }
+            }
+            StateMode::Load => {
+                if ui
+                    .add_enabled(occupied, egui::Button::new("Load"))
+                    .clicked()
+                {
+                    *action = Some(StateAction::Load(slot));
+                }
+                if ui
+                    .add_enabled(occupied, egui::Button::new("Delete"))
+                    .clicked()
+                {
+                    *confirm = Some(StateConfirm::Delete(slot));
+                }
+            }
+        });
+    });
 }
 
 /// The main window state.
@@ -70,6 +243,7 @@ pub struct App {
     /// Why the GPU presenter could not be created; the selected mode then runs on the CPU.
     gpu_error: Option<String>,
     preview: Option<Preview>,
+    state_browser: Option<StateBrowser>,
     image_size: (usize, usize),
     paused: bool,
     integer_scale: bool,
@@ -160,6 +334,7 @@ impl App {
             gpu: None,
             gpu_error: None,
             preview: None,
+            state_browser: None,
             image_size: (width, height),
             paused: false,
             integer_scale: true,
@@ -245,6 +420,7 @@ impl App {
         self.texture = None;
         self.frame_buffer.clear();
         self.preview = None;
+        self.state_browser = None;
         self.osd.clear();
         self.osd_error = None;
         self.paused = false;
@@ -948,60 +1124,95 @@ impl App {
         }
     }
 
-    fn state_path(&self, slot: u8) -> Option<PathBuf> {
-        let rom = self.rom_path.as_ref()?;
-        Some(rom.with_extension(format!("ss{slot}")))
+    /// Opens the slot browser in `mode`, listing whatever is next to the current cartridge.
+    fn open_state_browser(&mut self, mode: StateMode) {
+        let Some(rom) = self.rom_path.clone() else {
+            self.error = Some("the ROM was not loaded from a file".to_owned());
+            return;
+        };
+        self.state_browser = Some(StateBrowser::open(rom, mode));
     }
 
-    fn save_slot(&mut self, slot: u8) {
-        let Some(emulator) = self.emulator.as_ref() else {
+    /// Re-reads the open browser after a save, load or delete changed a slot.
+    fn refresh_state_browser(&mut self) {
+        if let Some(browser) = self.state_browser.as_mut() {
+            browser.reload();
+        }
+    }
+
+    /// Writes state, thumbnail and sidecar for `slot`; returns whether it succeeded.
+    fn save_slot(&mut self, slot: u8) -> bool {
+        let Some(emulator) = self.emulator.clone() else {
             self.error = Some("open a ROM before saving a state".to_owned());
-            return;
+            return false;
         };
-        let Some(path) = self.state_path(slot) else {
+        let Some(rom) = self.rom_path.clone() else {
             self.error = Some("the ROM was not loaded from a file".to_owned());
-            return;
+            return false;
         };
-        let state = emulator.borrow_mut().save_state();
-        if state.is_empty() {
-            self.error = Some("the core produced an empty save state".to_owned());
-            return;
-        }
-        match std::fs::write(&path, &state) {
-            Ok(()) => self.notify(format!("saved slot {slot}: {}", path.display())),
-            Err(error) => self.error = Some(format!("cannot write {}: {error}", path.display())),
+        match states::save(&rom, slot, &mut emulator.borrow_mut()) {
+            Ok(info) => {
+                self.notify(format!(
+                    "saved slot {slot}: {} (+ thumbnail)",
+                    info.paths.state.display()
+                ));
+                self.refresh_state_browser();
+                true
+            }
+            Err(message) => {
+                self.error = Some(message);
+                self.refresh_state_browser();
+                false
+            }
         }
     }
 
-    fn load_slot(&mut self, slot: u8) {
-        let Some(emulator) = self.emulator.as_ref() else {
+    /// Restores `slot` into the machine; returns whether it succeeded.
+    fn load_slot(&mut self, slot: u8) -> bool {
+        let Some(emulator) = self.emulator.clone() else {
             self.error = Some("open a ROM before loading a state".to_owned());
-            return;
+            return false;
         };
-        let Some(path) = self.state_path(slot) else {
+        let Some(rom) = self.rom_path.clone() else {
             self.error = Some("the ROM was not loaded from a file".to_owned());
-            return;
+            return false;
         };
-        let state = match std::fs::read(&path) {
-            Ok(state) => state,
-            Err(error) => {
-                self.error = Some(format!("cannot read {}: {error}", path.display()));
-                return;
+        match states::load(&rom, slot, &mut emulator.borrow_mut()) {
+            Ok(_) => {
+                // The machine jumped to a different timeline; rebase the ring so new captures
+                // stay contiguous and the pre-load future cannot be rewound into.
+                self.rewind
+                    .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
+                let path = states::SlotPaths::for_rom(&rom, slot).state;
+                self.notify(format!("loaded slot {slot}: {}", path.display()));
+                self.frame_dirty = true;
+                self.refresh_state_browser();
+                true
             }
+            Err(message) => {
+                self.error = Some(message);
+                false
+            }
+        }
+    }
+
+    /// Removes a slot's state, thumbnail and sidecar; returns whether anything was removed.
+    fn delete_slot(&mut self, slot: u8) -> bool {
+        let Some(rom) = self.rom_path.clone() else {
+            self.error = Some("the ROM was not loaded from a file".to_owned());
+            return false;
         };
-        if emulator.borrow_mut().load_state(&state) {
-            // The machine jumped to a different timeline; rebase the ring so new captures stay
-            // contiguous and the pre-load future cannot be rewound into.
-            self.rewind
-                .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
-            self.notify(format!("loaded slot {slot}: {}", path.display()));
-            self.frame_dirty = true;
-        } else {
-            self.error = Some(format!(
-                "{} is not a valid save state ({} bytes)",
-                path.display(),
-                state.len()
-            ));
+        match states::delete(&rom, slot) {
+            Ok(()) => {
+                self.notify(format!("deleted slot {slot}"));
+                self.refresh_state_browser();
+                true
+            }
+            Err(message) => {
+                self.error = Some(message);
+                self.refresh_state_browser();
+                false
+            }
         }
     }
 
@@ -1127,8 +1338,12 @@ impl App {
                         self.debugger.clear_hit();
                     }
                 }
-                Action::SaveState(slot) => self.save_slot(slot),
-                Action::LoadState(slot) => self.load_slot(slot),
+                Action::SaveState(slot) => {
+                    self.save_slot(slot);
+                }
+                Action::LoadState(slot) => {
+                    self.load_slot(slot);
+                }
                 Action::Screenshot => self.screenshot(),
                 Action::ToggleFullscreen => {
                     let fullscreen =
@@ -1539,22 +1754,20 @@ impl App {
                     });
                     ui.separator();
                     ui.add_enabled_ui(loaded, |ui| {
-                        ui.menu_button("Save State", |ui| {
-                            for slot in 0..10u8 {
-                                if ui.button(format!("Slot {slot}")).clicked() {
-                                    ui.close();
-                                    self.save_slot(slot);
-                                }
-                            }
-                        });
-                        ui.menu_button("Load State", |ui| {
-                            for slot in 0..10u8 {
-                                if ui.button(format!("Slot {slot}")).clicked() {
-                                    ui.close();
-                                    self.load_slot(slot);
-                                }
-                            }
-                        });
+                        if ui
+                            .add(egui::Button::new("Save state…").shortcut_text("Shift+F1–F9"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.open_state_browser(StateMode::Save);
+                        }
+                        if ui
+                            .add(egui::Button::new("Load state…").shortcut_text("F1–F9"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.open_state_browser(StateMode::Load);
+                        }
                     });
                     ui.separator();
                     let can_rewind = loaded
@@ -2285,6 +2498,86 @@ impl App {
         }
     }
 
+    /// The `Save state…` / `Load state…` window: a 5x2 grid of slots with thumbnails.
+    fn state_window(&mut self, ctx: &egui::Context) {
+        let Some(mut browser) = self.state_browser.take() else {
+            return;
+        };
+        let title = browser.title();
+        let mode = browser.mode;
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(true)
+            .default_width(660.0)
+            .show(ctx, |ui| {
+                ui.small(match mode {
+                    StateMode::Save => {
+                        "Pick a slot to write; an occupied slot asks before it is replaced. \
+                         Shift+F1–F9 save slots 1–9."
+                    }
+                    StateMode::Load => {
+                        "Load or delete a slot. F1–F9 load slots 1–9. Missing or corrupt \
+                         thumbnails are listed without one."
+                    }
+                });
+                egui::Grid::new("state-slots")
+                    .num_columns(5)
+                    .spacing([8.0, 8.0])
+                    .show(ui, |ui| {
+                        for (index, view) in browser.slots.iter_mut().enumerate() {
+                            state_slot_card(ui, view, mode, &mut browser.confirm, &mut action);
+                            if index % 5 == 4 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                if let Some(pending) = browser.confirm {
+                    ui.separator();
+                    let (text, label) = match pending {
+                        StateConfirm::Overwrite(slot) => (
+                            format!("Overwrite slot {slot}? Its state and thumbnail are replaced."),
+                            "Overwrite",
+                        ),
+                        StateConfirm::Delete(slot) => (
+                            format!("Delete slot {slot}? Its state and thumbnail are removed."),
+                            "Delete",
+                        ),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(0xE0, 0xB0, 0x40), text);
+                        if ui.button(label).clicked() {
+                            action = Some(match pending {
+                                StateConfirm::Overwrite(slot) => StateAction::Save(slot),
+                                StateConfirm::Delete(slot) => StateAction::Delete(slot),
+                            });
+                            browser.confirm = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            browser.confirm = None;
+                        }
+                    });
+                }
+            });
+        if let Some(action) = action {
+            let succeeded = match action {
+                StateAction::Save(slot) => self.save_slot(slot),
+                StateAction::Load(slot) => self.load_slot(slot),
+                StateAction::Delete(slot) => self.delete_slot(slot),
+            };
+            if succeeded {
+                open = false;
+            }
+        }
+        if open {
+            // A failed action may still have changed files (a saved state with a failed
+            // thumbnail); refresh so the grid always matches the disk.
+            browser.reload();
+            self.state_browser = Some(browser);
+        }
+    }
+
     /// The screenshot preview window: shows the PNG F12 just wrote and offers Save as….
     fn preview_window(&mut self, ctx: &egui::Context) {
         let Some(preview) = self.preview.as_mut() else {
@@ -2451,6 +2744,7 @@ impl App {
                 ui.monospace("Enter / Backspace: Start / Select");
                 ui.monospace("Arrows: d-pad      Ctrl+P: pause");
                 ui.monospace("Ctrl+R: reset      F1-F9 / Shift+F1-F9: load/save slot");
+                ui.monospace("Emulation > Save/Load state…: slot browser with PNG thumbnails");
                 ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
                 ui.monospace("F11: debugger window");
                 ui.monospace("F12: screenshot (PNG) with preview and Save as…");
@@ -2543,6 +2837,7 @@ impl eframe::App for App {
         self.dolphin_window(&ctx);
         self.debugger_window(&ctx);
         self.preview_window(&ctx);
+        self.state_window(&ctx);
         self.error_window(&ctx);
         self.about_window(&ctx);
 
