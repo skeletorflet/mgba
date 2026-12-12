@@ -2,9 +2,11 @@
 //!
 //! A ROM path is optional; without one the window opens empty and File > Open ROM… loads a
 //! cartridge. `--smoke N` runs N frames headlessly (no window, no event loop), exercises the
-//! audio dry run, the save-game round trip, the settings file, the savestate/cheat paths,
-//! rewind determinism, the debugger (memory read/write/restore, breakpoint/watchpoint models
-//! and a single step) and a PNG screenshot, prints the frame count and exits 0 for CI.
+//! audio dry run, the save-game round trip, the settings file (including the BIOS path and
+//! remapped bindings), the savestate/cheat paths, rewind determinism, the debugger (memory
+//! read/write/restore, breakpoint/watchpoint models and a single step), an IPS patch, the
+//! MBC3 RTC save suffix, the key mapper and a PNG screenshot, prints the frame count and exits
+//! 0 for CI.
 //!
 //! With `--features ffmpeg` the smoke run also encodes a short FFV1/Matroska recording and
 //! decodes it back, checking the frame count and dimensions. Building that feature needs the
@@ -28,9 +30,11 @@ mod gb;
 mod gba;
 mod input;
 mod lua;
+mod patcher;
 #[cfg(feature = "ffmpeg")]
 mod recorder;
 mod rewind;
+mod rtc;
 mod settings;
 
 use std::cell::RefCell;
@@ -200,14 +204,35 @@ fn run_window(args: Args) -> ExitCode {
         eprintln!("mgba-ui: {message}");
     }
     let mut startup_error = None;
-    let initial = match args.rom.as_deref() {
-        Some(path) => match Emulator::open_gui(path, settings.model.as_deref()) {
-            Ok(emulator) => Some(emulator),
+    let bios = match settings.bios_path.as_deref().map(Path::new) {
+        Some(path) => match Emulator::read_bios(path) {
+            Ok(bios) => Some(bios),
             Err(message) => {
                 startup_error = Some(message);
                 None
             }
         },
+        None => None,
+    };
+    let initial = match args.rom.as_deref() {
+        Some(path) => {
+            let result = Emulator::read_rom(path).and_then(|mut rom| {
+                if let Some(patch) = patcher::sidecar(path) {
+                    match patcher::apply_file(&rom, &patch) {
+                        Ok(applied) => rom = applied.rom,
+                        Err(message) => startup_error = Some(message),
+                    }
+                }
+                Emulator::from_rom_gui(rom, settings.model.as_deref(), bios.as_deref())
+            });
+            match result {
+                Ok(emulator) => Some(emulator),
+                Err(message) => {
+                    startup_error = Some(message);
+                    None
+                }
+            }
+        }
         None => None,
     };
     let (width, height, scale) = match initial.as_ref() {
@@ -261,7 +286,7 @@ fn egui_window_size(width: usize, height: usize, scale: usize) -> [f32; 2] {
 
 /// Runs N frames without a window, then exercises the options/save/screenshot paths.
 fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
-    let mut emulator = Emulator::open_with_model(rom, args.model.as_deref())?;
+    let mut emulator = Emulator::open_with_model(rom, args.model.as_deref(), None)?;
     if args.sgb_border {
         if !emulator.supports_sgb_border() {
             return Err("--sgb-border requires an SGB model (use --model sgb)".to_owned());
@@ -433,6 +458,9 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             model: Some("CGB".to_owned()),
             sgb_border: true,
             rewind_frames: 300,
+            bios_path: Some("C:/bios/test-bios.bin".to_owned()),
+            keyboard_bindings: vec![(0, 23), (1, 24)],
+            controller_bindings: vec![(0, 0), (1, 1)],
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);
@@ -443,6 +471,13 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         println!("settings: write/read ok ({size} bytes, {})", path.display());
         let _ = std::fs::remove_file(&path);
     }
+
+    // IPS patching: build a one-record patch, apply it to a copy of the ROM and check the byte.
+    patch_check(rom)?;
+    // MBC3 RTC: write the 48-byte suffix appended to a `.sav`, reload it and compare.
+    rtc_check()?;
+    // Remapped bindings: persist them, read them back and press the remapped key.
+    remap_check()?;
 
     // Savestate round trip: the bytes must restore exactly what was serialised.
     {
@@ -525,7 +560,7 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
 
 /// Opens a fresh machine for the standalone smoke checks, honouring `--model`/`--sgb-border`.
 fn smoke_emulator(rom: &Path, args: &Args) -> Result<Emulator, String> {
-    let mut emulator = Emulator::open_with_model(rom, args.model.as_deref())?;
+    let mut emulator = Emulator::open_with_model(rom, args.model.as_deref(), None)?;
     if args.sgb_border {
         if !emulator.supports_sgb_border() {
             return Err("--sgb-border requires an SGB model (use --model sgb)".to_owned());
@@ -657,6 +692,149 @@ fn recording_check(rom: &Path, args: &Args) -> Result<(), String> {
 #[cfg(not(feature = "ffmpeg"))]
 fn recording_check(_rom: &Path, _args: &Args) -> Result<(), String> {
     println!("recording: skipped (built without --features ffmpeg)");
+    Ok(())
+}
+
+/// Applies a synthetic IPS record to a copy of the smoke ROM and checks the patched byte.
+fn patch_check(rom: &Path) -> Result<(), String> {
+    let original =
+        std::fs::read(rom).map_err(|error| format!("cannot read {}: {error}", rom.display()))?;
+    let offset = if original.len() > 0x20 { 0x10 } else { 0 };
+    let value = original[offset] ^ 0x5A;
+    let mut patch = b"PATCH".to_vec();
+    patch.extend_from_slice(&[
+        ((offset >> 16) & 0xFF) as u8,
+        ((offset >> 8) & 0xFF) as u8,
+        (offset & 0xFF) as u8,
+    ]);
+    patch.extend_from_slice(&[0, 1, value]);
+    patch.extend_from_slice(b"EOF");
+    let applied = patcher::apply(&original, &patch)?;
+    if applied.rom.get(offset) != Some(&value) {
+        return Err("the IPS patch did not change the target byte".to_owned());
+    }
+    let path = temp_path("patched");
+    std::fs::write(&path, &applied.rom)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let readback =
+        std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if readback.get(offset) != Some(&value) {
+        return Err("the patched ROM copy lost the patched byte".to_owned());
+    }
+    println!(
+        "patch: {} at 0x{offset:x} -> 0x{value:02x} applied to a temp ROM copy",
+        applied.label()
+    );
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+/// Writes an MBC3 RTC save suffix, reloads it into a fresh machine and compares the state.
+fn rtc_check() -> Result<(), String> {
+    let synthetic_rom = || {
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x147] = 0x10; // MBC3+TIMER+RAM+BATTERY
+        rom[0x148] = 0x00; // 32 KiB ROM
+        rom[0x149] = 0x02; // 8 KiB save RAM
+        rom
+    };
+    let mut session = gb::GbSession::new(synthetic_rom(), None, None)?;
+    if !session.ensure_save_media() {
+        return Err("the synthetic MBC3 cartridge exposed no save media".to_owned());
+    }
+    let state = rtc::RtcState {
+        registers: [12, 34, 5, 0x34, 0x80],
+        unix_time: 1_700_000_123,
+    };
+    if !session.set_rtc_state(state) {
+        return Err("the synthetic cartridge was not detected as MBC3 RTC".to_owned());
+    }
+    let bytes = session
+        .save_media()
+        .ok_or_else(|| "the RTC cartridge exposed no save media".to_owned())?;
+    if bytes.len() != 0x2000 + rtc::SAVE_SUFFIX {
+        return Err(format!(
+            "the MBC3 RTC save is {} bytes, expected {}",
+            bytes.len(),
+            0x2000 + rtc::SAVE_SUFFIX
+        ));
+    }
+    let path = temp_path("sav");
+    std::fs::write(&path, &bytes)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let readback =
+        std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut restored = gb::GbSession::new(synthetic_rom(), None, None)?;
+    if !restored.load_save_media(&readback) {
+        return Err("the core rejected the RTC save".to_owned());
+    }
+    if restored.rtc_state() != Some(state) {
+        return Err(format!(
+            "the RTC state did not survive the reload: {:?}",
+            restored.rtc_state()
+        ));
+    }
+    if restored.save_media().as_deref() != Some(bytes.as_slice()) {
+        return Err("the RTC save changed when it was written back".to_owned());
+    }
+    println!(
+        "rtc: MBC3 save + {} byte suffix written and reloaded ({} bytes, {})",
+        rtc::SAVE_SUFFIX,
+        bytes.len(),
+        path.display()
+    );
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+/// Persists a keyboard remap, reloads it and presses the new key through the mapper.
+fn remap_check() -> Result<(), String> {
+    use frontend_input::{GamepadEvent, InputEvent, Key};
+    let path = temp_path("ini");
+    let expected = settings::Settings {
+        keyboard_bindings: vec![(0, Key::W.index())],
+        controller_bindings: vec![(0, frontend_input::Button::Y.get())],
+        ..settings::Settings::default()
+    };
+    expected.save_to(&path)?;
+    let loaded = settings::Settings::load_from(&path);
+    if loaded != expected {
+        return Err("the remapped bindings did not round trip".to_owned());
+    }
+    let mut input = input::Input::with_settings(&loaded);
+    let applied = input.apply(&InputEvent::Key {
+        key: Key::W,
+        modifiers: 0,
+        down: true,
+    });
+    if applied.binding != 0 || input.keys() & 1 == 0 {
+        return Err(format!(
+            "the remapped W key did not press action A (binding {}, keys {:x})",
+            applied.binding,
+            input.keys()
+        ));
+    }
+    let applied = input.apply(&InputEvent::Gamepad(GamepadEvent::Button {
+        button: frontend_input::Button::Y,
+        down: true,
+    }));
+    if applied.binding != 0 || input.keys() & 1 == 0 {
+        return Err(format!(
+            "the remapped Y button did not press action A (binding {})",
+            applied.binding
+        ));
+    }
+    let mut input = input::Input::with_settings(&loaded);
+    let applied = input.apply(&InputEvent::Key {
+        key: Key::X,
+        modifiers: 0,
+        down: true,
+    });
+    if applied.binding == 0 {
+        return Err("the default X binding survived the remap".to_owned());
+    }
+    println!("remap: keyboard A=W and controller A=Y persisted and used by the key mapper");
+    let _ = std::fs::remove_file(&path);
     Ok(())
 }
 

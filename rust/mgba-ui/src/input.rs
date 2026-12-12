@@ -6,7 +6,9 @@
 //! screenshot.
 
 use eframe::egui;
-use frontend_input::{Action, InputEvent, Key, Mapper};
+use frontend_input::{Action, BINDING_CONTROLLER, BINDING_KEY, InputEvent, InputMap, Key, Mapper};
+
+use crate::settings::Settings;
 
 /// The ported mapper plus the emulated key bitfield it maintains.
 pub struct Input {
@@ -24,10 +26,34 @@ impl Input {
         }
     }
 
+    /// Creates the mapper with the persisted remapped bindings applied over the SDL defaults.
+    #[must_use]
+    pub fn with_settings(settings: &Settings) -> Self {
+        let mut input = Self::new();
+        apply_settings(&mut input.mapper, settings);
+        input
+    }
+
     /// The current emulated key bitfield.
     #[must_use]
     pub const fn keys(&self) -> u32 {
         self.keys
+    }
+
+    /// The binding map, for the remap window.
+    #[must_use]
+    pub fn map(&self) -> &InputMap {
+        self.mapper.map()
+    }
+
+    /// The binding map, mutably, so the remap window can save into it.
+    pub fn map_mut(&mut self) -> &mut InputMap {
+        self.mapper.map_mut()
+    }
+
+    /// Applies one input event, updating the emulated key bitfield.
+    pub fn apply(&mut self, event: &InputEvent) -> frontend_input::Applied {
+        self.mapper.apply(event, &mut self.keys)
     }
 
     /// Releases every emulated key.
@@ -101,6 +127,24 @@ impl Default for Input {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Applies persisted keyboard and controller bindings over a mapper's defaults.
+pub fn apply_settings(mapper: &mut Mapper, settings: &Settings) {
+    for &(slot, key) in &settings.keyboard_bindings {
+        mapper.map_mut().bind_key(BINDING_KEY, key, slot);
+    }
+    for &(slot, button) in &settings.controller_bindings {
+        mapper.map_mut().bind_key(BINDING_CONTROLLER, button, slot);
+    }
+}
+
+/// Reads every game-action binding out of a map as `slot:binding` pairs.
+#[must_use]
+pub fn bindings(map: &InputMap, type_: u32) -> Vec<(i32, i32)> {
+    (0..map.info().n_keys() as i32)
+        .map(|slot| (slot, map.query_binding(type_, slot)))
+        .collect()
 }
 
 /// Maps an egui key to the dense `frontend-input` key index.

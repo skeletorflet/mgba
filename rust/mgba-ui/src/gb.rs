@@ -8,11 +8,12 @@
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
 };
-use gb_machine::{Renderer, RendererHandle};
+use gb_machine::{MbcType, Renderer, RendererHandle};
 use gb_software_renderer as sw;
 use gb_video::{GbModel as VideoModel, SgbMemory, VideoRenderer};
 
 use crate::audio::Sample;
+use crate::rtc::{RtcState, SAVE_SUFFIX};
 
 /// `struct VFile` backed by a byte vector.
 struct VecFile {
@@ -264,8 +265,10 @@ impl GbSession {
     /// Creates the core, installs the software renderer and resets the machine.
     ///
     /// `model` forces the Game Boy model (`DMG`, `MGB`, `SGB`, `CGB` or `AGB`), the same way the
-    /// `gb.model` configuration keys do; `None` keeps header auto-detection.
-    pub fn new(rom: Vec<u8>, model: Option<&str>) -> Result<Self, String> {
+    /// `gb.model` configuration keys do; `None` keeps header auto-detection. `bios`, when
+    /// present, is the boot ROM image the machine starts from; without one the core skips the
+    /// boot sequence as before.
+    pub fn new(rom: Vec<u8>, model: Option<&str>, bios: Option<&[u8]>) -> Result<Self, String> {
         let mut core = GbCore::with_platform(Box::new(MemoryPlatform));
         core.set_av_stream(Some(Box::new(NullStream)));
         core.add_core_callbacks(CoreCallbacks {
@@ -274,7 +277,7 @@ impl GbSession {
             ..CoreCallbacks::default()
         });
         core.set_options(CoreOptions {
-            skip_bios: true,
+            skip_bios: bios.is_none(),
             ..CoreOptions::default()
         });
         if let Some(model) = model {
@@ -307,6 +310,11 @@ impl GbSession {
         core.set_sync(Some(Box::new(LocalSync)));
         core.set_rumble(Some(Box::new(NullRumble)));
 
+        if let Some(bios) = bios
+            && !core.load_bios(Box::new(VecFile::new(bios.to_vec())), 0)
+        {
+            return Err("the Game Boy core rejected the BIOS image".to_owned());
+        }
         if !core.load_rom(Box::new(VecFile::new(rom))) {
             return Err("failed to load the Game Boy ROM".to_owned());
         }
@@ -353,14 +361,29 @@ impl GbSession {
         self.core.audio_sample_rate()
     }
 
-    /// The cartridge's save RAM, if it has any.
+    /// The cartridge's save RAM, with the MBC3 RTC suffix appended when the cartridge has one.
     pub fn save_media(&mut self) -> Option<Vec<u8>> {
-        self.core.savedata_clone()
+        let rtc = self.rtc_state();
+        let mut data = self.core.savedata_clone().unwrap_or_default();
+        if data.is_empty() && rtc.is_none() {
+            return None;
+        }
+        if let Some(state) = rtc {
+            data.extend_from_slice(&state.to_save_suffix());
+        }
+        Some(data)
     }
 
-    /// Loads a `.sav` file into the cartridge's save RAM.
+    /// Loads a `.sav` file into the cartridge's save RAM and restores the MBC3 RTC suffix.
     pub fn load_save_media(&mut self, data: &[u8]) -> bool {
-        self.core.load_save(Box::new(VecFile::new(data.to_vec())))
+        let (save, rtc) = self.split_rtc(data);
+        if !self.core.load_save(Box::new(VecFile::new(save.to_vec()))) {
+            return false;
+        }
+        if let Some(state) = rtc {
+            self.set_rtc_state(state);
+        }
+        true
     }
 
     /// Makes sure the cartridge exposes save RAM, for cartridges that never touch it.
@@ -369,6 +392,49 @@ impl GbSession {
             return true;
         }
         self.core.savedata_restore(&[0xFF; 0x2000], true)
+    }
+
+    /// The MBC3 RTC registers, when the cartridge carries an RTC mapper.
+    #[must_use]
+    pub fn rtc_state(&self) -> Option<RtcState> {
+        let system = self.core.system()?;
+        if system.mbc.mbc_type != MbcType::Mbc3Rtc {
+            return None;
+        }
+        Some(RtcState {
+            registers: system.mbc.rtc_regs,
+            unix_time: system.mbc.rtc_last_latch,
+        })
+    }
+
+    /// Restores the MBC3 RTC registers from a save-file suffix.
+    pub fn set_rtc_state(&mut self, state: RtcState) -> bool {
+        let Some(mut system) = self.core.system_mut() else {
+            return false;
+        };
+        if system.mbc.mbc_type != MbcType::Mbc3Rtc {
+            return false;
+        }
+        system.mbc.rtc_regs = state.registers;
+        system.mbc.rtc_last_latch = state.unix_time;
+        true
+    }
+
+    /// Splits a `.sav` image into cartridge RAM and the optional MBC3 RTC suffix.
+    fn split_rtc<'a>(&self, data: &'a [u8]) -> (&'a [u8], Option<RtcState>) {
+        let Some(system) = self.core.system() else {
+            return (data, None);
+        };
+        if system.mbc.mbc_type != MbcType::Mbc3Rtc {
+            return (data, None);
+        }
+        let sram_size = system.sram_size.min(data.len());
+        if data.len() == sram_size + SAVE_SUFFIX
+            && let Some(state) = RtcState::from_save_suffix(&data[sram_size..])
+        {
+            return (&data[..sram_size], Some(state));
+        }
+        (data, None)
     }
 
     /// Resets the machine, keeping the ROM and the installed renderer.

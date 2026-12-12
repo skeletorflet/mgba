@@ -7,8 +7,10 @@
 //! unplugging the active pad drops every emulated key it held.
 
 use frontend_input::gamepad::{Axis as EmuAxis, Button as EmuButton};
-use frontend_input::{GamepadEvent, InputEvent, Mapper};
+use frontend_input::{BINDING_CONTROLLER, BINDING_KEY, GamepadEvent, InputEvent, Mapper};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
+
+use crate::settings::Binding;
 
 /// Translates a gilrs button to the SDL game controller layout.
 ///
@@ -63,6 +65,8 @@ pub struct Gamepad {
     mapper: Mapper,
     keys: u32,
     active: Option<GamepadId>,
+    capture: bool,
+    captured: Option<i32>,
 }
 
 impl Gamepad {
@@ -75,7 +79,32 @@ impl Gamepad {
             mapper: Mapper::new_gba(),
             keys: 0,
             active,
+            capture: false,
+            captured: None,
         })
+    }
+
+    /// Applies persisted game bindings over the SDL defaults.
+    pub fn apply_bindings(&mut self, keyboard: &[Binding], controller: &[Binding]) {
+        for &(slot, key) in keyboard {
+            self.mapper.map_mut().bind_key(BINDING_KEY, key, slot);
+        }
+        for &(slot, button) in controller {
+            self.mapper
+                .map_mut()
+                .bind_key(BINDING_CONTROLLER, button, slot);
+        }
+    }
+
+    /// Waits for the next controller button and returns its SDL number instead of pressing it.
+    pub fn start_capture(&mut self) {
+        self.capture = true;
+        self.captured = None;
+    }
+
+    /// Takes the button captured by [`Gamepad::start_capture`], if one arrived.
+    pub fn take_capture(&mut self) -> Option<i32> {
+        self.captured.take()
     }
 
     /// The name of the active pad, if one is connected.
@@ -134,6 +163,13 @@ impl Gamepad {
     }
 
     fn apply_button(&mut self, button: Button, down: bool) {
+        if down && self.capture {
+            if let Some(button) = controller_button(button) {
+                self.captured = Some(button.get());
+                self.capture = false;
+            }
+            return;
+        }
         if let Some(button) = controller_button(button) {
             self.mapper.apply(
                 &InputEvent::Gamepad(GamepadEvent::Button { button, down }),

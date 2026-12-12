@@ -117,14 +117,24 @@ pub struct GbaSession {
 
 impl GbaSession {
     /// Creates the board, installs the software sink and the ARM executor, then resets.
-    pub fn new(rom: Vec<u8>) -> Result<Self, String> {
+    ///
+    /// `bios`, when present, is loaded before the machine resets so the ARM core starts from
+    /// the real boot ROM instead of the HLE/skip path.
+    pub fn new(rom: Vec<u8>, bios: Option<&[u8]>) -> Result<Self, String> {
         let mut core = GbaCore::new();
         core.set_options(CoreOptions {
-            skip_bios: true,
+            skip_bios: bios.is_none(),
             ..CoreOptions::default()
         });
         if !core.init() {
             return Err("GBA core initialisation failed".to_owned());
+        }
+        if let Some(bios) = bios
+            && !core.load_bios(&mut VecFile::new(bios.to_vec()), 0)
+        {
+            return Err(
+                "the GBA core rejected the BIOS image (expected a 16 KiB boot ROM)".to_owned(),
+            );
         }
         if !core.load_rom(&mut VecFile::new(rom)) {
             return Err("failed to load the GBA ROM".to_owned());

@@ -706,6 +706,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "feature-gui"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cheats",
+ "core-config",
+ "core-input",
+ "mgba-util",
+]
+
+[[package]]
 name = "ffmpeg-sys-next"
 version = "9.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1510,6 +1521,7 @@ dependencies = [
  "debugger-tools",
  "eframe",
  "feature-ffmpeg",
+ "feature-gui",
  "frontend-input",
  "gb-core",
  "gb-machine",
@@ -1524,6 +1536,7 @@ dependencies = [
  "gba-video",
  "gdb-stub",
  "gilrs",
+ "patch",
  "png",
  "rfd",
  "scripting",

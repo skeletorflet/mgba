@@ -28,6 +28,7 @@ cpal = "0.18.2"
 debugger-tools = { path = "../ports/debugger-tools" }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 feature-ffmpeg = { path = "../ports/feature-ffmpeg", optional = true }
+feature-gui = { path = "../ports/feature-gui" }
 frontend-input = { path = "../ports/frontend-input" }
 gb-core = { path = "../ports/gb-core" }
 gb-machine = { path = "../ports/gb-machine" }
@@ -42,6 +43,7 @@ gba-memory = { path = "../ports/gba-memory" }
 gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
 gdb-stub = { path = "../ports/gdb-stub" }
+patch = { path = "../ports/patch" }
 png = "0.18"
 rfd = "0.17"
 scripting = { path = "../ports/scripting" }

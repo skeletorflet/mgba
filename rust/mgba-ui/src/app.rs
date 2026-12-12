@@ -6,14 +6,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use frontend_input::Action;
+use feature_gui::remap::{GuiInputKeys, RemapData, RemapMenu};
+use frontend_input::{Action, BINDING_CONTROLLER, BINDING_KEY, InputMap};
 
 use crate::audio::{self, Output as AudioOutput};
 use crate::cheats::Cheats;
 use crate::debugger::{Debugger, Request as DebugRequest};
 use crate::emulator::{Emulator, PlatformKind, write_image};
 use crate::gamepad::Gamepad;
-use crate::input::Input;
+use crate::input::{Input, map_key};
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
 #[cfg(feature = "ffmpeg")]
 use crate::recorder::Recorder;
@@ -26,6 +27,14 @@ const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
 const MAX_CATCH_UP: u32 = 4;
 /// How often an in-memory save medium is compared against its `.sav` file.
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The remap menu's interface map; this frontend has no interface key actions to bind.
+fn empty_interface_map() -> InputMap {
+    InputMap::new(frontend_input::PlatformInfo::new(
+        "gba",
+        std::iter::empty::<String>(),
+    ))
+}
 
 /// The main window state.
 pub struct App {
@@ -53,6 +62,11 @@ pub struct App {
     error: Option<String>,
     show_about: bool,
     show_cheats: bool,
+    show_remap: bool,
+    remap_source: usize,
+    remap_menu: Option<RemapMenu>,
+    remap_capture: Option<usize>,
+    remap_message: String,
     cheat_input: String,
     cheat_error: Option<String>,
     notice: String,
@@ -87,6 +101,11 @@ impl App {
         });
         let settings_path = Settings::path();
         let rewind = Rewind::new(settings.rewind_frames as usize);
+        let input = Input::with_settings(&settings);
+        let mut gamepad = Gamepad::open().ok();
+        if let Some(gamepad) = gamepad.as_mut() {
+            gamepad.apply_bindings(&settings.keyboard_bindings, &settings.controller_bindings);
+        }
         let mut app = Self {
             emulator: None,
             rom_path: None,
@@ -94,8 +113,8 @@ impl App {
             debugger: Debugger::new(),
             script: None,
             script_errors: Rc::new(RefCell::new(Vec::new())),
-            input: Input::new(),
-            gamepad: Gamepad::open().ok(),
+            input,
+            gamepad,
             pad_keys: 0,
             settings,
             settings_path,
@@ -112,6 +131,11 @@ impl App {
             error: startup_error,
             show_about: false,
             show_cheats: false,
+            show_remap: false,
+            remap_source: 0,
+            remap_menu: None,
+            remap_capture: None,
+            remap_message: String::new(),
             cheat_input: String::new(),
             cheat_error: None,
             notice: String::new(),
@@ -399,13 +423,29 @@ impl App {
     fn set_model(&mut self, model: Option<&str>) {
         self.settings.model = model.map(str::to_owned);
         self.settings_dirty = true;
+        self.reload_current();
+    }
+
+    /// Stores a boot ROM path and reloads the current cartridge with it.
+    fn set_bios(&mut self, path: Option<PathBuf>) {
+        self.settings.bios_path = path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        self.settings_dirty = true;
+        match path {
+            Some(path) => self.notice = format!("BIOS: {}", path.display()),
+            None => self.notice = "BIOS cleared; the cores skip the boot ROM".to_owned(),
+        }
+        self.reload_current();
+    }
+
+    /// Reopens the current cartridge with the persisted model/BIOS/patch settings.
+    fn reload_current(&mut self) {
         let Some(path) = self.rom_path.clone() else {
             return;
         };
-        match Emulator::open_gui(&path, model) {
-            Ok(emulator) => self.install(emulator, Some(path)),
-            Err(message) => self.error = Some(message),
-        }
+        let patch = crate::patcher::sidecar(&path);
+        self.open_rom_with_patch(&path, patch.as_deref());
     }
 
     /// Resizes the window to the framebuffer at `scale` and remembers the choice.
@@ -419,14 +459,63 @@ impl App {
         )));
     }
 
+    /// Opens a ROM, applying a sidecar `.ips`/`.ups` when one sits next to it.
     fn open_rom(&mut self, path: &Path) {
-        match Emulator::open_gui(path, self.settings.model.as_deref()) {
+        let patch = crate::patcher::sidecar(path);
+        self.open_rom_with_patch(path, patch.as_deref());
+    }
+
+    /// Opens a ROM after applying `patch`, if given, and the persisted BIOS.
+    fn open_rom_with_patch(&mut self, path: &Path, patch: Option<&Path>) {
+        let mut rom = match Emulator::read_rom(path) {
+            Ok(rom) => rom,
+            Err(message) => {
+                self.error = Some(message);
+                return;
+            }
+        };
+        let mut warnings = Vec::new();
+        let mut applied = None;
+        if let Some(patch_path) = patch {
+            match crate::patcher::apply_file(&rom, patch_path) {
+                Ok(result) => {
+                    applied = Some(format!("{} patch {}", result.label(), patch_path.display()));
+                    rom = result.rom;
+                }
+                Err(message) => warnings.push(message),
+            }
+        }
+        let mut bios = match self.settings.bios_path.as_deref().map(Path::new) {
+            Some(path) => match Emulator::read_bios(path) {
+                Ok(bios) => Some(bios),
+                Err(message) => {
+                    warnings.push(message);
+                    None
+                }
+            },
+            None => None,
+        };
+        let model = self.settings.model.clone();
+        let mut result = Emulator::from_rom_gui(rom.clone(), model.as_deref(), bios.as_deref());
+        if result.is_err() && bios.is_some() {
+            let message = result.err().unwrap_or_default();
+            warnings.push(format!("{message}; continuing without the BIOS"));
+            bios = None;
+            result = Emulator::from_rom_gui(rom, model.as_deref(), None);
+        }
+        match result {
             Ok(emulator) => {
-                self.notice = format!("loaded {}", path.display());
-                self.error = None;
+                let bios_note = if bios.is_some() { " with BIOS" } else { "" };
+                let patch_note =
+                    applied.map_or_else(String::new, |applied| format!(" [{applied}]"));
+                self.notice = format!("loaded {}{bios_note}{patch_note}", path.display());
+                self.error = (!warnings.is_empty()).then(|| warnings.join("; "));
                 self.install(emulator, Some(path.to_path_buf()));
             }
-            Err(message) => self.error = Some(message),
+            Err(message) => {
+                warnings.push(message);
+                self.error = Some(warnings.join("; "));
+            }
         }
     }
 
@@ -437,6 +526,35 @@ impl App {
             .pick_file()
         {
             self.open_rom(&path);
+        }
+    }
+
+    /// `File > Open ROM with Patch…`: pick the cartridge, then the `.ips`/`.ups` file.
+    fn open_patch_dialog(&mut self) {
+        let Some(rom) = rfd::FileDialog::new()
+            .add_filter("Game Boy / Game Boy Advance", &["gb", "gbc", "gba"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(patch) = rfd::FileDialog::new()
+            .add_filter("IPS/UPS patch", &["ips", "ups", "bps"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_rom_with_patch(&rom, Some(&patch));
+    }
+
+    fn bios_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Boot ROM", &["bin", "rom", "bios"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        {
+            self.set_bios(Some(path));
         }
     }
 
@@ -820,6 +938,30 @@ impl App {
                         ui.close();
                         self.open_dialog();
                     }
+                    if ui.button("Open ROM with Patch…").clicked() {
+                        ui.close();
+                        self.open_patch_dialog();
+                    }
+                    ui.separator();
+                    if ui.button("Select BIOS…").clicked() {
+                        ui.close();
+                        self.bios_dialog();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.settings.bios_path.is_some(),
+                            egui::Button::new("Clear BIOS"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.set_bios(None);
+                    }
+                    if let Some(path) = self.settings.bios_path.as_deref() {
+                        ui.small(format!("BIOS: {path}"));
+                    } else {
+                        ui.small("BIOS: not selected");
+                    }
                     ui.separator();
                     if ui.button("Quit").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -999,6 +1141,12 @@ impl App {
                     {
                         ui.close();
                         self.show_cheats = true;
+                    }
+                    if ui.button("Input remapping…").clicked() {
+                        ui.close();
+                        self.show_remap = true;
+                        self.remap_message.clear();
+                        self.build_remap_menu();
                     }
                     if ui
                         .add_enabled(loaded, egui::Button::new("Run Lua script…"))
@@ -1222,6 +1370,222 @@ impl App {
         }
     }
 
+    /// Builds the remap menu for the selected input source from the live key map.
+    fn build_remap_menu(&mut self) {
+        let sources = frontend_input::input_key_sources();
+        let source = sources[self.remap_source.min(sources.len() - 1)].clone();
+        let keys = GuiInputKeys {
+            name: source.name,
+            id: source.id,
+            key_names: source.key_names,
+        };
+        let interface = empty_interface_map();
+        self.remap_menu = Some(RemapMenu::new(self.input.map(), &interface, &keys));
+    }
+
+    /// Feeds the key or controller button pressed while the remap window waits into its row.
+    fn capture_remap(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.remap_capture else {
+            return;
+        };
+        if self.remap_source == 0 {
+            let mut cancelled = false;
+            let captured = ctx.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } = event
+                    {
+                        if *key == egui::Key::Escape {
+                            cancelled = true;
+                            return None;
+                        }
+                        return map_key(*key).map(|key| key.index());
+                    }
+                }
+                None
+            });
+            if cancelled {
+                self.remap_capture = None;
+                self.remap_message = "Remap cancelled".to_owned();
+                return;
+            }
+            if let Some(binding) = captured {
+                self.set_remap_binding(index, binding);
+            }
+        } else if let Some(binding) = self.gamepad.as_mut().and_then(Gamepad::take_capture) {
+            self.set_remap_binding(index, binding);
+        }
+    }
+
+    fn set_remap_binding(&mut self, index: usize, binding: i32) {
+        self.remap_capture = None;
+        let Some(menu) = self.remap_menu.as_mut() else {
+            return;
+        };
+        let Some(item) = menu.items.get_mut(index) else {
+            return;
+        };
+        item.state = (binding + 1) as u32;
+        self.remap_message = format!("{}: {:?}", item.title, binding);
+    }
+
+    /// Writes the menu's bindings into the live mapper and the settings file.
+    fn apply_remap(&mut self, mut menu: RemapMenu) {
+        let mut interface = empty_interface_map();
+        let report = menu.apply(self.input.map_mut(), &mut interface);
+        let keyboard = crate::input::bindings(self.input.map(), BINDING_KEY);
+        let controller = crate::input::bindings(self.input.map(), BINDING_CONTROLLER);
+        self.settings.keyboard_bindings.clone_from(&keyboard);
+        self.settings.controller_bindings.clone_from(&controller);
+        self.settings_dirty = true;
+        if let Some(gamepad) = self.gamepad.as_mut() {
+            gamepad.apply_bindings(&keyboard, &controller);
+        }
+        let sources = frontend_input::input_key_sources();
+        let names = &sources[self.remap_source.min(sources.len() - 1)].key_names;
+        let mut conflicts = Vec::new();
+        for conflict in report.game_conflicts {
+            let name = names
+                .get(conflict.key as usize)
+                .and_then(Option::as_deref)
+                .unwrap_or("Unmapped");
+            conflicts.push(format!(
+                "{name} is bound to {} actions",
+                conflict.slots.len()
+            ));
+        }
+        self.remap_message = if conflicts.is_empty() {
+            "Bindings saved".to_owned()
+        } else {
+            format!("Bindings saved with conflicts: {}", conflicts.join("; "))
+        };
+        self.notice = self.remap_message.clone();
+        self.remap_menu = Some(menu);
+    }
+
+    fn remap_window(&mut self, ctx: &egui::Context) {
+        if !self.show_remap {
+            if self.remap_capture.take().is_some() {
+                self.input.release_all();
+                self.pad_keys = 0;
+                if let Some(gamepad) = self.gamepad.as_mut() {
+                    gamepad.release();
+                }
+            }
+            return;
+        }
+        if self.remap_menu.is_none() {
+            self.build_remap_menu();
+        }
+        self.capture_remap(ctx);
+        let Some(menu) = self.remap_menu.take() else {
+            return;
+        };
+        let mut open = self.show_remap;
+        let mut switch_source = None;
+        let mut capture_request = None;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("Input remapping")
+            .open(&mut open)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, source) in frontend_input::input_key_sources().iter().enumerate() {
+                        if ui.radio(self.remap_source == index, &source.name).clicked()
+                            && self.remap_source != index
+                        {
+                            switch_source = Some(index);
+                        }
+                    }
+                });
+                ui.small("Click an action, then press the new key or controller button.");
+                ui.separator();
+                for (index, item) in menu.items.iter().enumerate() {
+                    if item.readonly {
+                        ui.label(egui::RichText::new(&item.title).strong());
+                        continue;
+                    }
+                    match item.data {
+                        RemapData::Save => {
+                            if ui.button(&item.title).clicked() {
+                                save = true;
+                            }
+                        }
+                        RemapData::Cancel => {
+                            if ui.button(&item.title).clicked() {
+                                cancel = true;
+                            }
+                        }
+                        RemapData::GameKey(_) | RemapData::InterfaceKey(_) => {
+                            let binding = item
+                                .valid_states
+                                .as_ref()
+                                .and_then(|states| states.get(item.state as usize))
+                                .and_then(Option::as_deref)
+                                .unwrap_or("Unmapped");
+                            let label = format!("{}: {binding}", item.title);
+                            let waiting = self.remap_capture == Some(index);
+                            let text = if waiting { "Press…" } else { label.as_str() };
+                            if ui
+                                .add_enabled(self.remap_capture.is_none(), egui::Button::new(text))
+                                .clicked()
+                            {
+                                capture_request = Some(index);
+                            }
+                        }
+                        RemapData::None => {}
+                    }
+                }
+                if !self.remap_message.is_empty() {
+                    ui.separator();
+                    ui.label(&self.remap_message);
+                }
+            });
+        self.remap_menu = Some(menu);
+        if let Some(index) = switch_source {
+            self.remap_source = index;
+            self.remap_capture = None;
+            self.build_remap_menu();
+        }
+        if let Some(index) = capture_request {
+            self.input.release_all();
+            self.pad_keys = 0;
+            if let Some(gamepad) = self.gamepad.as_mut() {
+                gamepad.release();
+            }
+            if self.remap_source == 0 {
+                self.remap_capture = Some(index);
+                self.remap_message = "Press a keyboard key (Escape cancels)".to_owned();
+            } else if self.gamepad.is_some() {
+                if let Some(gamepad) = self.gamepad.as_mut() {
+                    gamepad.start_capture();
+                }
+                self.remap_capture = Some(index);
+                self.remap_message = "Press a controller button".to_owned();
+            } else {
+                self.remap_message = "No controller connected".to_owned();
+            }
+        }
+        if save {
+            let Some(menu) = self.remap_menu.take() else {
+                return;
+            };
+            self.apply_remap(menu);
+        }
+        if cancel {
+            open = false;
+        }
+        self.show_remap = open;
+        if !open {
+            self.remap_capture = None;
+        }
+    }
+
     fn error_window(&mut self, ctx: &egui::Context) {
         let Some(message) = self.error.clone() else {
             return;
@@ -1259,6 +1623,7 @@ impl App {
                 ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
                 ui.monospace("F11: debugger window");
                 ui.monospace("F12: screenshot (PNG)");
+                ui.monospace("Tools > Input remapping: rebind keyboard/controller actions");
                 ui.monospace("Tools > Record video: FFV1/Matroska, 60 fps, no audio");
 
                 let (width, height) = self.image_size;
@@ -1271,6 +1636,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        let capturing = self.remap_capture.is_some();
         if !ctx.input(|input| input.focused) {
             // Keyboards release through `Input::events`; the pad has to do it itself.
             self.pad_keys = 0;
@@ -1278,9 +1644,14 @@ impl eframe::App for App {
                 gamepad.release();
             }
         } else if let Some(gamepad) = self.gamepad.as_mut() {
-            self.pad_keys = gamepad.poll();
+            let keys = gamepad.poll();
+            self.pad_keys = if capturing { 0 } else { keys };
         }
-        let actions = self.input.events(&ctx);
+        let actions = if capturing {
+            Vec::new()
+        } else {
+            self.input.events(&ctx)
+        };
         self.handle_actions(&ctx, actions);
 
         let now = Instant::now();
@@ -1320,6 +1691,7 @@ impl eframe::App for App {
         self.status_bar(root);
         self.view(root);
         self.cheats_window(&ctx);
+        self.remap_window(&ctx);
         self.debugger_window(&ctx);
         self.error_window(&ctx);
         self.about_window(&ctx);

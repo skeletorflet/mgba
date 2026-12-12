@@ -14,12 +14,18 @@
 //! model=CGB
 //! sgbBorder=0
 //! rewindFrames=600
+//! bios=C:\bios\gba_bios.bin
+//! keyboard=0:23,1:24,2:2,3:3,4:7,5:6,6:5,7:4,8:18,9:0
+//! controller=0:0,1:1,2:6,3:4,4:14,5:13,6:11,7:12,8:9,9:10
 //! ```
 //!
-//! Load is total: a missing or malformed file yields the defaults, unknown keys are ignored, and
-//! out-of-range values are clamped rather than rejected.
+//! The binding lines are `slot:key` pairs for the game input map, stored in the order the
+//! remap window writes them; an empty list means the SDL 2 defaults.
 
 use std::path::{Path, PathBuf};
+
+/// One remapped input slot: the game action index and its binding.
+pub type Binding = (i32, i32);
 
 /// The frontend values mGBA keeps across runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +45,12 @@ pub struct Settings {
     pub sgb_border: bool,
     /// Frames of rewind history kept in memory (`0` disables rewind).
     pub rewind_frames: u32,
+    /// Boot ROM image for the current platform, persisted between runs.
+    pub bios_path: Option<String>,
+    /// Game-action keyboard bindings (`slot:key` pairs); empty keeps the SDL defaults.
+    pub keyboard_bindings: Vec<Binding>,
+    /// Game-action controller bindings (`slot:button` pairs); empty keeps the SDL defaults.
+    pub controller_bindings: Vec<Binding>,
 }
 
 /// Most rewind history the settings accept; 1200 frames is 20 seconds and, for a Game Boy
@@ -55,6 +67,9 @@ impl Default for Settings {
             model: None,
             sgb_border: false,
             rewind_frames: 600,
+            bios_path: None,
+            keyboard_bindings: Vec::new(),
+            controller_bindings: Vec::new(),
         }
     }
 }
@@ -127,6 +142,12 @@ impl Settings {
                         settings.rewind_frames = frames.min(MAX_REWIND_FRAMES);
                     }
                 }
+                "bios" => {
+                    let value = value.trim();
+                    settings.bios_path = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "keyboard" => settings.keyboard_bindings = parse_bindings(value),
+                "controller" => settings.controller_bindings = parse_bindings(value),
                 _ => {}
             }
         }
@@ -146,6 +167,21 @@ impl Settings {
         text.push_str(&format!("model={}\n", self.model.as_deref().unwrap_or("")));
         text.push_str(&format!("sgbBorder={}\n", u8::from(self.sgb_border)));
         text.push_str(&format!("rewindFrames={}\n", self.rewind_frames));
+        if let Some(bios) = self.bios_path.as_deref() {
+            text.push_str(&format!("bios={bios}\n"));
+        }
+        if !self.keyboard_bindings.is_empty() {
+            text.push_str(&format!(
+                "keyboard={}\n",
+                format_bindings(&self.keyboard_bindings)
+            ));
+        }
+        if !self.controller_bindings.is_empty() {
+            text.push_str(&format!(
+                "controller={}\n",
+                format_bindings(&self.controller_bindings)
+            ));
+        }
         text
     }
 
@@ -202,6 +238,26 @@ fn normalise_model(value: &str) -> Option<String> {
     }
 }
 
+/// Parses a `slot:key,slot:key` binding list, dropping malformed pairs.
+fn parse_bindings(value: &str) -> Vec<Binding> {
+    value
+        .split(',')
+        .filter_map(|pair| {
+            let (slot, key) = pair.trim().split_once(':')?;
+            Some((slot.trim().parse().ok()?, key.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// Formats a binding list the way [`parse_bindings`] reads it.
+fn format_bindings(bindings: &[Binding]) -> String {
+    bindings
+        .iter()
+        .map(|(slot, key)| format!("{slot}:{key}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +272,9 @@ mod tests {
             model: Some("CGB".to_owned()),
             sgb_border: true,
             rewind_frames: 300,
+            bios_path: Some("C:/bios/gb_bios.bin".to_owned()),
+            keyboard_bindings: vec![(0, 23), (1, 24)],
+            controller_bindings: vec![(0, 0), (1, 1)],
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
     }

@@ -41,23 +41,30 @@ pub enum Emulator {
 
 impl Emulator {
     /// Loads a ROM from disk and optionally forces the Game Boy model.
-    pub fn open_with_model(path: &Path, model: Option<&str>) -> Result<Self, String> {
+    pub fn open_with_model(
+        path: &Path,
+        model: Option<&str>,
+        bios: Option<&[u8]>,
+    ) -> Result<Self, String> {
         let rom = Self::read_rom(path)?;
-        Self::from_rom_with_model(rom, model)
+        Self::from_rom_with_model(rom, model, bios)
     }
 
-    /// Loads a ROM the way the window does: the forced model only applies to Game Boy
-    /// cartridges, so a persisted model never blocks opening a Game Boy Advance game.
-    pub fn open_gui(path: &Path, model: Option<&str>) -> Result<Self, String> {
-        let rom = Self::read_rom(path)?;
+    /// Builds the machine for already-read ROM bytes with the window's model rule.
+    pub fn from_rom_gui(
+        rom: Vec<u8>,
+        model: Option<&str>,
+        bios: Option<&[u8]>,
+    ) -> Result<Self, String> {
         if is_gba_rom(&rom) {
-            Self::from_rom_with_model(rom, None)
+            Self::from_rom_with_model(rom, None, bios)
         } else {
-            Self::from_rom_with_model(rom, model)
+            Self::from_rom_with_model(rom, model, bios)
         }
     }
 
-    fn read_rom(path: &Path) -> Result<Vec<u8>, String> {
+    /// Reads a ROM image from disk.
+    pub fn read_rom(path: &Path) -> Result<Vec<u8>, String> {
         let rom = std::fs::read(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         if rom.is_empty() {
@@ -66,15 +73,29 @@ impl Emulator {
         Ok(rom)
     }
 
+    /// Reads a boot ROM image from disk.
+    pub fn read_bios(path: &Path) -> Result<Vec<u8>, String> {
+        let bios = std::fs::read(path)
+            .map_err(|error| format!("cannot read BIOS {}: {error}", path.display()))?;
+        if bios.is_empty() {
+            return Err(format!("the BIOS {} is empty", path.display()));
+        }
+        Ok(bios)
+    }
+
     /// Creates the machine that matches `rom`, optionally forcing the Game Boy model.
-    pub fn from_rom_with_model(rom: Vec<u8>, model: Option<&str>) -> Result<Self, String> {
+    pub fn from_rom_with_model(
+        rom: Vec<u8>,
+        model: Option<&str>,
+        bios: Option<&[u8]>,
+    ) -> Result<Self, String> {
         if is_gba_rom(&rom) {
             if model.is_some() {
                 return Err("--model is a Game Boy option".to_owned());
             }
-            GbaSession::new(rom).map(|session| Self::Gba(Box::new(session)))
+            GbaSession::new(rom, bios).map(|session| Self::Gba(Box::new(session)))
         } else {
-            GbSession::new(rom, model).map(|session| Self::Gb(Box::new(session)))
+            GbSession::new(rom, model, bios).map(|session| Self::Gb(Box::new(session)))
         }
     }
 
