@@ -3,7 +3,8 @@
 //! A ROM path is optional; without one the window opens empty and File > Open ROM… loads a
 //! cartridge. `--smoke N` runs N frames headlessly (no window, no event loop), exercises the
 //! audio dry run, the save-game round trip, the settings file, the savestate/cheat paths,
-//! rewind determinism and a PNG screenshot, prints the frame count and exits 0 for CI.
+//! rewind determinism, the debugger (memory read/write/restore, breakpoint/watchpoint models
+//! and a single step) and a PNG screenshot, prints the frame count and exits 0 for CI.
 //!
 //! With `--features ffmpeg` the smoke run also encodes a short FFV1/Matroska recording and
 //! decodes it back, checking the frame count and dimensions. Building that feature needs the
@@ -20,6 +21,7 @@
 mod app;
 mod audio;
 mod cheats;
+mod debugger;
 mod emulator;
 mod gamepad;
 mod gb;
@@ -368,6 +370,7 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     println!("frames: {frames}");
     audio.report();
 
+    debugger_check(rom, args)?;
     // Rewind determinism: run 30 frames with capture, restore frame 20 and compare the
     // framebuffer hash with a fresh 20-frame run.
     rewind_check(rom, args)?;
@@ -530,6 +533,19 @@ fn smoke_emulator(rom: &Path, args: &Args) -> Result<Emulator, String> {
         emulator.set_sgb_border(true);
     }
     Ok(emulator)
+}
+
+/// Runs the debugger smoke check on a freshly started machine.
+///
+/// Covers the pause state (the headless run is stopped), a raw memory read/write/restore, the
+/// write-watchpoint and execution-breakpoint models, and single-stepping one instruction.
+fn debugger_check(rom: &Path, args: &Args) -> Result<(), String> {
+    let mut emulator = smoke_emulator(rom, args)?;
+    for _ in 0..5 {
+        emulator.run_frame();
+    }
+    println!("{}", debugger::smoke(&mut emulator)?);
+    Ok(())
 }
 
 /// Runs 30 frames with rewind capture, restores frame 20, and compares the on-screen frame with

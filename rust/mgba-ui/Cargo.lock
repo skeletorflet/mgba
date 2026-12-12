@@ -459,6 +459,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
+name = "debugger-tools"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1030,6 +1037,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdb-stub"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1490,8 +1504,10 @@ name = "mgba-ui"
 version = "0.1.0"
 dependencies = [
  "arm-core",
+ "arm-decoder",
  "arm-isa",
  "cpal",
+ "debugger-tools",
  "eframe",
  "feature-ffmpeg",
  "frontend-input",
@@ -1506,10 +1522,12 @@ dependencies = [
  "gba-memory",
  "gba-software-renderer",
  "gba-video",
+ "gdb-stub",
  "gilrs",
  "png",
  "rfd",
  "scripting",
+ "sm83-decoder",
 ]
 
 [[package]]
@@ -2494,6 +2512,13 @@ dependencies = [
 
 [[package]]
 name = "sm83"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "sm83-decoder"
 version = "0.1.0"
 dependencies = [
  "cc",

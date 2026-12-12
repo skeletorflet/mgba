@@ -216,6 +216,14 @@ impl Emulator {
         }
     }
 
+    /// Drains the audio the stepped instructions produced without a whole frame.
+    pub fn drain_audio(&mut self) {
+        match self {
+            Self::Gb(session) => session.drain_audio(),
+            Self::Gba(session) => session.drain_audio(),
+        }
+    }
+
     /// The cartridge's save media, if it has any.
     pub fn save_media(&mut self) -> Option<Vec<u8>> {
         match self {
@@ -510,6 +518,22 @@ impl Emulator {
         match self {
             Self::Gb(session) => session.core.read_register(name),
             Self::Gba(session) => session.core.read_register(name),
+        }
+    }
+
+    /// The address of the instruction the CPU is about to execute.
+    ///
+    /// The ARM core keeps the pipeline PC in `r15` (`instruction + 8` in ARM mode, `+ 4` in
+    /// Thumb mode); the SM83 exposes the next instruction address directly.
+    pub fn pc_address(&mut self) -> u32 {
+        match self {
+            Self::Gb(session) => session.core.read_register("pc").unwrap_or(0) as u32,
+            Self::Gba(session) => {
+                let pc = session.core.read_register("pc").unwrap_or(0) as u32;
+                let cpsr = session.core.read_register("cpsr").unwrap_or(0) as u32;
+                let width = if cpsr & 0x20 != 0 { 4 } else { 8 };
+                pc.wrapping_sub(width)
+            }
         }
     }
 

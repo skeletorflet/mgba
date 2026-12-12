@@ -166,6 +166,14 @@ impl GbaSession {
     /// Advances one frame and hands its audio to [`GbaSession::audio_samples`].
     pub fn run_frame(&mut self) {
         self.core.run_frame();
+        self.drain_audio();
+    }
+
+    /// Moves the audio produced since the last drain into [`GbaSession::audio_samples`].
+    ///
+    /// The debugger steps instructions without running a whole frame, so it drains the audio
+    /// buffer itself; without that the buffer would grow unbounded while stepping.
+    pub fn drain_audio(&mut self) {
         self.samples.clear();
         if let Some(system) = self.core.system_mut() {
             self.samples.extend(

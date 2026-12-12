@@ -10,6 +10,7 @@ use frontend_input::Action;
 
 use crate::audio::{self, Output as AudioOutput};
 use crate::cheats::Cheats;
+use crate::debugger::{Debugger, Request as DebugRequest};
 use crate::emulator::{Emulator, PlatformKind, write_image};
 use crate::gamepad::Gamepad;
 use crate::input::Input;
@@ -31,6 +32,7 @@ pub struct App {
     emulator: Option<Rc<RefCell<Emulator>>>,
     rom_path: Option<PathBuf>,
     cheats: Option<Cheats>,
+    debugger: Debugger,
     script: Option<Runtime>,
     script_errors: Rc<RefCell<Vec<String>>>,
     input: Input,
@@ -89,6 +91,7 @@ impl App {
             emulator: None,
             rom_path: None,
             cheats: kind.map(Cheats::new),
+            debugger: Debugger::new(),
             script: None,
             script_errors: Rc::new(RefCell::new(Vec::new())),
             input: Input::new(),
@@ -149,6 +152,7 @@ impl App {
             emulator.set_sgb_border(true);
         }
         self.cheats = Some(Cheats::new(emulator.kind()));
+        self.debugger.reset(emulator.kind());
         self.rom_path = rom_path;
         self.rewind = Rewind::new(self.settings.rewind_frames as usize);
         self.rewind.reset(&mut emulator, 0);
@@ -630,6 +634,7 @@ impl App {
                         self.audio_frames = 0;
                         self.frames_run = 0;
                         self.frame_dirty = true;
+                        self.debugger.clear_hit();
                     }
                 }
                 Action::SaveState(slot) => self.save_slot(slot),
@@ -646,7 +651,8 @@ impl App {
                         self.step_frame();
                     }
                 }
-                Action::AudioWait(_) | Action::Debugger | Action::None => {}
+                Action::AudioWait(_) | Action::None => {}
+                Action::Debugger => self.debugger.open = true,
                 Action::Rewind(down) => {
                     if down {
                         self.rewind_one();
@@ -658,16 +664,26 @@ impl App {
     }
 
     fn step_frame(&mut self) {
-        let Some(emulator) = self.emulator.as_ref() else {
+        let Some(emulator) = self.emulator.clone() else {
             return;
         };
         let keys = self.input.keys() | self.pad_keys;
         emulator.borrow_mut().set_keys(keys);
-        if let Some(script) = self.script.as_ref() {
+        let before = emulator.borrow().frame_counter();
+        let hooked = self.debugger.has_run_hooks();
+        let hit = if let Some(script) = self.script.as_ref() {
             script.run_frame();
+            None
         } else {
-            emulator.borrow_mut().run_frame();
-        }
+            let mut guard = emulator.borrow_mut();
+            let hit = self.debugger.run_frame(&mut guard);
+            if hooked {
+                // The instruction-stepping path never reaches the session's `run_frame`, so
+                // drain the audio the stepped instructions produced before it accumulates.
+                guard.drain_audio();
+            }
+            hit
+        };
         if let Some(cheats) = self.cheats.as_mut() {
             cheats.apply(&mut emulator.borrow_mut());
         }
@@ -681,28 +697,36 @@ impl App {
         if let Some(audio) = self.audio.as_mut() {
             audio.tick();
         }
-        self.frames_run += 1;
-        self.audio_frames += samples as u64;
-        if self.rewind.is_enabled() {
-            self.rewind.capture(
-                &mut emulator.borrow_mut(),
-                self.frames_run as u32,
-                self.audio_frames,
-            );
-        }
-        self.record_frame();
-        // Frameskip: present one frame out of `frameskip + 1`; the machine still runs all.
-        self.frameskip_counter += 1;
-        if self.frameskip_counter > self.settings.frameskip {
-            self.frameskip_counter = 0;
+        if emulator.borrow().frame_counter() != before {
+            self.frames_run += 1;
+            self.audio_frames += samples as u64;
+            if self.rewind.is_enabled() {
+                self.rewind.capture(
+                    &mut emulator.borrow_mut(),
+                    self.frames_run as u32,
+                    self.audio_frames,
+                );
+            }
+            self.record_frame();
+            // Frameskip: present one frame out of `frameskip + 1`; the machine still runs all.
+            self.frameskip_counter += 1;
+            if self.frameskip_counter > self.settings.frameskip {
+                self.frameskip_counter = 0;
+                self.frame_dirty = true;
+            }
+            self.fps_frames += 1;
+            let elapsed = self.fps_since.elapsed();
+            if elapsed >= Duration::from_millis(500) {
+                self.fps = self.fps_frames as f32 / elapsed.as_secs_f32();
+                self.fps_frames = 0;
+                self.fps_since = Instant::now();
+            }
+        } else {
             self.frame_dirty = true;
         }
-        self.fps_frames += 1;
-        let elapsed = self.fps_since.elapsed();
-        if elapsed >= Duration::from_millis(500) {
-            self.fps = self.fps_frames as f32 / elapsed.as_secs_f32();
-            self.fps_frames = 0;
-            self.fps_since = Instant::now();
+        if let Some(hit) = hit {
+            self.debugger.set_hit(hit);
+            self.set_paused(true);
         }
     }
 
@@ -963,6 +987,13 @@ impl App {
                 ui.menu_button("Tools", |ui| {
                     let loaded = self.emulator.is_some();
                     if ui
+                        .add_enabled(loaded, egui::Button::new("Debugger").shortcut_text("F11"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.debugger.open = true;
+                    }
+                    if ui
                         .add_enabled(loaded, egui::Button::new("Cheats…"))
                         .clicked()
                     {
@@ -1100,6 +1131,29 @@ impl App {
         });
     }
 
+    fn debugger_window(&mut self, ctx: &egui::Context) {
+        let request = self
+            .debugger
+            .window(ctx, self.emulator.as_ref(), &mut self.paused);
+        match request {
+            DebugRequest::None => {}
+            DebugRequest::Pause(paused) => {
+                if paused != self.paused {
+                    self.set_paused(paused);
+                }
+            }
+            DebugRequest::StepFrame => {
+                if self.paused {
+                    self.step_frame();
+                }
+            }
+            DebugRequest::Reset => {
+                self.handle_actions(ctx, vec![Action::Reset]);
+                self.debugger.clear_hit();
+            }
+        }
+    }
+
     fn cheats_window(&mut self, ctx: &egui::Context) {
         if !self.show_cheats {
             return;
@@ -1203,6 +1257,7 @@ impl App {
                 ui.monospace("Arrows: d-pad      Ctrl+P: pause");
                 ui.monospace("Ctrl+R: reset      F1-F9 / Shift+F1-F9: load/save slot");
                 ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
+                ui.monospace("F11: debugger window");
                 ui.monospace("F12: screenshot (PNG)");
                 ui.monospace("Tools > Record video: FFV1/Matroska, 60 fps, no audio");
 
@@ -1241,6 +1296,11 @@ impl eframe::App for App {
                 self.step_frame();
                 self.frame_accumulator -= FRAME_TIME;
                 advanced += 1;
+                if self.paused {
+                    // A breakpoint (or Ctrl+P) stopped the run mid-frame.
+                    self.frame_accumulator = Duration::ZERO;
+                    break;
+                }
             }
             self.update_texture(&ctx);
             ctx.request_repaint();
@@ -1260,6 +1320,7 @@ impl eframe::App for App {
         self.status_bar(root);
         self.view(root);
         self.cheats_window(&ctx);
+        self.debugger_window(&ctx);
         self.error_window(&ctx);
         self.about_window(&ctx);
 
