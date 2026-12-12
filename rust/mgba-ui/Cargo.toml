@@ -31,6 +31,7 @@ debugger-tools = { path = "../ports/debugger-tools" }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 feature-ffmpeg = { path = "../ports/feature-ffmpeg", optional = true }
 feature-gui = { path = "../ports/feature-gui" }
+feature-video-log = { path = "../ports/feature-video-log" }
 frontend-input = { path = "../ports/frontend-input" }
 gb-core = { path = "../ports/gb-core" }
 gb-machine = { path = "../ports/gb-machine" }
@@ -44,6 +45,7 @@ gilrs = "0.11.2"
 library = { path = "../ports/library" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 gba-bios = { path = "../ports/gba-bios" }
+gba-battlechip = { path = "../ports/gba-battlechip" }
 gba-cart-hardware = { path = "../ports/gba-cart-hardware" }
 gba-cheats = { path = "../ports/gba-cheats" }
 gba-core = { path = "../ports/gba-core" }
@@ -58,6 +60,7 @@ gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
 gdb-stub = { path = "../ports/gdb-stub" }
 mem-search = { path = "../ports/mem-search" }
+mgba-util = { path = "../mgba-util" }
  patch = { path = "../ports/patch" }
  lzma-rs = "0.3"
  vfs-extra = { path = "../ports/vfs-extra" }

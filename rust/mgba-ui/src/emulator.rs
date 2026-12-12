@@ -1,8 +1,12 @@
 //! One emulator type over the two machines, shaped for the GUI and the Lua bridge.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
+use feature_video_log::Logger;
 use gb_overrides::Override as GbOverride;
+use gba_battlechip::BattlechipGate;
 use gba_core::GbaCore;
 use gba_overrides::Override as GbaOverride;
 use scripting::{
@@ -11,7 +15,8 @@ use scripting::{
 
 use crate::audio::Sample;
 use crate::gb::GbSession;
-use crate::gba::{GbaSession, is_gba_rom};
+use crate::gba::{BattlechipStatus, GbaSession, is_gba_rom};
+use crate::sensors::SensorState;
 
 /// Whether the loaded cartridge runs on the GBA or the Game Boy core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +81,8 @@ pub struct VideoSnapshot {
     pub palette: Vec<u16>,
     /// The I/O block: Game Boy Advance words are little-endian, Game Boy is bytes from 0xFF00.
     pub io: Vec<u8>,
+    /// Sprite attribute table (Game Boy Advance: 1 KiB; Game Boy: 160 bytes).
+    pub oam: Vec<u8>,
     /// Whether the Game Boy is running in Color mode.
     pub cgb: bool,
 }
@@ -152,6 +159,228 @@ impl Emulator {
             GbaSession::new(rom, bios).map(|session| Self::Gba(Box::new(session)))
         } else {
             GbSession::new(rom, model, bios).map(|session| Self::Gb(Box::new(session)))
+        }
+    }
+
+    /// Boots a GBA BIOS with no cartridge (`File > Boot BIOS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the core's BIOS rejection message when the image is not a 16 KiB GBA boot ROM.
+    pub fn boot_gba_bios(bios: &[u8]) -> Result<Self, String> {
+        GbaSession::new_bios_only(bios).map(|session| Self::Gba(Box::new(session)))
+    }
+
+    /// `GBAYankROM` / `GBYankROM`: hides the cartridge until reset or reload.
+    pub fn yank_rom(&mut self) -> bool {
+        match self {
+            Self::Gb(session) => session.yank_rom(),
+            Self::Gba(session) => {
+                let Some(system) = session.core.system_mut() else {
+                    return false;
+                };
+                system.yank_rom();
+                true
+            }
+        }
+    }
+
+    /// Sets the GBA solar sensor level (`0..=10`).
+    pub fn set_solar_level(&mut self, level: u8) -> bool {
+        match self {
+            Self::Gba(session) => {
+                session.set_solar_level(level);
+                true
+            }
+            Self::Gb(_) => false,
+        }
+    }
+
+    /// The configured GBA solar level.
+    #[must_use]
+    pub fn solar_level(&self) -> Option<u8> {
+        match self {
+            Self::Gba(session) => Some(session.solar_level()),
+            Self::Gb(_) => None,
+        }
+    }
+
+    /// Samples the GBA solar sensor.
+    #[must_use]
+    pub fn luminance(&mut self) -> Option<u8> {
+        match self {
+            Self::Gba(session) => session.luminance(),
+            Self::Gb(_) => None,
+        }
+    }
+
+    /// Replaces the GBA tilt/gyroscope readings.
+    pub fn set_sensor_state(&mut self, state: SensorState) -> bool {
+        match self {
+            Self::Gba(session) => {
+                session.set_sensor_state(state);
+                true
+            }
+            Self::Gb(_) => false,
+        }
+    }
+
+    /// The GBA tilt/gyroscope readings.
+    #[must_use]
+    pub fn sensor_state(&self) -> Option<SensorState> {
+        match self {
+            Self::Gba(session) => Some(session.sensor_state()),
+            Self::Gb(_) => None,
+        }
+    }
+
+    /// `_GBACoreAdjustVideoLayer` over the session's tracked offsets.
+    pub fn set_video_layer_offset(&mut self, id: usize, x: i32, y: i32) -> bool {
+        match self {
+            Self::Gba(session) => {
+                session.set_video_layer_offset(id, x, y);
+                true
+            }
+            Self::Gb(_) => false,
+        }
+    }
+
+    /// Moves every GBA sprite by `(x, y)`.
+    pub fn set_obj_offset(&mut self, x: i32, y: i32) -> bool {
+        match self {
+            Self::Gba(session) => {
+                session.set_obj_offset(x, y);
+                true
+            }
+            Self::Gb(_) => false,
+        }
+    }
+
+    /// Moves one GBA hardware window by `(x, y)`.
+    pub fn set_window_offset(&mut self, index: usize, x: i32, y: i32) -> bool {
+        match self {
+            Self::Gba(session) => {
+                session.set_window_offset(index, x, y);
+                true
+            }
+            Self::Gb(_) => false,
+        }
+    }
+
+    /// The last applied offset for a layer id.
+    #[must_use]
+    pub fn layer_offset(&self, id: usize) -> (i32, i32) {
+        match self {
+            Self::Gba(session) => session.layer_offset(id),
+            Self::Gb(_) => (0, 0),
+        }
+    }
+
+    /// Clears every layer offset.
+    pub fn reset_layer_offsets(&mut self) {
+        if let Self::Gba(session) = self {
+            session.reset_layer_offsets();
+        }
+    }
+
+    /// Attaches the BattleChip Gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the serial unit's rejection message (usually a running link session).
+    pub fn attach_battlechip(&mut self, gate: BattlechipGate) -> Result<(), String> {
+        match self {
+            Self::Gba(session) => session.attach_battlechip(gate),
+            Self::Gb(_) => Err("the BattleChip Gate is a Game Boy Advance peripheral".to_owned()),
+        }
+    }
+
+    /// Removes the BattleChip Gate.
+    pub fn detach_battlechip(&mut self) {
+        if let Self::Gba(session) = self {
+            session.detach_battlechip();
+        }
+    }
+
+    /// The attached BattleChip Gate flavor and chip ID.
+    #[must_use]
+    pub fn battlechip_status(&self) -> Option<BattlechipStatus> {
+        match self {
+            Self::Gba(session) => session.battlechip_status(),
+            Self::Gb(_) => None,
+        }
+    }
+
+    /// Installs a Pocket Cam frame.
+    pub fn set_camera_image(
+        &mut self,
+        data: Vec<u8>,
+        stride: usize,
+        format: gb_machine::ColorFormat,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        match self {
+            Self::Gb(session) => session.set_camera_image(data, stride, format, width, height),
+            Self::Gba(_) => false,
+        }
+    }
+
+    /// Removes the Pocket Cam frame.
+    pub fn clear_camera_image(&mut self) -> bool {
+        match self {
+            Self::Gb(session) => session.clear_camera_image(),
+            Self::Gba(_) => false,
+        }
+    }
+
+    /// The installed camera frame's dimensions and layout.
+    #[must_use]
+    pub fn camera_frame(&self) -> Option<(u32, u32, usize, gb_machine::ColorFormat)> {
+        match self {
+            Self::Gb(session) => session.camera_frame(),
+            Self::Gba(_) => None,
+        }
+    }
+
+    /// The installed camera frame's pixels.
+    #[must_use]
+    pub fn camera_data(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Gb(session) => session.camera_data(),
+            Self::Gba(_) => None,
+        }
+    }
+
+    /// Installs the `.mvl` logging proxy.
+    pub fn install_video_log(&mut self, logger: Rc<RefCell<Logger>>) -> bool {
+        match self {
+            Self::Gb(session) => session.install_video_log(logger),
+            Self::Gba(session) => session.install_video_log(logger),
+        }
+    }
+
+    /// Removes the `.mvl` logging proxy.
+    pub fn remove_video_log(&mut self) {
+        match self {
+            Self::Gb(session) => session.remove_video_log(),
+            Self::Gba(session) => session.remove_video_log(),
+        }
+    }
+
+    /// `_GBACoreStartVideoLog` / `_GBCoreStartVideoLog`.
+    pub fn start_video_log(&mut self) {
+        match self {
+            Self::Gb(session) => session.core.start_video_log(),
+            Self::Gba(session) => session.core.start_video_log(),
+        }
+    }
+
+    /// `_GBACoreEndVideoLog` / `_GBCoreEndVideoLog`.
+    pub fn end_video_log(&mut self) {
+        match self {
+            Self::Gb(session) => session.core.end_video_log(),
+            Self::Gba(session) => session.core.end_video_log(),
         }
     }
 
@@ -933,6 +1162,7 @@ impl Emulator {
                     vram: system.vram.to_vec(),
                     palette: system.video.palette.to_vec(),
                     io: system.io.to_vec(),
+                    oam: system.oam.to_vec(),
                     cgb: system.model.is_cgb(),
                 })
             }
@@ -957,6 +1187,7 @@ impl Emulator {
                         .map(|bytes| u16::from_le_bytes(*bytes))
                         .collect(),
                     io,
+                    oam: system.host().oam.to_vec(),
                     cgb: false,
                 })
             }

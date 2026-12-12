@@ -24,6 +24,8 @@
 
 mod app;
 mod audio;
+mod battlechip;
+mod camera;
 mod cheats;
 mod debugger;
 mod effects;
@@ -43,6 +45,7 @@ mod link;
 mod log_view;
 mod lua;
 mod memory_view;
+mod oam_view;
 mod osd;
 mod overrides_dialog;
 mod patcher;
@@ -55,11 +58,13 @@ mod rom_file;
 mod rtc;
 mod save_game;
 mod save_view;
+mod sensors;
 mod settings;
 mod settings_dialog;
 mod shortcuts;
 mod state_history;
 mod states;
+mod video_log;
 mod video_view;
 
 use std::cell::RefCell;
@@ -553,6 +558,14 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     state_history::smoke()?;
     history_check(&core)?;
     video_view::smoke()?;
+    oam_view::smoke()?;
+    camera::smoke()?;
+    sensors::smoke()?;
+    battlechip::smoke()?;
+    video_log::smoke()?;
+    bios_check()?;
+    yank_check()?;
+    layer_check()?;
     settings_dialog::smoke()?;
     shortcuts::smoke()?;
     overrides_dialog::smoke()?;
@@ -680,6 +693,13 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
                 "pause".to_owned(),
                 "Ctrl+Shift+P".to_owned(),
             )]),
+            solar_level: 7,
+            sensor_tilt_x: 0.25,
+            sensor_tilt_y: -0.5,
+            sensor_gyro_z: 0.75,
+            battlechip_flavor: 5,
+            battlechip_chip_id: 0xBEEF,
+            battlechip_attached: true,
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);
@@ -1052,6 +1072,103 @@ fn history_check(core: &Rc<RefCell<Emulator>>) -> Result<(), String> {
          {second_frame})",
         first.len()
     );
+    Ok(())
+}
+
+/// Boots a synthetic GBA BIOS with no cartridge and checks that it starts the boot ROM path.
+fn bios_check() -> Result<(), String> {
+    let mut bios = vec![0u8; 0x4000];
+    for vector in 0..7 {
+        bios[vector * 4..vector * 4 + 4].copy_from_slice(&0xEA00_0000u32.to_le_bytes());
+    }
+    let mut emulator = Emulator::boot_gba_bios(&bios)?;
+    let before = emulator.frame_counter();
+    for _ in 0..3 {
+        emulator.run_frame();
+    }
+    if emulator.frame_counter() == before {
+        return Err("the BIOS-only machine did not advance a frame".to_owned());
+    }
+    if emulator.rom_size() != 0 {
+        return Err(format!(
+            "the BIOS-only machine reports a {} byte cartridge",
+            emulator.rom_size()
+        ));
+    }
+    println!(
+        "BIOS: booted without a cartridge, {} frames executed",
+        emulator.frame_counter() - before
+    );
+    Ok(())
+}
+
+/// Yanks the cartridge on synthetic machines and checks the cartridge window closes.
+fn yank_check() -> Result<(), String> {
+    for platform in [PlatformKind::Gba, PlatformKind::Gb] {
+        let mut rom = vec![0u8; 0x8000];
+        match platform {
+            PlatformKind::Gba => {
+                rom[0..4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+                rom[0xAC..0xB0].copy_from_slice(b"AGFE");
+                rom[0xB2] = 0x96;
+            }
+            PlatformKind::Gb => {
+                rom[0x100..0x104].copy_from_slice(&[0x00, 0xC3, 0x50, 0x01]);
+                rom[0x134..0x13C].copy_from_slice(b"SMOKEGB\0");
+            }
+        }
+        let mut emulator = Emulator::from_rom_with_model(rom, None, None)?;
+        if !emulator.yank_rom() {
+            return Err(format!("{platform:?} rejected the yank"));
+        }
+        if platform == PlatformKind::Gba && emulator.rom_size() != 0 {
+            return Err(format!(
+                "GBA still reports a {} byte cartridge after the yank",
+                emulator.rom_size()
+            ));
+        }
+        let before = emulator.frame_counter();
+        emulator.run_frame();
+        if emulator.frame_counter() == before {
+            return Err(format!("{platform:?} stopped after the yank"));
+        }
+        println!("yank: {platform:?} cartridge hidden and the machine keeps running");
+    }
+    Ok(())
+}
+
+/// Applies and clears GBA layer offsets on a synthetic machine.
+fn layer_check() -> Result<(), String> {
+    let mut rom = vec![0u8; 0x8000];
+    rom[0..4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+    rom[0xAC..0xB0].copy_from_slice(b"AGFE");
+    rom[0xB2] = 0x96;
+    let mut emulator = Emulator::from_rom_with_model(rom, None, None)?;
+    if !emulator.set_video_layer_offset(0, 1, 2)
+        || !emulator.set_obj_offset(12, -7)
+        || !emulator.set_window_offset(0, -3, 4)
+        || !emulator.set_window_offset(1, 5, -6)
+    {
+        return Err("the GBA session rejected a layer offset".to_owned());
+    }
+    if emulator.layer_offset(0) != (1, 2)
+        || emulator.layer_offset(4) != (12, -7)
+        || emulator.layer_offset(5) != (-3, 4)
+        || emulator.layer_offset(6) != (5, -6)
+    {
+        return Err(format!(
+            "layer offsets read back as {:?}/{:?}/{:?}",
+            emulator.layer_offset(4),
+            emulator.layer_offset(5),
+            emulator.layer_offset(6)
+        ));
+    }
+    emulator.reset_layer_offsets();
+    if emulator.layer_offset(4) != (0, 0) || emulator.layer_offset(5) != (0, 0) {
+        return Err("the layer offsets did not reset".to_owned());
+    }
+    emulator.run_frame();
+    println!("layers: OBJ and window offsets applied and cleared");
     Ok(())
 }
 

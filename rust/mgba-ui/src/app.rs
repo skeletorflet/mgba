@@ -10,6 +10,8 @@ use feature_gui::remap::{GuiInputKeys, RemapData, RemapMenu};
 use frontend_input::{Action, BINDING_CONTROLLER, BINDING_KEY, InputMap};
 
 use crate::audio::{self, Output as AudioOutput};
+use crate::battlechip::{BattlechipCommand, BattlechipPanel};
+use crate::camera::{CameraCommand, CameraPanel};
 use crate::cheats::Cheats;
 use crate::debugger::{Debugger, Request as DebugRequest};
 use crate::effects::{self, Effect};
@@ -24,6 +26,7 @@ use crate::link::{LinkSession, player2_keys};
 use crate::log_view::LogViewer;
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
 use crate::memory_view::MemoryViewer;
+use crate::oam_view::OamViewer;
 use crate::osd::{Kind as OsdKind, Osd};
 use crate::overrides_dialog::OverridesDialog;
 use crate::preview::Preview;
@@ -32,11 +35,13 @@ use crate::recorder::Recorder;
 use crate::rewind::Rewind;
 use crate::save_game::{Loaded as SaveLoaded, Persisted, SaveGame};
 use crate::save_view::SaveTools;
+use crate::sensors::{SensorChanges, SensorState, SensorWindow};
 use crate::settings::{FpsTarget, GbaRenderer, Settings};
 use crate::settings_dialog::{Action as SettingsAction, SettingsDialog};
 use crate::shortcuts;
 use crate::state_history::StateHistory;
 use crate::states;
+use crate::video_log::VideoLogRecorder;
 use crate::video_view::{AssetViewer, PaletteViewer};
 
 /// Never run more than this many frames in one UI update (avoids a spiral after a stall).
@@ -460,6 +465,20 @@ pub struct App {
     frame_history: FrameView,
     /// In-memory undo/redo states.
     state_history: StateHistory,
+    /// Solar sensor and tilt/gyro window.
+    sensors: SensorWindow,
+    /// BattleChip Gate configuration window.
+    battlechip: BattlechipPanel,
+    /// Pocket Cam image window.
+    camera: CameraPanel,
+    /// OAM/sprite table window.
+    oam_viewer: OamViewer,
+    /// GBA layer placement window state.
+    show_layers: bool,
+    obj_offset: (i32, i32),
+    window_offsets: [(i32, i32); 2],
+    /// The active `.mvl` recording.
+    video_log: Option<VideoLogRecorder>,
     /// The GIF export in progress, independent of the FFmpeg recorder.
     gif_recorder: Option<GifRecorder>,
     /// Emulated frames accumulated toward the next GIF frame.
@@ -606,6 +625,14 @@ impl App {
             library: LibraryView::default(),
             frame_history: FrameView::default(),
             state_history: StateHistory::new(state_history_depth),
+            sensors: SensorWindow::default(),
+            battlechip: BattlechipPanel::default(),
+            camera: CameraPanel::default(),
+            oam_viewer: OamViewer::default(),
+            show_layers: false,
+            obj_offset: (0, 0),
+            window_offsets: [(0, 0); 2],
+            video_log: None,
             gif_recorder: None,
             gif_accumulator: 0,
             #[cfg(feature = "ffmpeg")]
@@ -634,6 +661,7 @@ impl App {
 
     fn install(&mut self, mut emulator: Emulator, rom_path: Option<PathBuf>) {
         // Persist the cartridge that is being replaced before its machine is dropped.
+        self.stop_video_log();
         self.stop_link();
         self.stop_recording();
         self.stop_gif();
@@ -651,6 +679,13 @@ impl App {
         // The override databases are applied at reset, like mGBA's `GBAOverrideApply`.
         let overridden = crate::overrides_dialog::apply(&mut emulator, &self.settings);
         apply_core_toggles(&self.settings, &mut emulator);
+        self.apply_rom_sensors(&mut emulator);
+        if emulator.kind() == PlatformKind::Gba && self.settings.battlechip_attached {
+            let gate = crate::battlechip::build(&self.settings);
+            if let Err(message) = emulator.attach_battlechip(gate) {
+                self.warn(format!("BattleChip Gate not attached: {message}"));
+            }
+        }
         if self.sgb_border {
             emulator.set_sgb_border(true);
         }
@@ -680,6 +715,9 @@ impl App {
         self.frame_history.reset();
         self.overrides_dialog.open = false;
         self.show_printer = false;
+        self.camera.clear();
+        self.obj_offset = (0, 0);
+        self.window_offsets = [(0, 0); 2];
         self.osd.clear();
         self.osd_error = None;
         self.gba_gl_error = None;
@@ -711,6 +749,25 @@ impl App {
         if overridden {
             self.notice = format!("{} (cartridge overrides applied)", self.notice);
         }
+    }
+
+    /// Applies the persisted solar level and motion readings to a fresh machine.
+    ///
+    /// A per-cartridge `solar` override wins over the global level, matching the override
+    /// dialog's layering.
+    fn apply_rom_sensors(&self, emulator: &mut Emulator) {
+        let key = emulator.override_key();
+        let level = key
+            .as_deref()
+            .and_then(|key| self.settings.rom_override(key))
+            .and_then(|entry| entry.solar_level)
+            .unwrap_or(self.settings.solar_level);
+        emulator.set_solar_level(level);
+        emulator.set_sensor_state(SensorState {
+            tilt_x: self.settings.sensor_tilt_x,
+            tilt_y: self.settings.sensor_tilt_y,
+            gyro_z: self.settings.sensor_gyro_z,
+        });
     }
 
     /// Starts (or restarts) the audio pipeline for the current machine.
@@ -837,6 +894,182 @@ impl App {
         }
     }
 
+    /// `File > Boot BIOS`: starts the configured GBA BIOS without a cartridge.
+    fn boot_bios(&mut self) {
+        let Some(path) = self.settings.bios_path_gba.clone() else {
+            self.error =
+                Some("no GBA BIOS configured; choose File > BIOS > GBA BIOS… first".to_owned());
+            return;
+        };
+        if !Path::new(&path).is_file() {
+            self.error = Some(format!("the configured GBA BIOS {} is missing", path));
+            return;
+        }
+        match Emulator::read_bios(Path::new(&path)).and_then(|bios| Emulator::boot_gba_bios(&bios))
+        {
+            Ok(emulator) => {
+                self.install(emulator, None);
+                self.notify(format!("booting GBA BIOS: {path}"));
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// `Emulation > Yank game pak`.
+    fn yank_game_pak(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        if emulator.borrow_mut().yank_rom() {
+            self.notify("yanked the game pak; reset or reload to restore it");
+            self.frame_dirty = true;
+        } else {
+            self.error = Some("the machine has no cartridge to yank".to_owned());
+        }
+    }
+
+    /// Sets the live solar sensor level and remembers it globally.
+    fn set_solar_level(&mut self, level: u8) {
+        let level = level.min(10);
+        self.settings.solar_level = level;
+        self.settings_dirty = true;
+        if let Some(emulator) = self.emulator.as_ref() {
+            emulator.borrow_mut().set_solar_level(level);
+        }
+        self.notify(format!("solar level {level}"));
+    }
+
+    fn set_obj_offset(&mut self, x: i32, y: i32) {
+        self.obj_offset = (x, y);
+        if let Some(emulator) = self.emulator.as_ref() {
+            emulator.borrow_mut().set_obj_offset(x, y);
+        }
+        self.frame_dirty = true;
+    }
+
+    fn set_window_offset(&mut self, index: usize, x: i32, y: i32) {
+        if index < 2 {
+            self.window_offsets[index] = (x, y);
+        }
+        if let Some(emulator) = self.emulator.as_ref() {
+            emulator.borrow_mut().set_window_offset(index, x, y);
+        }
+        self.frame_dirty = true;
+    }
+
+    fn reset_layer_offsets(&mut self) {
+        self.obj_offset = (0, 0);
+        self.window_offsets = [(0, 0); 2];
+        if let Some(emulator) = self.emulator.as_ref() {
+            emulator.borrow_mut().reset_layer_offsets();
+        }
+        self.frame_dirty = true;
+        self.notify("cleared the GBA layer offsets");
+    }
+
+    /// Installs the configured BattleChip Gate and remembers the choice.
+    fn attach_battlechip(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        let gate = crate::battlechip::build(&self.settings);
+        match emulator.borrow_mut().attach_battlechip(gate) {
+            Ok(()) => {
+                self.settings.battlechip_attached = true;
+                self.settings_dirty = true;
+                self.battlechip.status = "attached".to_owned();
+                self.notify("BattleChip Gate attached");
+            }
+            Err(message) => {
+                self.battlechip.status = message.clone();
+                self.error = Some(message);
+            }
+        }
+    }
+
+    /// Removes the BattleChip Gate driver.
+    fn detach_battlechip(&mut self) {
+        if let Some(emulator) = self.emulator.as_ref() {
+            emulator.borrow_mut().detach_battlechip();
+        }
+        self.settings.battlechip_attached = false;
+        self.settings_dirty = true;
+        self.battlechip.status = "detached".to_owned();
+        self.notify("BattleChip Gate detached");
+    }
+
+    /// `File > Load camera image…`: decodes a PNG/BMP into a Pocket Cam frame.
+    fn load_camera_image(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("open a Game Boy ROM before loading a camera image".to_owned());
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Camera image", &["png", "bmp"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::camera::load(&path) {
+            Ok(loaded) => {
+                if !crate::camera::apply(&mut emulator.borrow_mut(), &loaded) {
+                    self.error = Some(format!(
+                        "{} uses the Pocket Cam, which only Game Boy cartridges have",
+                        path.display()
+                    ));
+                    return;
+                }
+                self.camera.set_loaded(path.clone(), &loaded);
+                self.camera.open = true;
+                self.notify(format!("loaded camera image: {}", path.display()));
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// Removes the injected camera frame.
+    fn clear_camera_image(&mut self) {
+        if let Some(emulator) = self.emulator.as_ref() {
+            emulator.borrow_mut().clear_camera_image();
+        }
+        self.camera.clear();
+        self.notify("cleared the camera image");
+    }
+
+    /// Starts recording the current machine to a `.mvl` file.
+    fn start_video_log(&mut self) {
+        if self.video_log.is_some() {
+            return;
+        }
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("open a ROM before recording a video log".to_owned());
+            return;
+        };
+        let path = self.output_path("mvl");
+        match VideoLogRecorder::start(&mut emulator.borrow_mut(), path.clone()) {
+            Ok(recorder) => {
+                self.video_log = Some(recorder);
+                self.notify(format!("recording video log: {}", path.display()));
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// Stops the `.mvl` recording and writes its footer.
+    fn stop_video_log(&mut self) {
+        let Some(recorder) = self.video_log.take() else {
+            return;
+        };
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        match recorder.stop(&mut emulator.borrow_mut()) {
+            Ok(()) => self.notify("video log written"),
+            Err(message) => self.error = Some(message),
+        }
+    }
+
     /// Moves `path` to the front of the recent list and persists it.
     fn record_recent(&mut self, path: &Path) {
         let before = self.settings.recent_roms.clone();
@@ -861,6 +1094,7 @@ impl App {
         if self.emulator.is_none() {
             return;
         }
+        self.stop_video_log();
         self.stop_link();
         self.stop_recording();
         self.stop_gif();
@@ -888,6 +1122,9 @@ impl App {
         self.rom_info = None;
         self.printer_preview = None;
         self.show_printer = false;
+        self.camera.clear();
+        self.obj_offset = (0, 0);
+        self.window_offsets = [(0, 0); 2];
         self.rewind = Rewind::new(self.settings.rewind_frames as usize);
         self.rewind_held = false;
         self.paused = false;
@@ -2488,6 +2725,8 @@ impl App {
         };
         let previous = self.state_snapshot();
         emulator.borrow_mut().reset();
+        self.obj_offset = (0, 0);
+        self.window_offsets = [(0, 0); 2];
         self.rewind.reset(&mut emulator.borrow_mut(), 0);
         self.reapply_core_toggles();
         self.audio_frames = 0;
@@ -2590,6 +2829,9 @@ impl App {
         }
         if emulator.borrow().frame_counter() != before {
             self.frames_run += 1;
+            if let Some(recorder) = self.video_log.as_mut() {
+                recorder.note_frame();
+            }
             self.audio_frames += samples as u64;
             self.frame_history
                 .record(frame_started.elapsed(), emulator.borrow().frame_cycles());
@@ -3040,6 +3282,31 @@ impl App {
                             ));
                         }
                     });
+                    if ui
+                        .button("Boot BIOS (no cartridge)")
+                        .on_hover_text(
+                            self.settings
+                                .bios_path_gba
+                                .as_deref()
+                                .map_or("Configure File > BIOS > GBA BIOS… first", |path| path),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.boot_bios();
+                    }
+                    let gb = self
+                        .emulator
+                        .as_ref()
+                        .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gb);
+                    if ui
+                        .add_enabled(gb, egui::Button::new("Load camera image…"))
+                        .on_disabled_hover_text("the Pocket Cam is a Game Boy cartridge")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.load_camera_image();
+                    }
                     ui.separator();
                     if ui
                         .add_enabled(loaded, egui::Button::new("Shutdown"))
@@ -3078,6 +3345,61 @@ impl App {
                         ui.close();
                         self.reset_machine();
                     }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Yank game pak"))
+                        .on_hover_text("Hide the cartridge; reset or reload to restore it")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.yank_game_pak();
+                    }
+                    let solar = self
+                        .emulator
+                        .as_ref()
+                        .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+                    ui.menu_button(
+                        format!("Solar sensor: level {}", self.settings.solar_level),
+                        |ui| {
+                            if ui
+                                .add_enabled(solar, egui::Button::new("Increase level"))
+                                .clicked()
+                            {
+                                ui.close();
+                                self.set_solar_level(self.settings.solar_level.saturating_add(1));
+                            }
+                            if ui
+                                .add_enabled(solar, egui::Button::new("Decrease level"))
+                                .clicked()
+                            {
+                                ui.close();
+                                self.set_solar_level(self.settings.solar_level.saturating_sub(1));
+                            }
+                            ui.separator();
+                            for level in 0u8..=10 {
+                                let label = format!(
+                                    "Brightness {level} ({:#04X})",
+                                    crate::sensors::luminance_for_level(level)
+                                );
+                                if ui
+                                    .add_enabled(
+                                        solar,
+                                        egui::RadioButton::new(
+                                            self.settings.solar_level == level,
+                                            label,
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.close();
+                                    self.set_solar_level(level);
+                                }
+                            }
+                            if !solar {
+                                ui.separator();
+                                ui.small("The solar sensor is a Game Boy Advance feature.");
+                            }
+                        },
+                    );
                     ui.menu_button(
                         format!("FPS target: {}", self.settings.fps_target.label()),
                         |ui| {
@@ -3699,6 +4021,44 @@ impl App {
                         ui.close();
                         self.map_viewer.open = true;
                     }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("OAM viewer…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.oam_viewer.open = true;
+                    }
+                    let is_gba = self
+                        .emulator
+                        .as_ref()
+                        .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+                    if ui
+                        .add_enabled(is_gba, egui::Button::new("Game Pak sensors…"))
+                        .on_disabled_hover_text(
+                            "the light/tilt sensors are Game Boy Advance features",
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.sensors.open = true;
+                    }
+                    if ui
+                        .add_enabled(is_gba, egui::Button::new("BattleChip Gate…"))
+                        .on_disabled_hover_text("the BattleChip Gate is a Game Boy Advance device")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.battlechip.open = true;
+                    }
+                    if ui
+                        .add_enabled(is_gba, egui::Button::new("GBA layer placement…"))
+                        .on_disabled_hover_text("layer offsets are a Game Boy Advance feature")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.show_layers = true;
+                    }
                     if ui.button("Log viewer…").clicked() {
                         ui.close();
                         self.log_viewer.open = true;
@@ -3933,6 +4293,34 @@ impl App {
                         }
                     }
                     ui.separator();
+                    let mvl = self.video_log.is_some();
+                    let mvl_label = if mvl {
+                        "Stop video log (mVL)"
+                    } else {
+                        "Record video log (mVL)"
+                    };
+                    if ui
+                        .add_enabled(loaded, egui::Button::new(mvl_label))
+                        .on_hover_text("Record the renderer stream to a .mvl file")
+                        .clicked()
+                    {
+                        ui.close();
+                        if mvl {
+                            self.stop_video_log();
+                        } else {
+                            self.start_video_log();
+                        }
+                    }
+                    if let Some(recorder) = self.video_log.as_ref() {
+                        ui.small(format!(
+                            "{}: {} frames",
+                            recorder.path().file_name().map_or_else(
+                                || std::borrow::Cow::Borrowed("recording"),
+                                |name| name.to_string_lossy(),
+                            ),
+                            recorder.frames()
+                        ));
+                    }
                     #[cfg(feature = "ffmpeg")]
                     {
                         let recording = self.recorder.is_some();
@@ -4143,6 +4531,44 @@ impl App {
                     ui.separator();
                     ui.label(status.summary());
                 }
+                if let Some(status) = self
+                    .emulator
+                    .as_ref()
+                    .and_then(|emulator| emulator.borrow().battlechip_status())
+                {
+                    ui.separator();
+                    ui.label(format!(
+                        "battlechip: {} (0x{:04X})",
+                        crate::battlechip::FLAVORS
+                            .iter()
+                            .find(|(flavor, _)| *flavor == status.0)
+                            .map_or("gate", |(_, label)| label),
+                        status.1
+                    ));
+                }
+                if let Some(level) = self
+                    .emulator
+                    .as_ref()
+                    .and_then(|emulator| emulator.borrow().solar_level())
+                {
+                    ui.separator();
+                    ui.label(format!("solar: {level}"));
+                }
+                if self.camera.has_frame() {
+                    ui.separator();
+                    ui.label("camera: image loaded");
+                }
+                if let Some(recorder) = self.video_log.as_ref() {
+                    ui.separator();
+                    let name = recorder.path().file_name().map_or_else(
+                        || std::borrow::Cow::Borrowed("video log"),
+                        |name| name.to_string_lossy(),
+                    );
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xE0, 0x50, 0x50),
+                        format!("mvl: {name} ({} frames)", recorder.frames()),
+                    );
+                }
                 if !self.notice.is_empty() {
                     ui.separator();
                     ui.label(egui::RichText::new(&self.notice).italics());
@@ -4260,9 +4686,163 @@ impl App {
         self.palette_viewer.window(ctx, self.emulator.as_ref());
         self.tile_viewer.window(ctx, self.emulator.as_ref());
         self.map_viewer.window(ctx, self.emulator.as_ref());
+        self.oam_viewer.window(ctx, self.emulator.as_ref());
+        self.sensors_window(ctx);
+        self.battlechip_window(ctx);
+        self.camera_window(ctx);
+        self.layer_window(ctx);
         self.log_viewer.window(ctx);
         self.save_tools
             .window(ctx, self.emulator.as_ref(), &mut self.cheats);
+    }
+
+    /// `Tools > Game Pak sensors…`: live solar/tilt/gyro values.
+    fn sensors_window(&mut self, ctx: &egui::Context) {
+        if !self.sensors.open {
+            return;
+        }
+        let gba = self
+            .emulator
+            .as_ref()
+            .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+        let SensorChanges { solar, rotation } = self.sensors.window(ctx, &mut self.settings, gba);
+        if solar {
+            self.settings_dirty = true;
+            let level = self.settings.solar_level;
+            if let Some(emulator) = self.emulator.as_ref() {
+                emulator.borrow_mut().set_solar_level(level);
+            }
+        }
+        if rotation {
+            self.settings_dirty = true;
+            let state = SensorState {
+                tilt_x: self.settings.sensor_tilt_x,
+                tilt_y: self.settings.sensor_tilt_y,
+                gyro_z: self.settings.sensor_gyro_z,
+            };
+            if let Some(emulator) = self.emulator.as_ref() {
+                emulator.borrow_mut().set_sensor_state(state);
+            }
+        }
+    }
+
+    /// `Tools > BattleChip Gate…`.
+    fn battlechip_window(&mut self, ctx: &egui::Context) {
+        if !self.battlechip.open {
+            return;
+        }
+        let gba = self
+            .emulator
+            .as_ref()
+            .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+        let attached = self
+            .emulator
+            .as_ref()
+            .is_some_and(|emulator| emulator.borrow().battlechip_status().is_some());
+        match self
+            .battlechip
+            .window(ctx, gba, &mut self.settings, attached)
+        {
+            BattlechipCommand::None => {}
+            BattlechipCommand::Attach => {
+                self.attach_battlechip();
+                self.settings_dirty = true;
+            }
+            BattlechipCommand::Detach => {
+                self.detach_battlechip();
+                self.settings_dirty = true;
+            }
+        }
+    }
+
+    /// `File > Load camera image…` preview window.
+    fn camera_window(&mut self, ctx: &egui::Context) {
+        let gb = self
+            .emulator
+            .as_ref()
+            .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gb);
+        match self.camera.window(ctx, gb) {
+            CameraCommand::None => {}
+            CameraCommand::Load => self.load_camera_image(),
+            CameraCommand::Clear => self.clear_camera_image(),
+        }
+    }
+
+    /// `Tools > GBA layer placement…`.
+    fn layer_window(&mut self, ctx: &egui::Context) {
+        if !self.show_layers {
+            return;
+        }
+        let gba = self
+            .emulator
+            .as_ref()
+            .is_some_and(|emulator| emulator.borrow().kind() == PlatformKind::Gba);
+        let mut open = self.show_layers;
+        egui::Window::new("GBA layer placement")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(gba, |ui| {
+                    ui.label("Object (OBJ) offset");
+                    let mut obj = self.obj_offset;
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut obj.0)
+                                    .range(-240..=240)
+                                    .prefix("X "),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut obj.1)
+                                    .range(-160..=160)
+                                    .prefix("Y "),
+                            )
+                            .changed();
+                    });
+                    if changed {
+                        self.set_obj_offset(obj.0, obj.1);
+                    }
+                    ui.separator();
+                    for index in 0..2 {
+                        ui.label(format!("Window {}", index));
+                        let mut window = self.window_offsets[index];
+                        let mut changed = false;
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut window.0)
+                                        .range(-240..=240)
+                                        .prefix("X "),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut window.1)
+                                        .range(-160..=160)
+                                        .prefix("Y "),
+                                )
+                                .changed();
+                        });
+                        if changed {
+                            self.set_window_offset(index, window.0, window.1);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Reset offsets").clicked() {
+                        self.reset_layer_offsets();
+                    }
+                    ui.small("Offsets apply to the software and OpenGL sinks live.");
+                    ui.small("A machine reset clears them.");
+                });
+                if !gba {
+                    ui.separator();
+                    ui.label("Layer offsets are a Game Boy Advance feature.");
+                }
+            });
+        self.show_layers = open;
     }
 
     /// Whether a menu, popup or one of the tool dialogs is open.
@@ -4283,6 +4863,11 @@ impl App {
             || self.palette_viewer.open
             || self.tile_viewer.open
             || self.map_viewer.open
+            || self.oam_viewer.open
+            || self.sensors.open
+            || self.battlechip.open
+            || self.camera.open
+            || self.show_layers
             || self.log_viewer.open
             || self.library.open
             || self.frame_history.open
@@ -5436,6 +6021,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.stop_video_log();
         self.stop_recording();
         self.stop_gif();
         self.gdb.stop();

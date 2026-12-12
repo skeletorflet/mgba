@@ -793,6 +793,7 @@ pub fn smoke() -> Result<(), String> {
         vram: vec![0; 0x18000],
         palette: vec![0x7FFF, 0x001F, 0x03E0, 0x7C00],
         io: vec![0; 0x400],
+        oam: vec![0; 0x400],
         cgb: false,
     };
     let rendered = render_tiles(&snapshot, 4, 0, 0, 16, 1);
@@ -817,6 +818,7 @@ pub fn smoke() -> Result<(), String> {
             vram: vec![0; 0x2000],
             palette: vec![0x7FFF, 0x56B5, 0x294A, 0x0000],
             io: vec![0; 0x80],
+            oam: vec![0; 0xA0],
             cgb: false,
         },
         1,

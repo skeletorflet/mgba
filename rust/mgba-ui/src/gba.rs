@@ -13,6 +13,8 @@ use arm_core::{
     InterruptHandler, LsmDirection as ArmLsmDirection, PrivilegeMode, Psr,
 };
 use arm_isa::{ArmMemory, Cpu};
+use feature_video_log::Logger;
+use gba_battlechip::{BattlechipGate, Flavor};
 use gba_bios::{Bios, ExecutionMode as BiosMode, Gba as BiosGba};
 use gba_core::{CoreOptions, GbaCore, GbaSystem, VecFile, VideoMemory, VideoSink};
 use gba_memory::{LsmDirection as MemoryLsmDirection, MemoryHost as _};
@@ -23,6 +25,7 @@ use sio_drivers::gba_gbp;
 use crate::audio::Sample;
 use crate::gba_gl::{GlVideo, Sink as GlSink};
 use crate::peripherals::{DolphinLink, DolphinStatus, GbpKeyCallback, GbpLink, GbpStatus};
+use crate::sensors::{SensorState, SolarSensor, TiltSource};
 
 /// `REG_IE >> 1`.
 const REG_IE: usize = 0x200 >> 1;
@@ -101,6 +104,84 @@ impl VideoSink for SoftwareSink {
     }
 }
 
+/// A proxy sink that records every video operation into a [`Logger`] and forwards it to the
+/// visible sink.
+///
+/// The video unit reports OAM writes by index only, so the proxy compares the OAM mirror on
+/// each scanline and emits the changed halfwords before the scanline packet. Playback therefore
+/// applies exactly the OAM state the frame was drawn with.
+struct LoggingSink {
+    inner: Box<dyn VideoSink>,
+    logger: Rc<RefCell<Logger>>,
+    oam_mirror: Vec<u16>,
+}
+
+impl LoggingSink {
+    fn flush_oam(&mut self, memory: &VideoMemory<'_>) {
+        if self.oam_mirror.len() != memory.oam.len() {
+            self.oam_mirror = memory.oam.to_vec();
+            return;
+        }
+        let mut logger = self.logger.borrow_mut();
+        for (index, (&current, previous)) in memory.oam.iter().zip(&self.oam_mirror).enumerate() {
+            if current != *previous {
+                logger.write_oam(index as u32, current);
+            }
+        }
+        self.oam_mirror.copy_from_slice(memory.oam);
+    }
+}
+
+impl VideoSink for LoggingSink {
+    fn reset(&mut self, memory: &VideoMemory<'_>) {
+        self.inner.reset(memory);
+        self.oam_mirror.clear();
+        self.oam_mirror.extend_from_slice(memory.oam);
+        self.logger.borrow_mut().renderer_reset();
+    }
+
+    fn write_video_register(&mut self, address: u16, value: u16) -> u16 {
+        let value = self.inner.write_video_register(address, value);
+        self.logger
+            .borrow_mut()
+            .write_video_register(u32::from(address), value);
+        value
+    }
+
+    fn draw_scanline(&mut self, memory: &VideoMemory<'_>, y: i32) {
+        self.flush_oam(memory);
+        self.logger.borrow_mut().draw_scanline(memory.vram, y);
+        self.inner.draw_scanline(memory, y);
+    }
+
+    fn finish_frame(&mut self) {
+        {
+            let mut logger = self.logger.borrow_mut();
+            logger.finish_frame();
+            logger.flush();
+        }
+        self.inner.finish_frame();
+    }
+
+    fn write_vram(&mut self, address: u32) {
+        self.inner.write_vram(address);
+        self.logger.borrow_mut().write_vram(address);
+    }
+
+    fn write_palette(&mut self, address: u32, value: u16) {
+        self.inner.write_palette(address, value);
+        self.logger.borrow_mut().write_palette(address, value);
+    }
+
+    fn write_oam(&mut self, index: u32) {
+        self.inner.write_oam(index);
+    }
+
+    fn set_layer_offset(&mut self, id: usize, x: i32, y: i32) {
+        self.inner.set_layer_offset(id, x, y);
+    }
+}
+
 pub fn is_gba_rom(bytes: &[u8]) -> bool {
     if bytes.len() < 0xC0 || bytes[3] != 0xEA {
         return false;
@@ -124,7 +205,20 @@ pub struct GbaSession {
     samples: Vec<Sample>,
     dolphin: Option<DolphinLink>,
     gbp: Option<GbpLink>,
+    /// The solar sensor level shared with the installed luminance source.
+    solar_level: Rc<Cell<u8>>,
+    /// The tilt/gyro values shared with the installed rotation source.
+    sensor_state: Rc<RefCell<SensorState>>,
+    /// The logging proxy installed by a `.mvl` recording.
+    video_logger: Option<Rc<RefCell<Logger>>>,
+    /// The BattleChip Gate driver and its configuration.
+    battlechip: Option<(Flavor, u16)>,
+    /// Last applied layer offsets indexed by the `GBA_LAYER_*` ids.
+    layer_offsets: [(i32, i32); 7],
 }
+
+/// The BattleChip Gate driver status.
+pub type BattlechipStatus = (Flavor, u16);
 
 impl GbaSession {
     /// Creates the board, installs the software sink and the ARM executor, then resets.
@@ -132,6 +226,18 @@ impl GbaSession {
     /// `bios`, when present, is loaded before the machine resets so the ARM core starts from
     /// the real boot ROM instead of the HLE/skip path.
     pub fn new(rom: Vec<u8>, bios: Option<&[u8]>) -> Result<Self, String> {
+        Self::create(Some(rom), bios)
+    }
+
+    /// Boots a GBA BIOS with no cartridge (`File > Boot BIOS`).
+    ///
+    /// The machine starts from vector 0 with `skip_bios` off; the BIOS keeps running the boot
+    /// animation and its no-cartridge path until the user resets or loads a ROM.
+    pub fn new_bios_only(bios: &[u8]) -> Result<Self, String> {
+        Self::create(None, Some(bios))
+    }
+
+    fn create(rom: Option<Vec<u8>>, bios: Option<&[u8]>) -> Result<Self, String> {
         let mut core = GbaCore::new();
         core.set_options(CoreOptions {
             skip_bios: bios.is_none(),
@@ -147,7 +253,9 @@ impl GbaSession {
                 "the GBA core rejected the BIOS image (expected a 16 KiB boot ROM)".to_owned(),
             );
         }
-        if !core.load_rom(&mut VecFile::new(rom)) {
+        if let Some(rom) = rom
+            && !core.load_rom(&mut VecFile::new(rom))
+        {
             return Err("failed to load the GBA ROM".to_owned());
         }
 
@@ -177,6 +285,13 @@ impl GbaSession {
             system.set_executor(Box::new(executor));
         }
 
+        let solar_level = Rc::new(Cell::new(0));
+        let sensor_state = Rc::new(RefCell::new(SensorState::default()));
+        if let Some(system) = core.system_mut() {
+            system.set_luminance_source(Some(Box::new(SolarSensor::new(Rc::clone(&solar_level)))));
+            system.set_rotation_source(Some(Box::new(TiltSource::new(Rc::clone(&sensor_state)))));
+        }
+
         Ok(Self {
             core,
             renderer,
@@ -184,7 +299,161 @@ impl GbaSession {
             samples: Vec::new(),
             dolphin: None,
             gbp: None,
+            solar_level,
+            sensor_state,
+            video_logger: None,
+            battlechip: None,
+            layer_offsets: [(0, 0); 7],
         })
+    }
+
+    /// Sets the solar sensor level (`0..=10`).
+    pub fn set_solar_level(&mut self, level: u8) {
+        self.solar_level.set(level.min(10));
+    }
+
+    /// The configured solar sensor level.
+    #[must_use]
+    pub fn solar_level(&self) -> u8 {
+        self.solar_level.get()
+    }
+
+    /// Samples the cartridge's solar sensor, as the GPIO handler does.
+    #[must_use]
+    pub fn luminance(&mut self) -> Option<u8> {
+        self.core.system_mut().map(|system| system.luminance())
+    }
+
+    /// Replaces the tilt/gyroscope values forwarded by the rotation source.
+    pub fn set_sensor_state(&mut self, state: SensorState) {
+        *self.sensor_state.borrow_mut() = state;
+    }
+
+    /// The current tilt/gyroscope values.
+    #[must_use]
+    pub fn sensor_state(&self) -> SensorState {
+        *self.sensor_state.borrow()
+    }
+
+    /// `_GBACoreAdjustVideoLayer`: moves a `GBA_LAYER_*` layer by `(x, y)`.
+    pub fn set_video_layer_offset(&mut self, id: usize, x: i32, y: i32) {
+        if id >= self.layer_offsets.len() {
+            return;
+        }
+        self.layer_offsets[id] = (x, y);
+        self.core.adjust_video_layer(id, x, y);
+    }
+
+    /// `GBA_LAYER_OBJ`: moves every sprite by `(x, y)`.
+    pub fn set_obj_offset(&mut self, x: i32, y: i32) {
+        self.set_video_layer_offset(4, x, y);
+    }
+
+    /// `GBA_LAYER_WIN0 + index`: moves one hardware window by `(x, y)`.
+    pub fn set_window_offset(&mut self, index: usize, x: i32, y: i32) {
+        if index < 2 {
+            self.set_video_layer_offset(5 + index, x, y);
+        }
+    }
+
+    /// The last applied offset for a layer id.
+    #[must_use]
+    pub fn layer_offset(&self, id: usize) -> (i32, i32) {
+        self.layer_offsets.get(id).copied().unwrap_or((0, 0))
+    }
+
+    /// Clears every layer offset.
+    pub fn reset_layer_offsets(&mut self) {
+        for id in 0..self.layer_offsets.len() {
+            self.set_video_layer_offset(id, 0, 0);
+        }
+    }
+
+    /// Installs the BattleChip Gate on the serial unit.
+    ///
+    /// Dolphin and the Game Boy Player are detached first; an attached link session keeps the
+    /// serial unit and the attach fails with a message the dialog shows.
+    pub fn attach_battlechip(&mut self, gate: BattlechipGate) -> Result<(), String> {
+        let flavor = gate.flavor();
+        let chip_id = gate.chip_id();
+        self.detach_dolphin();
+        self.detach_gbp();
+        self.detach_battlechip();
+        let Some(system) = self.core.system_mut() else {
+            return Err("the GBA core has no machine".to_owned());
+        };
+        if system.sio_driver_attached() {
+            return Err("stop the link session before attaching the BattleChip Gate".to_owned());
+        }
+        if !system.attach_sio_driver(gate.into_driver()) {
+            return Err("the serial unit rejected the BattleChip Gate driver".to_owned());
+        }
+        self.battlechip = Some((flavor, chip_id));
+        Ok(())
+    }
+
+    /// Removes the BattleChip Gate driver.
+    pub fn detach_battlechip(&mut self) {
+        if self.battlechip.take().is_none() {
+            return;
+        }
+        if let Some(system) = self.core.system_mut() {
+            system.detach_sio_driver();
+        }
+    }
+
+    /// The attached BattleChip Gate's flavor and chip ID.
+    #[must_use]
+    pub fn battlechip_status(&self) -> Option<BattlechipStatus> {
+        self.battlechip
+    }
+
+    /// Installs a `.mvl` logging proxy over the active sink.
+    pub fn install_video_log(&mut self, logger: Rc<RefCell<Logger>>) -> bool {
+        if self.video_logger.is_some() {
+            return false;
+        }
+        self.video_logger = Some(logger);
+        let sink = self.wrap_logging(self.current_sink());
+        if self.install_sink(sink).is_ok() {
+            true
+        } else {
+            self.video_logger = None;
+            false
+        }
+    }
+
+    /// Removes the `.mvl` logging proxy and restores the plain sink.
+    pub fn remove_video_log(&mut self) {
+        if self.video_logger.take().is_none() {
+            return;
+        }
+        let sink = self.current_sink();
+        let _ = self.install_sink(sink);
+    }
+
+    /// The sink matching the renderer selection, without the logging proxy.
+    fn current_sink(&self) -> Box<dyn VideoSink> {
+        if let Some(gl) = self.gl.as_ref() {
+            Box::new(GlSink {
+                state: Rc::clone(gl),
+            })
+        } else {
+            Box::new(SoftwareSink {
+                renderer: Rc::clone(&self.renderer),
+            })
+        }
+    }
+
+    fn wrap_logging(&self, inner: Box<dyn VideoSink>) -> Box<dyn VideoSink> {
+        match self.video_logger.as_ref() {
+            Some(logger) => Box::new(LoggingSink {
+                inner,
+                logger: Rc::clone(logger),
+                oam_mirror: Vec::new(),
+            }),
+            None => inner,
+        }
     }
 
     /// Advances one frame and hands its audio to [`GbaSession::audio_samples`].
@@ -246,6 +515,7 @@ impl GbaSession {
     /// Resets the machine, keeping the ROM and the installed executor.
     pub fn reset(&mut self) {
         self.core.reset();
+        self.layer_offsets = [(0, 0); 7];
         let keys = self.keys();
         if let Some(link) = self.gbp.clone()
             && let Some(system) = self.core.system_mut()
@@ -268,6 +538,7 @@ impl GbaSession {
     ) -> Result<(), String> {
         self.detach_gbp();
         self.detach_dolphin();
+        self.detach_battlechip();
         let Some(system) = self.core.system_mut() else {
             return Err("the GBA core has no machine".to_owned());
         };
@@ -311,6 +582,7 @@ impl GbaSession {
     pub fn attach_gbp(&mut self) -> Result<(), String> {
         self.detach_dolphin();
         self.detach_gbp();
+        self.detach_battlechip();
         let pad = self.keys();
         let link = GbpLink::new();
         let Some(system) = self.core.system_mut() else {
@@ -494,9 +766,10 @@ impl GbaSession {
         };
         let state = Rc::new(RefCell::new(state));
         let version = state.borrow().version().to_owned();
-        self.install_sink(Box::new(GlSink {
+        let sink = self.wrap_logging(Box::new(GlSink {
             state: Rc::clone(&state),
-        }))?;
+        }));
+        self.install_sink(sink)?;
         self.gl = Some(state);
         Ok(version)
     }
@@ -507,9 +780,9 @@ impl GbaSession {
         if self.gl.is_none() {
             return;
         }
-        let software = Box::new(SoftwareSink {
+        let software = self.wrap_logging(Box::new(SoftwareSink {
             renderer: Rc::clone(&self.renderer),
-        });
+        }));
         if self.install_sink(software).is_ok() {
             // Dropping the last `Rc` here runs `GlRenderer::deinit` on the current context.
             self.gl = None;

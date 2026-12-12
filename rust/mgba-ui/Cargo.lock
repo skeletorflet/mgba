@@ -797,6 +797,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "feature-video-log"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "flate2",
+ "mgba-util",
+]
+
+[[package]]
 name = "ffmpeg-sys-next"
 version = "9.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -823,6 +832,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
+ "libz-sys",
  "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
@@ -1012,6 +1022,14 @@ name = "gba-audio"
 version = "0.1.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "gba-battlechip"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "gba-sio",
 ]
 
 [[package]]
@@ -1575,6 +1593,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libz-sys"
+version = "1.1.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1695,6 +1724,7 @@ dependencies = [
  "eframe",
  "feature-ffmpeg",
  "feature-gui",
+ "feature-video-log",
  "frontend-input",
  "gb-core",
  "gb-machine",
@@ -1703,6 +1733,7 @@ dependencies = [
  "gb-peripherals",
  "gb-software-renderer",
  "gb-video",
+ "gba-battlechip",
  "gba-bios",
  "gba-cart-hardware",
  "gba-cheats",
@@ -1722,6 +1753,7 @@ dependencies = [
  "library",
  "lzma-rs",
  "mem-search",
+ "mgba-util",
  "patch",
  "png 0.18.1",
  "rfd",

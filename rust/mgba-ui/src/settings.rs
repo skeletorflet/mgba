@@ -295,6 +295,8 @@ pub struct RomOverride {
     pub mbc: Option<i32>,
     /// Boot ROM image used for this cartridge, overriding the global BIOS path.
     pub bios: Option<String>,
+    /// Solar sensor level (`0..=10`); `None` keeps the global level.
+    pub solar_level: Option<u8>,
 }
 
 impl RomOverride {
@@ -308,6 +310,7 @@ impl RomOverride {
             && self.model.is_none()
             && self.mbc.is_none()
             && self.bios.is_none()
+            && self.solar_level.is_none()
     }
 }
 
@@ -439,6 +442,20 @@ pub struct Settings {
     pub lock_aspect_ratio: bool,
     /// Menu-action shortcuts, keyed by [`crate::shortcuts`] action id.
     pub shortcuts: BTreeMap<String, String>,
+    /// Solar sensor level used when a cartridge has no per-ROM override (`0..=10`).
+    pub solar_level: u8,
+    /// Tilt sensor X axis (`-1.0..=1.0`).
+    pub sensor_tilt_x: f32,
+    /// Tilt sensor Y axis (`-1.0..=1.0`).
+    pub sensor_tilt_y: f32,
+    /// Gyroscope Z axis (`-1.0..=1.0`).
+    pub sensor_gyro_z: f32,
+    /// BattleChip Gate flavor (`enum GBASIOBattleChipGateFlavor`).
+    pub battlechip_flavor: i32,
+    /// BattleChip Gate chip ID.
+    pub battlechip_chip_id: u16,
+    /// Whether to attach the BattleChip Gate when a GBA cartridge is installed.
+    pub battlechip_attached: bool,
 }
 
 /// How many cartridges the recent list keeps (`ConfigController::MRU_LIST_SIZE`).
@@ -513,6 +530,13 @@ impl Default for Settings {
             mute_unfocused: false,
             lock_aspect_ratio: true,
             shortcuts: BTreeMap::new(),
+            solar_level: 0,
+            sensor_tilt_x: 0.0,
+            sensor_tilt_y: 0.0,
+            sensor_gyro_z: 0.0,
+            battlechip_flavor: 4,
+            battlechip_chip_id: 0,
+            battlechip_attached: false,
         }
     }
 }
@@ -760,6 +784,43 @@ impl Settings {
                 }
                 "muteUnfocused" => settings.mute_unfocused = truthy(value),
                 "lockAspectRatio" => settings.lock_aspect_ratio = truthy(value),
+                "solarLevel" => {
+                    if let Ok(level) = value.parse::<u8>() {
+                        settings.solar_level = level.min(10);
+                    }
+                }
+                "sensorTiltX" => {
+                    if let Ok(axis) = value.parse::<f32>()
+                        && axis.is_finite()
+                    {
+                        settings.sensor_tilt_x = axis.clamp(-1.0, 1.0);
+                    }
+                }
+                "sensorTiltY" => {
+                    if let Ok(axis) = value.parse::<f32>()
+                        && axis.is_finite()
+                    {
+                        settings.sensor_tilt_y = axis.clamp(-1.0, 1.0);
+                    }
+                }
+                "sensorGyroZ" => {
+                    if let Ok(axis) = value.parse::<f32>()
+                        && axis.is_finite()
+                    {
+                        settings.sensor_gyro_z = axis.clamp(-1.0, 1.0);
+                    }
+                }
+                "battlechipFlavor" => {
+                    if let Ok(flavor) = value.parse::<i32>() {
+                        settings.battlechip_flavor = flavor;
+                    }
+                }
+                "battlechipChipId" => {
+                    if let Ok(chip) = value.parse::<u16>() {
+                        settings.battlechip_chip_id = chip;
+                    }
+                }
+                "battlechipAttached" => settings.battlechip_attached = truthy(value),
                 key if key.starts_with("shortcut.") => {
                     let id = key["shortcut.".len()..].trim();
                     if !id.is_empty() {
@@ -791,6 +852,10 @@ impl Settings {
                         "bios" => {
                             let value = value.trim();
                             entry.bios = (!value.is_empty()).then(|| value.to_owned());
+                        }
+                        "solar" => {
+                            entry.solar_level =
+                                value.trim().parse::<u8>().ok().map(|level| level.min(10));
                         }
                         _ => {}
                     }
@@ -930,6 +995,16 @@ impl Settings {
             "lockAspectRatio={}\n",
             u8::from(self.lock_aspect_ratio)
         ));
+        text.push_str(&format!("solarLevel={}\n", self.solar_level));
+        text.push_str(&format!("sensorTiltX={}\n", self.sensor_tilt_x));
+        text.push_str(&format!("sensorTiltY={}\n", self.sensor_tilt_y));
+        text.push_str(&format!("sensorGyroZ={}\n", self.sensor_gyro_z));
+        text.push_str(&format!("battlechipFlavor={}\n", self.battlechip_flavor));
+        text.push_str(&format!("battlechipChipId={}\n", self.battlechip_chip_id));
+        text.push_str(&format!(
+            "battlechipAttached={}\n",
+            u8::from(self.battlechip_attached)
+        ));
         for (id, chord) in &self.shortcuts {
             text.push_str(&format!("shortcut.{id}={chord}\n"));
         }
@@ -954,6 +1029,9 @@ impl Settings {
             }
             if let Some(bios) = entry.bios.as_deref() {
                 text.push_str(&format!("override.{cartridge}.bios={bios}\n"));
+            }
+            if let Some(level) = entry.solar_level {
+                text.push_str(&format!("override.{cartridge}.solar={level}\n"));
             }
         }
         if !self.keyboard_bindings.is_empty() {
@@ -1204,6 +1282,7 @@ mod tests {
                     model: None,
                     mbc: None,
                     bios: Some("C:/bios/gba_bios.bin".to_owned()),
+                    solar_level: Some(6),
                 },
             )]),
             library_root: Some("C:/roms".to_owned()),
@@ -1231,6 +1310,13 @@ mod tests {
             mute_unfocused: true,
             lock_aspect_ratio: false,
             shortcuts: BTreeMap::from([("pause".to_owned(), "Ctrl+Shift+P".to_owned())]),
+            solar_level: 8,
+            sensor_tilt_x: 0.25,
+            sensor_tilt_y: -0.5,
+            sensor_gyro_z: 0.75,
+            battlechip_flavor: 6,
+            battlechip_chip_id: 0xCAFE,
+            battlechip_attached: true,
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
     }

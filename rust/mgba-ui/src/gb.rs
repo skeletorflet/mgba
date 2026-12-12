@@ -5,6 +5,10 @@
 //! [`gb_machine::GbSystem::set_renderer`]. The frontend only adds the session wrapper the GUI and
 //! the Lua host drive.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use feature_video_log::Logger;
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
 };
@@ -234,6 +238,147 @@ impl Renderer for SoftwareRenderer {
     }
 }
 
+/// The software renderer plus the `.mvl` proxy hooks.
+///
+/// The wrapper always forwards to [`SoftwareRenderer`]; when a recorder installs a logger slot it
+/// also emits the same register/VRAM/OAM/palette/scanline packets the C proxy renderer writes.
+/// The slot is shared so starting/stopping a recording does not reinstall the renderer.
+struct LoggingRenderer {
+    inner: SoftwareRenderer,
+    logger: Rc<RefCell<Option<Rc<RefCell<Logger>>>>>,
+}
+
+impl LoggingRenderer {
+    fn new(
+        model: sw::GbModel,
+        borders: bool,
+        logger: Rc<RefCell<Option<Rc<RefCell<Logger>>>>>,
+    ) -> Self {
+        Self {
+            inner: SoftwareRenderer::new(model, borders),
+            logger,
+        }
+    }
+
+    fn put_pixels(&mut self, stride: usize, pixels: &[u32]) {
+        self.inner.put_pixels(stride, pixels);
+    }
+
+    fn with_logger(&self, f: impl FnOnce(&mut Logger)) {
+        let slot = self.logger.borrow();
+        if let Some(logger) = slot.as_deref() {
+            f(&mut logger.borrow_mut());
+        }
+    }
+}
+
+impl VideoRenderer for LoggingRenderer {
+    fn init(&mut self, model: VideoModel, borders: bool) {
+        self.inner.init(model, borders);
+        self.with_logger(Logger::renderer_reset);
+    }
+
+    fn deinit(&mut self) {
+        self.inner.deinit();
+    }
+
+    fn write_video_register(&mut self, address: u16, value: u8) -> u8 {
+        let value = self.inner.write_video_register(address, value);
+        self.with_logger(|logger| {
+            logger.write_video_register(u32::from(address), u16::from(value))
+        });
+        value
+    }
+
+    fn write_sgb_packet(&mut self, data: &[u8]) {
+        self.with_logger(|logger| logger.write_buffer(2, 0, 16, &data[..16]));
+        self.inner.write_sgb_packet(data);
+    }
+
+    fn write_vram(&mut self, address: u16) {
+        self.with_logger(|logger| logger.write_vram(u32::from(address)));
+        self.inner.write_vram(address);
+    }
+
+    fn write_oam(&mut self, oam: u16) {
+        let value = self
+            .inner
+            .renderer
+            .memory()
+            .oam
+            .get(oam as usize)
+            .copied()
+            .unwrap_or(0);
+        self.with_logger(|logger| logger.write_oam(u32::from(oam), u16::from(value)));
+        self.inner.write_oam(oam);
+    }
+
+    fn write_palette(&mut self, index: i32, value: u16) {
+        if (0..64).contains(&index) {
+            self.with_logger(|logger| logger.write_palette(index as u32, value));
+        }
+        self.inner.write_palette(index, value);
+    }
+
+    fn draw_range(&mut self, start_x: i32, end_x: i32, y: i32) {
+        {
+            let vram = &self.inner.renderer.memory().vram;
+            self.with_logger(|logger| logger.draw_range(vram, start_x, end_x, y));
+        }
+        self.inner.draw_range(start_x, end_x, y);
+    }
+
+    fn finish_scanline(&mut self, y: i32) {
+        {
+            let vram = &self.inner.renderer.memory().vram;
+            self.with_logger(|logger| logger.draw_scanline(vram, y));
+        }
+        self.inner.finish_scanline(y);
+    }
+
+    fn finish_frame(&mut self) {
+        self.with_logger(|logger| {
+            logger.finish_frame();
+            logger.flush();
+        });
+        self.inner.finish_frame();
+    }
+
+    fn enable_sgb_border(&mut self, enable: bool) {
+        self.inner.enable_sgb_border(enable);
+    }
+
+    fn set_sgb_render_mode(&mut self, mode: i32) {
+        self.inner.set_sgb_render_mode(mode);
+    }
+}
+
+impl Renderer for LoggingRenderer {
+    fn get_pixels(&self) -> (usize, &[u32]) {
+        self.inner.get_pixels()
+    }
+
+    fn sync_vram(&mut self, offset: usize, value: u8) {
+        self.inner.sync_vram(offset, value);
+    }
+
+    fn sync_oam(&mut self, offset: usize, value: u8) {
+        self.inner.sync_oam(offset, value);
+    }
+
+    fn sync_memory(&mut self, vram: &[u8], oam: &[u8]) {
+        self.inner.sync_memory(vram, oam);
+    }
+
+    fn sync_sgb_memory(&mut self, sgb: &SgbMemory) {
+        self.inner.sync_sgb_memory(sgb);
+    }
+
+    fn drain_sgb_transfer(&mut self, sgb: &mut SgbMemory) -> bool {
+        self.inner.drain_sgb_transfer(sgb)
+    }
+}
+
 /// Mirrors one machine SGB block into the renderer's buffer, zero-filling a `None` block.
 fn copy_sgb_block(target: &mut [u8], source: Option<&[u8]>) {
     match source {
@@ -261,6 +406,8 @@ pub struct GbSession {
     /// The audio frames produced by the most recent [`GbSession::run_frame`].
     samples: Vec<Sample>,
     printer: Option<PrinterController>,
+    /// The logging slot installed in the renderer for a `.mvl` recording.
+    log_slot: Rc<RefCell<Option<Rc<RefCell<Logger>>>>>,
 }
 
 impl GbSession {
@@ -299,13 +446,18 @@ impl GbSession {
             return Err("Game Boy core initialisation failed".to_owned());
         }
 
+        let log_slot = Rc::new(RefCell::new(None));
         let renderer = {
             let Some(mut system) = core.system_mut() else {
                 return Err("Game Boy core has no machine after init".to_owned());
             };
             let model = sw::GbModel(system.model.0);
             let borders = system.video.sgb_borders;
-            system.set_renderer(Box::new(SoftwareRenderer::new(model, borders)));
+            system.set_renderer(Box::new(LoggingRenderer::new(
+                model,
+                borders,
+                Rc::clone(&log_slot),
+            )));
             system.renderer_handle()
         };
 
@@ -327,6 +479,7 @@ impl GbSession {
             renderer,
             samples: Vec::new(),
             printer: None,
+            log_slot,
         })
     }
 
@@ -443,6 +596,73 @@ impl GbSession {
     /// Resets the machine, keeping the ROM and the installed renderer.
     pub fn reset(&mut self) {
         self.core.reset();
+    }
+
+    /// `GBYankROM`: hides the cartridge until the machine resets or reloads.
+    pub fn yank_rom(&mut self) -> bool {
+        let Some(mut system) = self.core.system_mut() else {
+            return false;
+        };
+        system.yank_rom();
+        true
+    }
+
+    /// Installs the Pocket Cam frame the mapper samples.
+    pub fn set_camera_image(
+        &mut self,
+        data: Vec<u8>,
+        stride: usize,
+        format: gb_machine::ColorFormat,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some(mut system) = self.core.system_mut() else {
+            return false;
+        };
+        system.set_camera_image(data, stride, format, width, height);
+        true
+    }
+
+    /// Removes the injected camera frame.
+    pub fn clear_camera_image(&mut self) -> bool {
+        let Some(mut system) = self.core.system_mut() else {
+            return false;
+        };
+        system.clear_camera_image();
+        true
+    }
+
+    /// The injected frame's `(width, height, stride, format)`.
+    #[must_use]
+    pub fn camera_frame(&self) -> Option<(u32, u32, usize, gb_machine::ColorFormat)> {
+        self.core.system().and_then(|system| {
+            system
+                .camera_image()
+                .map(|frame| (frame.width, frame.height, frame.stride, frame.format))
+        })
+    }
+
+    /// The injected frame's pixels.
+    #[must_use]
+    pub fn camera_data(&self) -> Option<Vec<u8>> {
+        self.core
+            .system()
+            .and_then(|system| system.camera_image().map(|frame| frame.data.clone()))
+    }
+
+    /// Installs the `.mvl` logger in the forwarding renderer.
+    pub fn install_video_log(&mut self, logger: Rc<RefCell<Logger>>) -> bool {
+        let mut slot = self.log_slot.borrow_mut();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(logger);
+        true
+    }
+
+    /// Removes the `.mvl` logger.
+    pub fn remove_video_log(&mut self) {
+        *self.log_slot.borrow_mut() = None;
     }
 
     /// Attaches the Game Boy Printer, whose prints go through `controller`.
@@ -580,7 +800,7 @@ impl GbSession {
             };
             let model = sw::GbModel(system.model.0);
             let borders = system.video.sgb_borders;
-            let mut renderer = SoftwareRenderer::new(model, false);
+            let mut renderer = LoggingRenderer::new(model, false, Rc::clone(&self.log_slot));
             renderer.put_pixels(stride, pixels);
             system.set_renderer(Box::new(renderer));
             if borders {

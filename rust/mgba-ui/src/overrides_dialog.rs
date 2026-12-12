@@ -217,6 +217,27 @@ impl OverridesDialog {
         });
         ui.separator();
         ui.horizontal(|ui| {
+            ui.label("Solar level");
+            let current = self
+                .draft
+                .solar_level
+                .map_or_else(|| "Follow global".to_owned(), |level| level.to_string());
+            egui::ComboBox::from_id_salt("override_solar")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.draft.solar_level, None, "Follow global");
+                    for level in 0u8..=10 {
+                        ui.selectable_value(
+                            &mut self.draft.solar_level,
+                            Some(level),
+                            format!("Level {level}"),
+                        );
+                    }
+                });
+            ui.small("Boktai light sensor");
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
             ui.label("Idle loop");
             ui.add(
                 egui::TextEdit::singleline(&mut self.idle_input)
