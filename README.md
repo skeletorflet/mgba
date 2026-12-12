@@ -21,6 +21,10 @@ frontends. The C tree is kept as the oracle for the differential tests.
 | Other platforms (3DS, Wii, Switch, Vita, POSIX) | 0%, out of Windows scope |
 | Qt-only extras (updater, Discord, i18n, plugins, forwarders) | out of scope |
 
+Prebuilt Windows x64 binaries are on the
+[releases page](https://github.com/skeletorflet/mgba/releases/latest): `mgba-ui`,
+`mgba-pure`, `mgba-sdl` and the libretro core, with `SHA256SUMS`.
+
 The native UI is `rust/mgba-ui`; the headless CLI is `rust/mgba-pure`; `rust/mgba-sdl` and
 `rust/mgba-libretro` are the other frontends. Build and verification commands, the full coverage
 breakdown, the four behavioral caveats and the upstream contribution policy (including
