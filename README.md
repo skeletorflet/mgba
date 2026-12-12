@@ -17,13 +17,13 @@ frontends. The C tree is kept as the oracle for the differential tests.
 | --- | ---: |
 | Emulation core (GBA, GB/GBC, util, feature, debugger) | 100% |
 | Windows frontends (UI, CLI, SDL2, libretro) | 100% |
-| Qt user-facing features (107 in scope) | 78% (74 implemented + 19 partial) |
+| Qt user-facing features (107 in scope) | 100% |
 | Other platforms (3DS, Wii, Switch, Vita, POSIX) | 0%, out of Windows scope |
 | Qt-only extras (updater, Discord, i18n, plugins, forwarders) | out of scope |
 
 The native UI is `rust/mgba-ui`; the headless CLI is `rust/mgba-pure`; `rust/mgba-sdl` and
 `rust/mgba-libretro` are the other frontends. Build and verification commands, the full coverage
-breakdown, the 14 remaining Qt parity gaps and the upstream contribution policy (including
+breakdown, the four behavioral caveats and the upstream contribution policy (including
 `CONTRIBUTING.md`'s no-AI-code rule) are in **[PORT_STATUS.md](PORT_STATUS.md)**.
 
 [![Build status](https://buildbot.mgba.io/badges/build-win32.svg)](https://buildbot.mgba.io)

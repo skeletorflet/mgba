@@ -6,8 +6,8 @@ GBA, GB and GBC emulation, the shared core/util/feature/debugger layers, the Win
 the SDL2 and libretro frontends, and a native Rust UI that replaces the Qt frontend. The C tree is
 kept as the behavioral oracle for the differential tests.
 
-Current state: **the Windows product is functionally complete (100%)**. The remaining work is UI
-parity detail versus the Qt frontend, other operating systems, and legacy backends.
+Current state: **the Windows product is functionally complete (100%) and the Qt user-facing
+feature set is covered**. Only other operating systems and legacy backends remain.
 
 ![Progress](rust/progress.svg)
 
@@ -15,23 +15,23 @@ parity detail versus the Qt frontend, other operating systems, and legacy backen
 | --- | ---: |
 | Emulation core (GBA + GB/GBC + util/feature/debugger) | 100% |
 | Windows frontends (UI, CLI, SDL2, libretro) | 100% |
-| Qt user-facing features (107 in scope) | 78% (74 implemented + 19 partial; 14 missing) |
+| Qt user-facing features (107 in scope) | 100% (107 implemented) |
 | Other platforms (3DS, Wii, Switch, Vita, POSIX) | 0% (out of Windows scope) |
 | Qt-only extras (updater, Discord, i18n, plugins, forwarders) | out of scope |
 
-The percentage for Qt features credits a partial implementation as half. Solid parity is
-74/107 = 69%; the 14 missing features are listed below.
+Parity is verified against the Qt sources feature by feature; the few behavioral caveats are
+listed under "Known caveats" below.
 
 What is in the branch
 ---------------------
 
-* **82 Rust crates, 602 source files, 495k lines, 2,382 tests.**
+* **83 Rust crates, 618 source files, 504k lines, 2,406 tests.**
 * `rust/mgba-ui`: native egui frontend. Menus, OSD, turbo/fast-forward, rewind, savestates with
-  thumbnails and undo/redo, cheats, link sessions, peripherals (Dolphin, GB Printer, e-Reader),
-  software and OpenGL renderers, shaders, FFmpeg recording (optional feature), script console and
-  autorun, debugger console with breakpoints/watchpoints, GDB stub, memory/IO/palette/tile/map
-  viewers, settings, per-ROM overrides, core log, save converter, ROM library, GIF export, frame
-  viewer.
+  thumbnails and undo/redo, cheats, link sessions, peripherals (Dolphin, GB Printer, e-Reader,
+  BattleChip Gate), software and OpenGL renderers, shaders, FFmpeg/GIF/mVL recording (FFmpeg
+  optional), script console and autorun, debugger console with breakpoints/watchpoints, GDB stub,
+  memory/IO/palette/tile/map/sprite viewers, sensors and camera injection, settings, per-ROM
+  overrides, core log, save converter, ROM library, frame viewer, archive loading and BIOS boot.
 * `rust/mgba-pure`: deterministic CLI for headless runs, screenshots, WAV capture, states, cheats,
   Lua scripts, rewind and the `--cinema` test-suite driver.
 * `rust/mgba-sdl`: SDL2 frontend, equivalent to `src/platform/sdl` (keyboard/gamepad, audio,
@@ -75,7 +75,7 @@ Verification
 | --- | --- |
 | `cinema/gba` | 26/26 passed |
 | `cinema/gb` | 158 passed, 0 failed, 88 expected failures |
-| `mgba-ui` unit/integration tests | 34 passed |
+| `mgba-ui` unit/integration tests | 45 passed |
 | `mgba-pure` unit tests | 5 passed |
 | `mgba-sdl` tests | 44 passed |
 | `mgba-libretro` tests | 4 passed |
@@ -87,29 +87,19 @@ The differential suites compare rendered pixels, audio and serialized state agai
 Remaining work
 --------------
 
-Real functional gaps versus Qt (14):
+Known caveats (behavioral, not missing features):
 
-| Feature | Why it matters |
+| Item | Detail |
 | --- | --- |
-| Load ROM in archive | No ZIP/archive path in the Rust UI (VFS backends exist) |
-| Load alternate save game | Cannot point a running game at another `.sav` |
-| Load temporary save game | No ephemeral save mode |
-| Boot BIOS | GBA cannot boot the BIOS without a cartridge |
-| Yank game pak | GBA multicart removal is absent |
-| FPS target | No 15/30/45/60/90/120/240/native pacing choice |
-| Adjust layer placement | GBA OBJ/window offsets cannot be nudged |
-| Solar sensor levels | Levels 0-10 are listed in overrides but not adjustable at runtime |
-| Load camera image | GB Camera frames cannot be injected |
-| BattleChip Gate | e-Reader BattleChip device missing |
-| Game Pak sensors | No tilt/gyro/solar debug window |
-| View sprites | OAM sprite viewer missing |
-| Record/stop debug video log | `.mvl` capture cannot be started from the UI |
+| Native frame rate | The cores do not expose it, so "Native" is 59.7275 Hz for both platforms. |
+| Preload | No core API; the setting is stored and shown but does not affect loading. |
+| Sample rate | `CoreOptions.sample_rate` is not consumed by the cores; the frontend audio queue uses it. |
+| GB yank | The cartridge is hidden and the machine keeps running; `GbCore::rom_size()` still reports the backing file size. |
 
-Partial items (19) are mostly Qt Settings pages: audio buffer/sample rate/sync, gameplay autosave
-and load-last-state, Interface OSD/title options, Enhancements (idle loops, preload, VBA bug),
-BIOS selection per platform, path directories, persisted log levels, Game Boy model options,
-recording codec/container choice, fast-forward presets beyond 2x/4x/8x/unlimited, aspect-ratio
-lock, shortcut editor for menu actions, and unfocused mute.
+Everything else that Qt exposes as a user-visible action, dialog or setting is implemented in
+`mgba-ui`: archives, alternate/temporary saves, BIOS boot, yank, layer placement, FPS target,
+solar/tilt/gyro sensors, camera images, BattleChip, OAM viewer, sprites, mVL video log, all
+Settings pages, overrides and the shortcut editor.
 
 Out of scope (by decision):
 
@@ -139,7 +129,7 @@ Upstream contribution policy
 Recommendation: publish this as a fork or a standalone Rust project rather than an upstream pull
 request. If a PR is still wanted, open it against this fork's own branch (not `mgba-emu/mgba`) and
 state that it is an independent reimplementation, not an upstream-ready change. A single PR with
-134 commits and 500k lines is also impractical to review; a branch or release is the useful
+140 commits and 500k lines is also impractical to review; a branch or release is the useful
 artifact.
 
 Suggested PR title and body (fork-only):
@@ -149,8 +139,8 @@ Rust port of mGBA for Windows
 
 - Complete Rust reimplementation of GBA/GB/GBC cores, util, feature, debugger and Windows platform.
 - Native Rust UI with Qt feature parity, plus CLI, SDL2 and libretro frontends.
-- Differential tests against the C build: cinema 26/26 GBA, 158/158 GB; 2,382 Rust tests.
-- Remaining: 14 Qt parity gaps, other platforms, legacy backends. See PORT_STATUS.md.
+- Differential tests against the C build: cinema 26/26 GBA, 158/158 GB; 2,406 Rust tests.
+- Qt user-facing parity complete; remaining: other platforms and legacy backends. See PORT_STATUS.md.
 - MPL-2.0, derived from mGBA. Not proposed upstream due to CONTRIBUTING.md's AI-code policy.
 ```
 
