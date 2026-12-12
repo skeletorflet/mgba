@@ -118,6 +118,8 @@ pub mod offsets {
     pub const VIDEO_BCP_INDEX: usize = 0x0D0;
     /// `video.ocpIndex`.
     pub const VIDEO_OCP_INDEX: usize = 0x0D2;
+    /// `video.palette`, 64 entries of two bytes.
+    pub const VIDEO_PALETTE: usize = 0x0D4;
 
     /// `timer`.
     pub const TIMER: usize = 0x154;
@@ -857,6 +859,16 @@ impl Savestate {
     /// Sets `video.ocpIndex`.
     pub fn set_video_ocp_index(&mut self, value: u16) {
         self.write_u16(offsets::VIDEO_OCP_INDEX, value);
+    }
+
+    /// `video.palette`: the 64 colors `GBVideoDeserialize` replays into the renderer.
+    #[must_use]
+    pub fn video_palette(&self) -> [u16; 64] {
+        let mut palette = [0; 64];
+        for (index, entry) in palette.iter_mut().enumerate() {
+            *entry = self.read_u16(offsets::VIDEO_PALETTE + index * 2);
+        }
+        palette
     }
 
     /// `memory.dmaDest`.

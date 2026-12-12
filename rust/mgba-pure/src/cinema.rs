@@ -35,12 +35,12 @@
 //!
 //! # Video logs
 //!
-//! `test.mvl` files are mVideoLog recordings. GBA logs are replayed by [`crate::video_log`]:
-//! the embedded savestate seeds the renderer's memory and registers, then one frame's packet
-//! run is consumed per [`CinemaCore::run_frame`]. The log ends at its footer; the C player
-//! rewinds there and its restored frame counter stops the comparison loop, which this runner
-//! mirrors with the boolean return of `run_frame`. Game Boy logs still need the Game Boy
-//! player's renderer proxy and are reported as skipped.
+//! `test.mvl` files are mVideoLog recordings replayed by [`crate::video_log`]: the embedded
+//! savestate seeds the renderer's memory and registers, then one frame's packet run is
+//! consumed per [`CinemaCore::run_frame`]. The log ends at its footer; the C player rewinds
+//! there and its restored frame counter stops the comparison loop, which this runner mirrors
+//! with the boolean return of `run_frame`. Game Boy logs use the GB player's packet sink and
+//! honour `sgb.borders` (enabled by default, like `GBVideoReset`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ use gb_machine::RendererHandle;
 use gb_software_renderer as sw;
 
 use crate::gba::CinemaMachine;
-use crate::video_log::VideoLogCinema;
+use crate::video_log::{GbVideoLogCinema, VideoLogCinema};
 use crate::{MemoryPlatform, NullRumble, NullStream, RenderStats, SoftwareRenderer, VecFile};
 use crate::LocalSync;
 
@@ -212,6 +212,28 @@ impl CinemaCore for VideoLogCinema {
 
     fn capture(&self) -> Result<Vec<u32>, String> {
         Ok(VideoLogCinema::capture(self))
+    }
+}
+
+impl CinemaCore for GbVideoLogCinema {
+    fn run_frame(&mut self) -> bool {
+        GbVideoLogCinema::run_frame(self)
+    }
+
+    fn set_keys(&mut self, _keys: u32) {
+        // A video log replays recorded renderer traffic; the recording has no CPU to drive.
+    }
+
+    fn frame_counter(&self) -> u32 {
+        GbVideoLogCinema::frame_counter(self)
+    }
+
+    fn frame_size(&self) -> (usize, usize) {
+        GbVideoLogCinema::frame_size(self)
+    }
+
+    fn capture(&self) -> Result<Vec<u32>, String> {
+        Ok(GbVideoLogCinema::capture(self))
     }
 }
 
@@ -478,9 +500,15 @@ fn run_test(base: &Path, test: &Test) -> Result<Outcome, String> {
             let mut core = VideoLogCinema::new(&data)?;
             run_frames(&mut core, &test.directory, &config)
         }
+        TestKind::VideoLog(Platform::Gb) => {
+            // `GBVideoReset` enables the SGB border; `sgb.borders` overrides it.
+            let borders = config.core_bool("sgb.borders")?.unwrap_or(true);
+            let mut core = GbVideoLogCinema::new(&data, borders)?;
+            run_frames(&mut core, &test.directory, &config)
+        }
         TestKind::VideoLog(_) => Ok(Outcome::new(
             Status::Skip,
-            Some("Game Boy video log playback not implemented".to_owned()),
+            Some("unsupported video log platform".to_owned()),
         )),
     }
 }
