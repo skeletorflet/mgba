@@ -33,3 +33,5 @@ version.c
 *.sav
 *.ss0
 dist/
+
+rust/vendor/
