@@ -35,6 +35,27 @@ mgba-pure <rom> [options]
 | `--script PATH` | Run a Lua script against the emulator (`emu:read8`, `write8`, `frameAdvance`, ...). |
 | `--model dmg\|mgb\|sgb\|cgb\|agb` | Force the GB model at reset. |
 | `--sgb-border` | Present the full 256x224 SGB buffer instead of the 160x144 crop. |
+| `--cinema DIR` | Discover and run the cinema tests under `DIR`, comparing every frame to its PNG baselines. |
+
+## Cinema tests
+
+```sh
+mgba-pure --cinema cinema/gb/acid
+mgba-pure --cinema cinema/gb/blargg
+mgba-pure --cinema cinema/gba
+```
+
+The runner mirrors `src/platform/test/cinema-main.c`: it merges `config.ini` from `DIR` down to
+each test directory, runs `skip` frames, then compares `frames` frames (default 3600) against
+`baseline_NNNN.png`. `[testinfo]` supplies `skip`, `frames`, `fail`, `ignore` and the
+`frame:mask,...` input schedule (GBA key bits, also used by the Game Boy core). `[ports.cinema]`
+supplies core options, notably `gb.model` and `sgb.borders`.
+
+Each test prints `pass`, `fail`, `xfail`, `xpass`, `error` or `skip`, followed by counts when
+frames differ, and the run ends with a totals line. `fail=1` tests compare `xbaseline_NNNN.png`
+when the primary baseline differs: a matching or missing xbaseline is `xfail` (success), while a
+differing xbaseline is a real `fail`. `fail` and `error` exit nonzero; `xfail`, `xpass` and
+`skip` do not. `test.mvl` video logs are reported as skipped because playback is not implemented.
 
 ## Verification
 

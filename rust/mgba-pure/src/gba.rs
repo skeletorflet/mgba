@@ -632,6 +632,79 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     Ok(())
 }
 
+/// A GBA machine wired for the cinema runner.
+///
+/// The cinema runner drives the same setup as [`run_inner`] (software sink, executor, reset)
+/// without the presentation, audio, scripting or rewind layers. Frames are read back from the
+/// rasterizer after each [`Self::run_frame`].
+pub(crate) struct CinemaMachine {
+    core: GbaCore,
+    renderer: Rc<RefCell<Renderer>>,
+}
+
+impl CinemaMachine {
+    pub(crate) fn new(rom: Vec<u8>) -> Result<Self, String> {
+        let mut core = GbaCore::new();
+        core.set_options(CoreOptions {
+            skip_bios: true,
+            ..CoreOptions::default()
+        });
+        if !core.init() {
+            return Err("GBA core initialisation failed".to_owned());
+        }
+        if !core.load_rom(&mut VecFile::new(rom)) {
+            return Err("failed to load GBA ROM".to_owned());
+        }
+
+        let renderer = Rc::new(RefCell::new(Renderer::new()));
+        {
+            let system = core
+                .system_mut()
+                .ok_or_else(|| "GBA core has no machine to install the renderer on".to_owned())?;
+            let host = system.host_mut();
+            let mut units = host.units.borrow_mut();
+            let video = units
+                .video
+                .as_mut()
+                .ok_or_else(|| "GBA machine has no video unit".to_owned())?;
+            video.renderer_mut().set_sink(Box::new(SoftwareSink {
+                renderer: Rc::clone(&renderer),
+            }));
+        }
+
+        core.reset();
+
+        {
+            let system = core
+                .system_mut()
+                .ok_or_else(|| "GBA core has no machine after reset".to_owned())?;
+            let instructions = Rc::new(Cell::new(0u64));
+            let executor = GbaExecutor::new(system, instructions);
+            system.set_executor(Box::new(executor));
+        }
+
+        Ok(Self { core, renderer })
+    }
+
+    pub(crate) fn run_frame(&mut self) {
+        self.core.run_frame();
+    }
+
+    pub(crate) fn set_keys(&mut self, keys: u32) {
+        self.core.set_keys(keys);
+    }
+
+    pub(crate) fn frame_counter(&self) -> u32 {
+        self.core.frame_counter()
+    }
+
+    pub(crate) fn capture(&self) -> Vec<u32> {
+        let renderer = self.renderer.borrow();
+        let (_, pixels) = renderer.get_pixels();
+        pixels.to_vec()
+    }
+}
+
 /// Hashes the state a scanline renderer would sample: palette RAM, the visible 96 KiB of VRAM,
 /// OAM and the display/blend/window registers.
 fn hash_visible_state(host: &SystemHost) -> u64 {

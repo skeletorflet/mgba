@@ -30,6 +30,7 @@ gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
 gilrs = "0.11.2"
 minifb = "0.29.1"
+png = "0.17"
 scripting = { path = "../ports/scripting" }
 sm83 = { path = "../ports/sm83" }
 

@@ -44,6 +44,7 @@ use std::rc::Rc;
 
 mod audio;
 mod cheat;
+mod cinema;
 mod gamepad;
 mod gba;
 mod present;
@@ -450,6 +451,7 @@ struct Args {
     script: Option<String>,
     model: Option<ModelArg>,
     sgb_border: bool,
+    cinema: Option<String>,
 }
 
 impl Args {
@@ -489,6 +491,7 @@ fn parse_args() -> Result<Args, String> {
     let mut script = None;
     let mut model = None;
     let mut sgb_border = false;
+    let mut cinema = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -600,6 +603,12 @@ fn parse_args() -> Result<Args, String> {
                     format!("invalid model: {value} (expected dmg, mgb, sgb, cgb or agb)")
                 })?);
             }
+            "--cinema" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--cinema needs a directory".to_owned())?;
+                cinema = Some(value);
+            }
             "--sgb-border" => sgb_border = true,
             "--hash" => hashes = true,
             other if other.starts_with('-') => {
@@ -640,16 +649,27 @@ fn parse_args() -> Result<Args, String> {
             "--rewind-to {target} is beyond the {frames}-frame run"
         ));
     }
+    if cinema.is_some() && rom.is_some() {
+        return Err("--cinema does not take a ROM".to_owned());
+    }
+    let (rom, cinema) = match cinema {
+        Some(directory) => (String::new(), Some(directory)),
+        None => (
+            rom.ok_or_else(|| {
+                "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
+                 [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
+                 [--model dmg|mgb|sgb|cgb|agb] [--sgb-border] \
+                 [--window [--scale N] [--audio] [--gamepad|--no-gamepad] [--rewind [--rewind-max N]]] \
+                 [--window-dry-run [--scale N] [--audio-dry-run] [--rewind [--rewind-max N]]] \
+                 [--audio-dry-run] [--rewind-to FRAME] [--script PATH] \
+                 [--cinema DIR]"
+                    .to_owned()
+            })?,
+            None,
+        ),
+    };
     Ok(Args {
-        rom: rom.ok_or_else(|| {
-            "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
-             [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
-             [--model dmg|mgb|sgb|cgb|agb] [--sgb-border] \
-             [--window [--scale N] [--audio] [--gamepad|--no-gamepad] [--rewind [--rewind-max N]]] \
-             [--window-dry-run [--scale N] [--audio-dry-run] [--rewind [--rewind-max N]]] \
-             [--audio-dry-run] [--rewind-to FRAME] [--script PATH]"
-                .to_owned()
-        })?,
+        rom,
         frames,
         hashes,
         ppm,
@@ -670,6 +690,7 @@ fn parse_args() -> Result<Args, String> {
         script,
         model,
         sgb_border,
+        cinema,
     })
 }
 
@@ -838,6 +859,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(directory) = args.cinema.as_deref() {
+        return cinema::run(directory);
+    }
 
     let rom = match std::fs::read(&args.rom) {
         Ok(data) => data,
