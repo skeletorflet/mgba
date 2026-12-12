@@ -5,6 +5,27 @@ mGBA is an emulator for running Game Boy Advance games. It aims to be faster and
 
 Up-to-date news and downloads can be found at [mgba.io](https://mgba.io/).
 
+## Rust port
+
+This fork contains a from-scratch Rust reimplementation of mGBA for Windows: GBA, GB and GBC
+emulation, the shared core layers, the Windows platform, native UI, CLI, SDL2 and libretro
+frontends. The C tree is kept as the oracle for the differential tests.
+
+![Rust port progress](rust/progress.svg)
+
+| Scope | Progress |
+| --- | ---: |
+| Emulation core (GBA, GB/GBC, util, feature, debugger) | 100% |
+| Windows frontends (UI, CLI, SDL2, libretro) | 100% |
+| Qt user-facing features (107 in scope) | 78% (74 implemented + 19 partial) |
+| Other platforms (3DS, Wii, Switch, Vita, POSIX) | 0%, out of Windows scope |
+| Qt-only extras (updater, Discord, i18n, plugins, forwarders) | out of scope |
+
+The native UI is `rust/mgba-ui`; the headless CLI is `rust/mgba-pure`; `rust/mgba-sdl` and
+`rust/mgba-libretro` are the other frontends. Build and verification commands, the full coverage
+breakdown, the 14 remaining Qt parity gaps and the upstream contribution policy (including
+`CONTRIBUTING.md`'s no-AI-code rule) are in **[PORT_STATUS.md](PORT_STATUS.md)**.
+
 [![Build status](https://buildbot.mgba.io/badges/build-win32.svg)](https://buildbot.mgba.io)
 [![Translation status](https://hosted.weblate.org/widgets/mgba/-/svg-badge.svg)](https://hosted.weblate.org/engage/mgba)
 
