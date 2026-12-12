@@ -20,7 +20,7 @@
 //! The serialized layout matches `struct GBASerializedState`: [`Hardware::serialize`] fills the
 //! `hw` block (`0x38` bytes, including the legacy GB Player SIO fields), [`Matrix::serialize`]
 //! and [`UnlCart::serialize`] fill the `matrix` block and the `matrix2`/`multicart`/`vfame`
-//! union. Logging and the e-Reader are not part of the port; the e-Reader stays in C.
+//! union. Logging is not part of the port; the e-Reader lives in `gba-ereader`.
 
 use core::fmt;
 

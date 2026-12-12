@@ -1454,6 +1454,21 @@ impl GbaCore {
         self.sio_driver_state = driver;
     }
 
+    /// `GBACartEReaderQueueCard`: hand a raw e-Reader card image to the next scan.
+    pub fn queue_ereader_card(&mut self, data: &[u8]) -> bool {
+        self.board_mut().queue_ereader_card(data)
+    }
+
+    /// Snapshots the e-Reader device; the C savestate does not include it.
+    pub fn save_ereader_state(&self, out: &mut [u8]) -> bool {
+        self.board().save_ereader_state(out)
+    }
+
+    /// Restores an e-Reader snapshot; the C savestate does not include it.
+    pub fn load_ereader_state(&mut self, data: &[u8]) -> bool {
+        self.board_mut().load_ereader_state(data)
+    }
+
     /// `_GBACoreSetKeys`.
     pub fn set_keys(&mut self, keys: u32) {
         let host = self.board_mut().host_mut();

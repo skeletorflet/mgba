@@ -564,6 +564,7 @@ dependencies = [
  "gba-cart-hardware",
  "gba-cheats",
  "gba-dma",
+ "gba-ereader",
  "gba-hle-bios",
  "gba-io",
  "gba-memory",
@@ -578,6 +579,13 @@ dependencies = [
 
 [[package]]
 name = "gba-dma"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "gba-ereader"
 version = "0.1.0"
 dependencies = [
  "cc",

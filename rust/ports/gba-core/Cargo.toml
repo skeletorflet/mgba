@@ -18,6 +18,7 @@ gba-cart-hardware = { path = "../gba-cart-hardware" }
 gba-cheats = { path = "../gba-cheats" }
 gba-hle-bios = { path = "../gba-hle-bios" }
 gba-dma = { path = "../gba-dma" }
+gba-ereader = { path = "../gba-ereader" }
 gba-io = { path = "../gba-io" }
 gba-memory = { path = "../gba-memory" }
 gba-overrides = { path = "../gba-overrides" }

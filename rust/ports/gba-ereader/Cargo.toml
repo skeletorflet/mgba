@@ -1,0 +1,18 @@
+[package]
+name = "gba-ereader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's GBA e-Reader cartridge hardware"
+
+[lib]
+name = "gba_ereader"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

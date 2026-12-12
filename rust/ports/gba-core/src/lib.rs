@@ -21,6 +21,7 @@
 //! | serial I/O | [`gba_sio::Sio`] |
 //! | save hardware | [`gba_savedata::SaveData`] |
 //! | cartridge GPIO/RTC/matrix/unlicensed hardware | `gba_cart_hardware` |
+//! | e-Reader cartridge | [`gba_ereader::Ereader`] |
 //! | cartridge overrides | [`gba_overrides`] |
 //! | savestates | [`gba_serialize`] |
 //! | CPU frame and reset | [`arm_core::Arm`] |

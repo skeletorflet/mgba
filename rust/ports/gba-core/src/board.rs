@@ -17,6 +17,7 @@ use gba_cart_hardware::{
     HW_TILT,
 };
 use gba_dma::{Dma, SavedataKind};
+use gba_ereader::{Ereader, HW_EREADER};
 use gba_io::{Io, IoHost, RegisterHost};
 use gba_memory::{
     AccessSource as MemoryAccessSource, Memory, MemoryHost, SavedataType as MemorySavedataType,
@@ -314,6 +315,8 @@ pub struct SystemHost {
     pub allow_opposing_directions: bool,
     /// `gba->memory.hw`: GPIO pins, RTC and the sensor devices.
     pub cart_hw: CartHardware,
+    /// `gba->memory.ereader`: the e-Reader serial state machine and dot-code buffer.
+    pub ereader: Ereader,
     /// `gba->memory.matrix`.
     pub matrix: Matrix,
     /// `gba->memory.unl`.
@@ -432,6 +435,7 @@ impl SystemHost {
             keys_last: 0x400,
             allow_opposing_directions: true,
             cart_hw: CartHardware::new(),
+            ereader: Ereader::new(),
             matrix: Matrix::default(),
             cart_unl: UnlCart::default(),
             rom_file: Vec::new(),
@@ -735,6 +739,11 @@ impl SystemHost {
             .savedata
             .as_ref()
             .map_or(0, |savedata| savedata.size(self))
+    }
+
+    /// `GBACartEReaderQueueCard`: hand a raw e-Reader card image to the next scan.
+    pub fn queue_ereader_card(&mut self, data: &[u8]) -> bool {
+        self.ereader.queue_card(data)
     }
 
     /// `GBASavedataForceType`.
@@ -1625,6 +1634,25 @@ impl GbaSystem {
 }
 
 impl GbaSystem {
+    /// `GBACartEReaderQueueCard`: hand a raw e-Reader card image to the next scan.
+    pub fn queue_ereader_card(&mut self, data: &[u8]) -> bool {
+        self.host_mut().queue_ereader_card(data)
+    }
+
+    /// Snapshots the e-Reader device (`Ereader::save_state`).
+    ///
+    /// `struct GBACartEReader` is not part of `struct GBASerializedState` in the C original
+    /// (`// TODO: Serialize these`), so this is a separate host-side snapshot rather than a
+    /// change to the C-compatible savestate.
+    pub fn save_ereader_state(&self, out: &mut [u8]) -> bool {
+        self.host().ereader.save_state(out)
+    }
+
+    /// Restores an e-Reader snapshot (`Ereader::load_state`).
+    pub fn load_ereader_state(&mut self, data: &[u8]) -> bool {
+        self.host_mut().ereader.load_state(data)
+    }
+
     /// `GBASavedataSize`.
     #[must_use]
     pub fn savedata_size(&self) -> usize {
@@ -2069,6 +2097,24 @@ impl MemoryHost for SystemHost {
 
     fn has_gpio(&self) -> bool {
         self.cart_hw.devices & HW_GPIO != 0
+    }
+    fn has_ereader(&self) -> bool {
+        self.cart_hw.devices & HW_EREADER != 0
+    }
+    fn ereader_read(&mut self, address: u32) -> u16 {
+        self.ereader.read(address)
+    }
+    fn ereader_read_flash(&mut self, address: u32) -> u8 {
+        self.ereader.read_flash(address)
+    }
+    fn ereader_write(&mut self, address: u32, value: u16) {
+        self.ereader.write(address, value);
+    }
+    fn ereader_write_flash(&mut self, address: u32, value: u8) {
+        self.ereader.write_flash(address, value);
+        while let Some((irq, cycles_late)) = self.ereader.pop_irq() {
+            SystemHost::raise_irq(self, irq, cycles_late);
+        }
     }
     fn gpio_write(&mut self, address: u32, value: u16) {
         let now = self.current_time();
@@ -2873,8 +2919,9 @@ impl gba_overrides::Gba for SystemHost {
         self.cart_hw.init_tilt();
     }
     fn init_ereader(&mut self) {
-        // The e-Reader mapper is out of scope; the device flag still reaches the bus.
-        self.cart_hw.devices |= gba_overrides::HW_EREADER as u32;
+        let mut devices = self.cart_hw.devices;
+        self.ereader.init(&mut self.save, &mut devices);
+        self.cart_hw.devices = devices;
     }
     fn force_savedata(&mut self, save_type: gba_overrides::SaveType) {
         let savedata_type = match save_type {
