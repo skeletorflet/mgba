@@ -316,7 +316,7 @@ fn errors_preserve_c_semantics() {
     encoder.set_video(None, 0, 0).unwrap();
     assert!(matches!(
         encoder.open("feature-ffmpeg-does-not-exist.mkv"),
-        Err(Error::NoVideoCodec)
+        Err(Error::NoCodec)
     ));
     assert!(matches!(
         encoder.write_frame(&[0, 0], 2),

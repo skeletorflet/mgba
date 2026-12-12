@@ -2,16 +2,17 @@
 //!
 //! | C unit | Port |
 //! | --- | --- |
-//! | `ffmpeg-encoder.c` | [`Encoder`] |
+//! | `ffmpeg-encoder.c` | [`Encoder`] / [`Resampler`] |
 //! | `ffmpeg-decoder.c` | [`Decoder`] |
 //! | `ffmpeg-scale.c` | [`scale`] / [`Scaler`] |
 //! | `ffmpeg-common.h` | [`ColorFormat`] |
 //!
 //! The crate binds the vendored shared FFmpeg SDK dynamically through
 //! `ffmpeg-sys-next` (no static FFmpeg code is linked; `libavcodec`, `libavutil`,
-//! `libavformat` and `libswscale` are resolved from `vendor/ffmpeg/bin` at run time).
-//! `FFMPEG_DIR` is set in `.cargo/config.toml` to `../../vendor/ffmpeg` and resolves
-//! relative to this crate, so the build must be invoked from the crate directory:
+//! `libavformat`, `libswresample` and `libswscale` are resolved from
+//! `vendor/ffmpeg/bin` at run time). `FFMPEG_DIR` is set in `.cargo/config.toml` to
+//! `../../vendor/ffmpeg` and resolves relative to this crate, so the build must be
+//! invoked from the crate directory:
 //!
 //! ```text
 //! cd rust/ports/feature-ffmpeg
@@ -35,13 +36,13 @@
 //!
 //! # Encoder
 //!
-//! [`Encoder::new`] applies the C initializer's defaults (FLAC audio, `libx264` video,
-//! Matroska, 240x160, GBA frame timing). An LGPL FFmpeg build has no `libx264`; the
-//! default is then dropped, exactly as `FFmpegEncoderSetVideo` would fail, and
-//! [`Encoder::set_video`] must be called before [`Encoder::open`]. FFV1 is built in and
-//! is the lossless choice used by the tests.
+//! [`Encoder::new`] applies the C initializer's defaults (FLAC audio at the input rate,
+//! `libx264` video, Matroska, 240x160, GBA frame timing). An LGPL FFmpeg build has no
+//! `libx264`; the default is then dropped, exactly as `FFmpegEncoderSetVideo` would
+//! fail, and [`Encoder::set_video`] must be called before [`Encoder::open`]. FFV1 is
+//! built in and is the lossless choice used by the tests.
 //!
-//! Codec configuration follows the C branches: pixel formats are chosen from
+//! Video codec configuration follows the C branches: pixel formats are chosen from
 //! `avcodec_get_supported_config` with the C priority table; H.264 in MP4/M4V/MOV forces
 //! YUV 4:2:0; FFV1 gets `coder=range_tab`, `context=1`, GOP 128 and level 3; PNG and
 //! ZMBV set their compression levels; libx264/libvpx/libvpx-vp9/libx265/libwebp_anim get
@@ -49,34 +50,67 @@
 //! (`qp=0`, YUV 4:4:4), a negative bitrate selects `crf`, and a positive bitrate is
 //! stored in `AVCodecContext::bit_rate`.
 //!
+//! Audio follows `FFmpegEncoderSetAudio`: [`Encoder::set_audio`] picks the best sample
+//! format from the codec's advertised list using the C priority table (S16, then S32,
+//! then float, then double) and negotiates the encoder sample rate from the codec's
+//! supported rates. When a codec advertises none, it applies the C workarounds: FLAC
+//! subtracts the input rate modulo 10 above 65535 Hz, Vorbis is capped at 48 kHz, and
+//! AAC is forced to 48 kHz. The stream is stereo, as in C. [`Encoder::write_audio_frame`]
+//! (or [`Encoder::write_audio`] for a batch) buffers interleaved 16-bit samples and,
+//! once the buffer holds an encoder frame's worth of input, resamples with
+//! [`Resampler`] and encodes it; AAC in MP4/M4V/MOV is passed through the
+//! `aac_adtstoasc` bitstream filter. [`Encoder::set_input_sample_rate`] rebuilds the
+//! resampler while the encoder is open, so the encoder rate stays fixed.
+//!
 //! Frames are converted from [`EncoderConfig::input_format`] to the codec format with
-//! `SWS_POINT` and submitted with `avcodec_send_frame`; every available packet is
-//! received and written with `av_interleaved_write_frame`. [`Encoder::close`] drains the
-//! encoder, writes the trailer and releases the context.
+//! `SWS_POINT`; audio and video packets are both written with
+//! `av_interleaved_write_frame`. [`Encoder::close`] flushes the resampler, drains the
+//! audio encoder, drains the video encoder, writes the trailer and releases the
+//! context. The resampler flush is an addition: the C close path drops up to one
+//! encoder frame of buffered input. The flush pads the final partial input frame with
+//! silence instead, because codecs such as FLAC reject short non-final frames, so a
+//! recording can end with less than one frame of silence.
+//!
+//! Codecs available depend on the linked SDK, not on this port. The vendored build is
+//! an LGPLv3 configuration: it provides the built-in AAC, FLAC, native Vorbis and Opus
+//! encoders plus `libvorbis`, `libopus` and `libmp3lame`, but omits the GPL
+//! `libx264`/`libx265`, and `libvpx`/`libwebp_anim`. [`Encoder::set_audio`] returns
+//! [`Error::CodecNotFound`] for anything missing, and the audio tests skip codecs the
+//! build lacks. A minimal LGPL build without the native AAC encoder is handled the same
+//! way; no codec is emulated.
 //!
 //! # Decoder
 //!
 //! [`Decoder::open`] takes a path and [`Decoder::open_bytes`] an in-memory buffer. The
-//! best video stream is opened, frames are received one at a time through
-//! [`Decoder::read`], and [`Decoder::copy_frame`] converts the last frame to any
-//! [`ColorFormat`] using a reused swscale context. Decoding drains the codec at EOF so
-//! delayed frames are not lost.
+//! best video and audio streams are opened; [`Decoder::read`] returns video frames and
+//! [`Decoder::copy_frame`] converts the last one to any [`ColorFormat`] using a reused
+//! swscale context. [`Decoder::read_audio`] returns audio frames,
+//! [`Decoder::audio_sample_rate`], [`Decoder::audio_channels`] and
+//! [`Decoder::audio_sample_format`] expose their native format, and
+//! [`Decoder::copy_audio`] converts the current frame to interleaved `f32` at its native
+//! rate and channel count through a reused [`Resampler`]. Both codecs are drained at
+//! EOF so delayed frames are not lost.
+//!
+//! One demuxer feeds both decoders, so packets are read once and decoded frames are
+//! queued per stream; a caller that never drains one stream keeps its frames buffered
+//! (the C decoder discarded audio packets instead of decoding them).
+//!
+//! # Resampler
+//!
+//! [`resample`] builds a `SwrContext`, converts packed audio once and frees it, while
+//! [`Resampler`] keeps the context for reuse. Both cover rate, channel-count and sample
+//! format conversion with FFmpeg's default channel layout for the requested channel
+//! count (stereo is therefore `AV_CHANNEL_LAYOUT_STEREO`, as in C). Conversion works on
+//! packed buffers; the frame-plane methods are `unsafe` because they take raw
+//! `AVFrame` pointers, mirroring FFmpeg's own contract.
 //!
 //! # Deliberate omissions
 //!
-//! - **Audio** is not encoded or decoded: `FFmpegEncoder`'s audio codec, resampler,
-//!   AAC ADTS bitstream filter and `FFmpegDecoder`'s audio stream are not ported. The
-//!   configuration fields remain in [`EncoderConfig`] for parity, and
-//!   [`Encoder::verify_container`] still validates the audio codec name and container
-//!   support exactly like the C function, but no audio stream is written.
 //! - The `mAVStream` callback table (`videoDimensionsChanged`, `postVideoFrame`,
 //!   `audioRateChanged`, ...) becomes methods and return values.
 //! - The PAL8 `split`/`palettegen`/`paletteuse` filter graph is not ported; codecs whose
 //!   best supported format is PAL8 (for example GIF) are rejected with
 //!   [`Error::UnsupportedPixelFormat`] instead of silently producing a different file.
-//! - `FFmpegEncoderSetAudio`'s sample-format/sample-rate negotiation and the FLAC/vorbis/
-//!   AAC rate workarounds are not implemented because nothing consumes them.
-//! - Decoder audio packets are skipped rather than queued for an audio output.
 //!
 //! # Error mapping
 //!
@@ -89,6 +123,7 @@ mod color;
 mod decoder;
 mod encoder;
 mod error;
+mod resample;
 mod scale;
 
 pub use ffmpeg_sys_next as ffi;
@@ -99,4 +134,5 @@ pub use encoder::{
     Encoder, EncoderConfig, GBA_ARM7TDMI_FREQUENCY, GBA_HEIGHT, GBA_WIDTH, VIDEO_TOTAL_LENGTH,
 };
 pub use error::{Error, Result};
+pub use resample::{AudioFormat, Resampler, resample};
 pub use scale::{Scaler, quality_flags, scale};

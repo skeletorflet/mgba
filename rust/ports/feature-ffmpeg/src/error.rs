@@ -30,6 +30,21 @@ pub enum Error {
     ContainerNotFound(String),
     /// The codec supports none of the pixel formats the C implementation understands.
     UnsupportedPixelFormat(String),
+    /// The codec supports none of the sample formats the C implementation understands.
+    UnsupportedSampleFormat(String),
+    /// An audio format with a zero sample rate or channel count, or an unusable sample
+    /// format.
+    InvalidAudioFormat {
+        /// Requested sample rate.
+        sample_rate: u32,
+        /// Requested channel count.
+        channels: u32,
+    },
+    /// Interleaved audio must hold complete stereo pairs.
+    InvalidAudioBuffer {
+        /// Number of samples supplied (must be even).
+        length: usize,
+    },
     /// An option required by the ported C logic is not exposed by the codec.
     UnsupportedOption {
         /// Codec name.
@@ -41,10 +56,10 @@ pub enum Error {
     AlreadyOpen,
     /// A frame was submitted before `open`, or after `close`.
     NotOpen,
-    /// The input has no decodable video stream.
-    NoVideoStream,
-    /// No video encoder is configured, so there is nothing this port can write.
-    NoVideoCodec,
+    /// The input has neither a decodable audio nor a video stream.
+    NoStreams,
+    /// Neither an audio nor a video encoder is configured.
+    NoCodec,
     /// A width or height was zero.
     InvalidDimensions {
         /// Supplied width.
@@ -106,8 +121,20 @@ impl fmt::Display for Error {
             }
             Self::AlreadyOpen => f.write_str("encoder is already open"),
             Self::NotOpen => f.write_str("encoder is not open"),
-            Self::NoVideoStream => f.write_str("input has no video stream"),
-            Self::NoVideoCodec => f.write_str("no video codec is configured"),
+            Self::UnsupportedSampleFormat(name) => {
+                write!(f, "codec {name:?} supports no supported sample format")
+            }
+            Self::InvalidAudioFormat {
+                sample_rate,
+                channels,
+            } => write!(f, "invalid audio format {sample_rate} Hz, {channels} channels"),
+            Self::InvalidAudioBuffer { length } => write!(
+                f,
+                "interleaved audio buffer holds {length} samples, which is not a whole \
+                 number of stereo pairs"
+            ),
+            Self::NoStreams => f.write_str("input has no audio or video stream"),
+            Self::NoCodec => f.write_str("no audio or video codec is configured"),
             Self::InvalidDimensions { width, height } => {
                 write!(f, "invalid dimensions {width}x{height}")
             }
