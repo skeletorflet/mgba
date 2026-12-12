@@ -1,0 +1,20 @@
+[package]
+name = "util-image"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's image, PNG, font and palette-export utilities, checked against the C originals"
+
+[lib]
+name = "util_image"
+
+[dependencies]
+ab_glyph = "0.2"
+png = "0.17"
+
+[build-dependencies]
+cc = "1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
