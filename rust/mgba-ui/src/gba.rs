@@ -460,6 +460,24 @@ impl GbaSession {
         let info = self.core.game_info();
         header_text(&info.title)
     }
+
+    /// Whether the cartridge override raised `HW_EREADER`, so the scanner's cards reach a
+    /// mounted e-Reader.
+    #[must_use]
+    pub fn has_ereader(&self) -> bool {
+        self.core.system().is_some_and(|system| {
+            system.host().cart_hw.devices & gba_cart_hardware::HW_EREADER != 0
+        })
+    }
+
+    /// `GBACartEReaderQueueCard`: hand a raw card image to the next scan.
+    ///
+    /// Returns `false` when the machine is gone or the e-Reader's 16-entry queue is full.
+    pub fn queue_ereader_card(&mut self, data: &[u8]) -> bool {
+        self.core
+            .system_mut()
+            .is_some_and(|system| system.queue_ereader_card(data))
+    }
 }
 
 /// Decodes a NUL-terminated header field.

@@ -8,8 +8,11 @@
 //! [`Ereader::queue_card`] is `GBACartEReaderQueueCard`, the host seam a frontend uses to hand
 //! a raw card image to the next scan.
 //!
-//! The card image decoder is the host-side half of the C file: `EReaderScanLoadImage*` and the
-//! FFmpeg/PIL-dependent image pipeline (`USE_FFMPEG`) are frontend code, not emulator state.
+//! The card image decoder is the host-side half of the C file: [`scan::Scan`] is
+//! `struct EReaderScan`, the pipeline behind `EReaderScanLoadImage*`, `EReaderScanCard` and
+//! `EReaderScanSaveRaw`. [`dotcode`] renders the raw or binary card images back into dot-code
+//! images, mirroring `tools/make-dotcode.py`, so a caller can test the scanner end to end.
+//!
 //! The crate accepts the raw dot-code block stream (`2076`, `2112`, `2912`, `1308`, `1344`,
 //! `1872`, `5456` or `3520` bytes), exactly the input `GBACartEReaderScan` accepts.
 //!
@@ -21,6 +24,9 @@
 //! check. The port reads the data window as the contiguous `data`/`serial` storage the C layout
 //! produces and returns zero outside it; the dot sampler returns zero for out-of-range dots.
 //! No emulator-visible path depends on either access.
+
+pub mod dotcode;
+pub mod scan;
 
 /// `HW_EREADER`.
 pub const HW_EREADER: u32 = 128;
@@ -130,7 +136,7 @@ pub const fn control1_fill_scanline(value: u8) -> u8 {
     value | CONTROL1_SCANLINE
 }
 
-const NYBBLE_5BIT: [[u8; 5]; 16] = [
+pub(crate) const NYBBLE_5BIT: [[u8; 5]; 16] = [
     [0, 0, 0, 0, 0],
     [0, 0, 0, 0, 1],
     [0, 0, 0, 1, 0],
@@ -158,7 +164,7 @@ const CALIBRATION_TEMPLATE: [u8; 83] = [
     0x00, 0x00, 0x01,
 ];
 
-const ADDRESS_CODES: [u16; 54] = [
+pub(crate) const ADDRESS_CODES: [u16; 54] = [
     1023, 1174, 2628, 3373, 4233, 6112, 6450, 7771, 8826, 9491, 11201, 11432, 12556, 13925, 14519,
     16350, 16629, 18332, 18766, 20007, 21379, 21738, 23096, 23889, 24944, 26137, 26827, 28578,
     29190, 30063, 31677, 31956, 33410, 34283, 35641, 35920, 37364, 38557, 38991, 40742, 41735,
@@ -181,7 +187,7 @@ const DUMMY_HEADER_FIXED: [u8; 0x16] = [
     0x44, 0x4f, 0x00, 0x22, 0x00, 0x09,
 ];
 
-const BLOCK_HEADER: [[u8; 0x18]; 2] = [
+pub(crate) const BLOCK_HEADER: [[u8; 0x18]; 2] = [
     [
         0x00, 0x02, 0x00, 0x01, 0x40, 0x10, 0x00, 0x1c, 0x10, 0x6f, 0x40, 0xda, 0x39, 0x25, 0x8e,
         0xe0, 0x7b, 0xb5, 0x98, 0xb6, 0x5b, 0xcf, 0x7f, 0x72,
@@ -854,7 +860,7 @@ fn address(origin: &mut [u8], index: usize) {
     }
 }
 
-fn reed_solomon(input: &[u8], output: &mut [u8; 0x10]) {
+pub(crate) fn reed_solomon(input: &[u8], output: &mut [u8; 0x10]) {
     let mut buffer = [0u8; 64];
     for (i, byte) in input[..48].iter().enumerate() {
         buffer[63 - i] = *byte;

@@ -10,9 +10,14 @@ description = "Rust port of mGBA's GBA e-Reader cartridge hardware"
 name = "gba_ereader"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 
 [build-dependencies]
 cc = "1"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# The scanner's convolution runs over a few million pixels; unoptimised tests are too slow.
+[profile.test]
+opt-level = 2

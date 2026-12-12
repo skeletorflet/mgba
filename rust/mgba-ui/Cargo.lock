@@ -993,6 +993,7 @@ name = "gba-ereader"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "image",
 ]
 
 [[package]]
@@ -1550,6 +1551,7 @@ dependencies = [
  "gba-cart-hardware",
  "gba-cheats",
  "gba-core",
+ "gba-ereader",
  "gba-memory",
  "gba-sio",
  "gba-software-renderer",

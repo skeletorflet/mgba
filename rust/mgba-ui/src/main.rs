@@ -5,8 +5,8 @@
 //! audio dry run, the save-game round trip, the settings file (including the BIOS path and
 //! remapped bindings), the savestate/cheat paths, rewind determinism, the debugger (memory
 //! read/write/restore, breakpoint/watchpoint models and a single step), an IPS patch, the
-//! MBC3 RTC save suffix, the key mapper and a PNG screenshot, prints the frame count and exits
-//! 0 for CI.
+//! MBC3 RTC save suffix, the key mapper, the e-Reader dot-code scanner and a PNG screenshot,
+//! prints the frame count and exits 0 for CI.
 //!
 //! With `--features ffmpeg` the smoke run also encodes a short FFV1/Matroska recording and
 //! decodes it back, checking the frame count and dimensions. Building that feature needs the
@@ -25,6 +25,7 @@ mod audio;
 mod cheats;
 mod debugger;
 mod emulator;
+mod ereader;
 mod gamepad;
 mod gb;
 mod gba;
@@ -401,6 +402,9 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     // Serial peripherals: Dolphin over a local mock TCP server, the Game Boy Player host and
     // the printer's PNG consumer. These use synthetic machines, so they run for either platform.
     peripherals::smoke()?;
+    // e-Reader scanning: render a dot-code PNG from a synthetic card, decode it back and queue
+    // the blocks on a synthetic e-Reader.
+    ereader::smoke()?;
     // Rewind determinism: run 30 frames with capture, restore frame 20 and compare the
     // framebuffer hash with a fresh 20-frame run.
     rewind_check(rom, args)?;

@@ -897,6 +897,38 @@ impl App {
         }
     }
 
+    /// `Tools > Scan e-Reader dotcodes…`: decodes a card image and queues it on the e-Reader.
+    fn scan_ereader(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            self.error = Some("load an e-Reader Game Boy Advance ROM first".to_owned());
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("e-Reader dotcode", &["png", "bmp"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::ereader::scan_image(&path) {
+            Ok(raw) => {
+                let blocks = raw.len() / 104;
+                match emulator.borrow_mut().queue_ereader_card(&raw) {
+                    Ok(()) => {
+                        self.notice = format!(
+                            "e-Reader: queued {blocks}-block card from {}",
+                            path.display()
+                        );
+                    }
+                    Err(message) => self.error = Some(message),
+                }
+            }
+            Err(message) => {
+                self.error = Some(format!("cannot scan {}: {message}", path.display()));
+            }
+        }
+    }
+
     /// `<rom>-<unix timestamp>.png` next to the cartridge, like mGBA's Qt frontend.
     fn screenshot_path(&self) -> PathBuf {
         let timestamp = SystemTime::now()
@@ -1425,6 +1457,18 @@ impl App {
                     {
                         ui.close();
                         self.screenshot();
+                    }
+                    let ereader = self
+                        .emulator
+                        .as_ref()
+                        .is_some_and(|emulator| emulator.borrow().has_ereader());
+                    if ui
+                        .add_enabled(ereader, egui::Button::new("Scan e-Reader dotcodes…"))
+                        .on_disabled_hover_text("load an e-Reader Game Boy Advance cartridge")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.scan_ereader();
                     }
                     ui.separator();
                     if ui
@@ -2077,6 +2121,9 @@ impl App {
                 ui.monospace("F11: debugger window");
                 ui.monospace("F12: screenshot (PNG)");
                 ui.monospace("Tools > Input remapping: rebind keyboard/controller actions");
+                ui.monospace(
+                    "Tools > Scan e-Reader dotcodes: decode a card image onto the e-Reader",
+                );
                 ui.monospace("Tools > Record video: FFV1/Matroska, 60 fps, no audio");
 
                 let (width, height) = self.image_size;

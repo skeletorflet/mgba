@@ -693,6 +693,32 @@ impl Emulator {
             Self::Gb(_) => None,
         }
     }
+
+    /// Whether the loaded cartridge has an e-Reader (`HW_EREADER`).
+    #[must_use]
+    pub fn has_ereader(&self) -> bool {
+        match self {
+            Self::Gba(session) => session.has_ereader(),
+            Self::Gb(_) => false,
+        }
+    }
+
+    /// Queues a decoded card on the e-Reader for the game's next scan.
+    pub fn queue_ereader_card(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Gb(_) => Err("the e-Reader is a Game Boy Advance cartridge".to_owned()),
+            Self::Gba(session) => {
+                if !session.has_ereader() {
+                    return Err("the loaded Game Boy Advance cartridge has no e-Reader".to_owned());
+                }
+                if session.queue_ereader_card(data) {
+                    Ok(())
+                } else {
+                    Err("the e-Reader's card queue is full".to_owned())
+                }
+            }
+        }
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
