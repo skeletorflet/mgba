@@ -14,9 +14,12 @@ use crate::cheats::Cheats;
 use crate::debugger::{Debugger, Request as DebugRequest};
 use crate::effects::{self, Effect};
 use crate::emulator::{Emulator, PlatformKind, RomInfo, write_image};
+use crate::frame_view::FrameView;
 use crate::gamepad::Gamepad;
 use crate::gdb;
+use crate::gif_recorder::{GifAction, GifRecorder};
 use crate::input::{Autofire, Input, map_key};
+use crate::library_view::LibraryView;
 use crate::link::{LinkSession, player2_keys};
 use crate::log_view::LogViewer;
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
@@ -30,6 +33,7 @@ use crate::rewind::Rewind;
 use crate::save_view::SaveTools;
 use crate::settings::{GbaRenderer, Settings};
 use crate::settings_dialog::{Action as SettingsAction, SettingsDialog};
+use crate::state_history::StateHistory;
 use crate::states;
 use crate::video_view::{AssetViewer, PaletteViewer};
 
@@ -415,6 +419,16 @@ pub struct App {
     overrides_dialog: OverridesDialog,
     log_viewer: LogViewer,
     save_tools: SaveTools,
+    /// The ROM catalogue browser.
+    library: LibraryView,
+    /// Per-frame wall time and cycle history.
+    frame_history: FrameView,
+    /// In-memory undo/redo states.
+    state_history: StateHistory,
+    /// The GIF export in progress, independent of the FFmpeg recorder.
+    gif_recorder: Option<GifRecorder>,
+    /// Emulated frames accumulated toward the next GIF frame.
+    gif_accumulator: u32,
     #[cfg(feature = "ffmpeg")]
     recorder: Option<Recorder>,
 }
@@ -451,6 +465,7 @@ impl App {
             gamepad.apply_bindings(&settings.keyboard_bindings, &settings.controller_bindings);
         }
         let autofire = Autofire::new(settings.autofire, settings.autofire_period);
+        let state_history_depth = settings.state_history;
         let mut app = Self {
             emulator: None,
             rom_path: None,
@@ -550,6 +565,11 @@ impl App {
             overrides_dialog: OverridesDialog::default(),
             log_viewer: LogViewer::default(),
             save_tools: SaveTools::default(),
+            library: LibraryView::default(),
+            frame_history: FrameView::default(),
+            state_history: StateHistory::new(state_history_depth),
+            gif_recorder: None,
+            gif_accumulator: 0,
             #[cfg(feature = "ffmpeg")]
             recorder: None,
         };
@@ -557,6 +577,10 @@ impl App {
         if let Some(emulator) = initial {
             app.install(emulator, rom_path);
         }
+        app.memory_viewer.refresh_after_frames = app.settings.memory_refresh;
+        app.memory_viewer.refresh_frames = app.settings.memory_refresh_frames;
+        app.library.root = app.settings.library_root.clone().map(PathBuf::from);
+        app.library.grid = app.settings.library_grid;
         for code in cheats {
             app.add_cheat_code(&code);
         }
@@ -570,6 +594,7 @@ impl App {
         // Persist the cartridge that is being replaced before its machine is dropped.
         self.stop_link();
         self.stop_recording();
+        self.stop_gif();
         self.persist_save();
         self.save_path = None;
         self.last_save = None;
@@ -610,6 +635,8 @@ impl App {
         self.preview = None;
         self.state_browser = None;
         self.memory_viewer.reset();
+        self.state_history.clear();
+        self.frame_history.reset();
         self.overrides_dialog.open = false;
         self.show_printer = false;
         self.osd.clear();
@@ -738,6 +765,7 @@ impl App {
         }
         self.stop_link();
         self.stop_recording();
+        self.stop_gif();
         self.gdb.stop();
         self.script = None;
         self.script_path = None;
@@ -757,6 +785,8 @@ impl App {
         self.preview = None;
         self.state_browser = None;
         self.memory_viewer.reset();
+        self.state_history.clear();
+        self.frame_history.reset();
         self.overrides_dialog.open = false;
         self.rom_info = None;
         self.printer_preview = None;
@@ -822,11 +852,15 @@ impl App {
         let Some(path) = dialog.save_file() else {
             return;
         };
+        let previous = self.state_snapshot();
         match states::save_file(&path, &mut emulator.borrow_mut()) {
-            Ok(bytes) => self.notify(format!(
-                "saved state file: {} ({bytes} bytes)",
-                path.display()
-            )),
+            Ok(bytes) => {
+                self.remember_state(previous);
+                self.notify(format!(
+                    "saved state file: {} ({bytes} bytes)",
+                    path.display()
+                ));
+            }
             Err(message) => self.error = Some(message),
         }
     }
@@ -844,8 +878,10 @@ impl App {
         else {
             return;
         };
+        let previous = self.state_snapshot();
         match states::load_file(&path, &mut emulator.borrow_mut()) {
             Ok(bytes) => {
+                self.remember_state(previous);
                 self.rewind
                     .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
                 self.reapply_core_toggles();
@@ -1286,6 +1322,7 @@ impl App {
             Ok(restored) => {
                 // A recording cannot follow the abandoned timeline; finish the file first.
                 self.stop_recording();
+                self.stop_gif();
                 self.frames_run = u64::from(restored.position);
                 self.audio_frames = restored.audio_frames;
                 self.frameskip_counter = 0;
@@ -1353,13 +1390,9 @@ impl App {
     /// Encodes the frame the machine just produced, if recording.
     fn record_frame(&mut self) {
         #[cfg(feature = "ffmpeg")]
+        if let Some(recorder) = self.recorder.as_mut()
+            && let Some(emulator) = self.emulator.as_ref()
         {
-            let Some(recorder) = self.recorder.as_mut() else {
-                return;
-            };
-            let Some(emulator) = self.emulator.as_ref() else {
-                return;
-            };
             let result = {
                 let guard = emulator.borrow();
                 recorder.write_screen(&guard)
@@ -1369,11 +1402,146 @@ impl App {
                 self.stop_recording();
             }
         }
+        if self.gif_recorder.is_some() {
+            self.gif_accumulator = self.gif_accumulator.saturating_add(1);
+            let interval = crate::gif_recorder::frame_interval(self.settings.gif_fps);
+            if self.gif_accumulator >= interval {
+                self.gif_accumulator = 0;
+                let result = {
+                    let Some(emulator) = self.emulator.as_ref() else {
+                        return;
+                    };
+                    let guard = emulator.borrow();
+                    self.gif_recorder
+                        .as_mut()
+                        .map_or(Ok(()), |recorder| recorder.write_screen(&guard))
+                };
+                if let Err(message) = result {
+                    self.error = Some(message);
+                    self.stop_gif();
+                }
+            }
+        }
+    }
+
+    /// Captures the current machine state, if a machine is loaded.
+    fn state_snapshot(&self) -> Option<Vec<u8>> {
+        let state = self.emulator.as_ref()?.borrow_mut().save_state();
+        (!state.is_empty()).then_some(state)
+    }
+
+    /// Records the state taken before an accepted state-changing action.
+    fn remember_state(&mut self, state: Option<Vec<u8>>) {
+        if let Some(state) = state {
+            self.state_history.push(state);
+        }
+    }
+
+    /// Applies a state pulled from the undo/redo history.
+    fn apply_history_state(&mut self, state: Vec<u8>) -> bool {
+        let Some(emulator) = self.emulator.clone() else {
+            self.warn("open a ROM before undoing a state");
+            return false;
+        };
+        if !emulator.borrow_mut().load_state(&state) {
+            self.error = Some("the core rejected a history state".to_owned());
+            return false;
+        }
+        self.rewind
+            .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
+        self.reapply_core_toggles();
+        self.frame_dirty = true;
+        true
+    }
+
+    /// `Tools > Undo state`: restores the machine before the last state action.
+    fn undo_state(&mut self) {
+        let Some(current) = self.state_snapshot() else {
+            self.warn("open a ROM before undoing a state");
+            return;
+        };
+        let Some(state) = self.state_history.undo(current) else {
+            self.warn("no state change to undo");
+            return;
+        };
+        if self.apply_history_state(state) {
+            self.notify(format!("undid a state ({})", self.state_history.summary()));
+        }
+    }
+
+    /// `Tools > Redo state`: reapplies a state that was undone.
+    fn redo_state(&mut self) {
+        let Some(current) = self.state_snapshot() else {
+            self.warn("open a ROM before redoing a state");
+            return;
+        };
+        let Some(state) = self.state_history.redo(current) else {
+            self.warn("no state change to redo");
+            return;
+        };
+        if self.apply_history_state(state) {
+            self.notify(format!("redid a state ({})", self.state_history.summary()));
+        }
+    }
+
+    /// Finishes an in-progress GIF and reports the path.
+    fn stop_gif(&mut self) {
+        let Some(recorder) = self.gif_recorder.take() else {
+            return;
+        };
+        let frames = recorder.frames();
+        match recorder.finish() {
+            Ok(path) => self.notify(format!("GIF: {frames} frames: {}", path.display())),
+            Err(message) => self.error = Some(message),
+        }
+    }
+
+    /// Starts a GIF export next to the cartridge, or stops the current one.
+    fn start_gif(&mut self) {
+        if self.gif_recorder.is_some() {
+            self.stop_gif();
+            return;
+        }
+        let Some(emulator) = self.emulator.as_ref() else {
+            self.error = Some("open a ROM before exporting a GIF".to_owned());
+            return;
+        };
+        let (width, height) = emulator.borrow().screen_size();
+        let default_path = self.output_path("gif");
+        let path = rfd::FileDialog::new()
+            .add_filter("GIF", &["gif"])
+            .set_file_name(
+                default_path
+                    .file_name()
+                    .map_or("movie.gif", |name| name.to_str().unwrap_or("movie.gif")),
+            )
+            .save_file();
+        let Some(path) = path else {
+            return;
+        };
+        match GifRecorder::start(
+            path,
+            width,
+            height,
+            self.settings.gif_scale,
+            self.settings.gif_fps,
+        ) {
+            Ok(recorder) => {
+                let scale = recorder.scale();
+                self.gif_accumulator = 0;
+                self.notify(format!(
+                    "GIF {width}x{height} x{scale} at {} fps: {}",
+                    self.settings.gif_fps,
+                    recorder.path().display()
+                ));
+                self.gif_recorder = Some(recorder);
+            }
+            Err(message) => self.error = Some(message),
+        }
     }
 
     /// `<rom>-<unix timestamp>.<extension>` next to the cartridge.
-    #[cfg(feature = "ffmpeg")]
-    fn recording_path(&self, extension: &str) -> PathBuf {
+    fn output_path(&self, extension: &str) -> PathBuf {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
@@ -1397,6 +1565,12 @@ impl App {
             suffix += 1;
         }
         candidate
+    }
+
+    /// The FFmpeg recorder's output path (kept for the feature-specific call sites).
+    #[cfg(feature = "ffmpeg")]
+    fn recording_path(&self, extension: &str) -> PathBuf {
+        self.output_path(extension)
     }
 
     /// Stores a forced Game Boy model and reloads the current cartridge with it.
@@ -1932,8 +2106,10 @@ impl App {
             self.error = Some("the ROM was not loaded from a file".to_owned());
             return false;
         };
+        let previous = self.state_snapshot();
         match states::save(&rom, slot, &mut emulator.borrow_mut()) {
             Ok(info) => {
+                self.remember_state(previous);
                 self.settings.last_state_slot = slot;
                 self.settings_dirty = true;
                 self.notify(format!(
@@ -1961,8 +2137,10 @@ impl App {
             self.error = Some("the ROM was not loaded from a file".to_owned());
             return false;
         };
+        let previous = self.state_snapshot();
         match states::load(&rom, slot, &mut emulator.borrow_mut()) {
             Ok(_) => {
+                self.remember_state(previous);
                 // The machine jumped to a different timeline; rebase the ring so new captures
                 // stay contiguous and the pre-load future cannot be rewound into.
                 self.rewind
@@ -2117,6 +2295,7 @@ impl App {
                 Action::Pause => self.set_paused(true),
                 Action::Reset => {
                     if let Some(emulator) = self.emulator.clone() {
+                        let previous = self.state_snapshot();
                         emulator.borrow_mut().reset();
                         self.rewind.reset(&mut emulator.borrow_mut(), 0);
                         self.reapply_core_toggles();
@@ -2124,6 +2303,7 @@ impl App {
                         self.frames_run = 0;
                         self.frame_dirty = true;
                         self.debugger.clear_hit();
+                        self.remember_state(previous);
                     }
                 }
                 Action::SaveState(slot) => {
@@ -2163,6 +2343,7 @@ impl App {
         let keys = self.input.keys() | self.pad_keys | self.autofire.advance();
         emulator.borrow_mut().set_keys(keys);
         let before = emulator.borrow().frame_counter();
+        let frame_started = Instant::now();
         let hooked = self.debugger.has_run_hooks();
         let link_keys = self.link_keys;
         let hit = if let Some(link) = self.link.as_mut() {
@@ -2198,6 +2379,8 @@ impl App {
         if emulator.borrow().frame_counter() != before {
             self.frames_run += 1;
             self.audio_frames += samples as u64;
+            self.frame_history
+                .record(frame_started.elapsed(), emulator.borrow().frame_cycles());
             if self.rewind.is_enabled() && self.link.is_none() && !self.turbo_active {
                 self.rewind.capture(
                     &mut emulator.borrow_mut(),
@@ -2490,6 +2673,10 @@ impl App {
                     if ui.button("Open ROM with Patch…").clicked() {
                         ui.close();
                         self.open_patch_dialog();
+                    }
+                    if ui.button("ROM library…").clicked() {
+                        ui.close();
+                        self.library.open_window();
                     }
                     ui.menu_button("Recent ROMs", |ui| {
                         if self.settings.recent_roms.is_empty() {
@@ -3000,6 +3187,61 @@ impl App {
                 ui.menu_button("Tools", |ui| {
                     let loaded = self.emulator.is_some();
                     if ui
+                        .add_enabled(
+                            loaded && self.state_history.can_undo(),
+                            egui::Button::new("Undo state").shortcut_text("Ctrl+Alt+Z"),
+                        )
+                        .on_disabled_hover_text("No state change to undo")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.undo_state();
+                    }
+                    if ui
+                        .add_enabled(
+                            loaded && self.state_history.can_redo(),
+                            egui::Button::new("Redo state").shortcut_text("Ctrl+Alt+Y"),
+                        )
+                        .on_disabled_hover_text("No state change to redo")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.redo_state();
+                    }
+                    ui.menu_button(
+                        format!("State history depth: {}", self.state_history.depth()),
+                        |ui| {
+                            for depth in [1u32, 2, 4, 8, 16, 32] {
+                                if ui
+                                    .radio(self.settings.state_history == depth, depth.to_string())
+                                    .clicked()
+                                {
+                                    self.settings.state_history = depth;
+                                    self.state_history.set_depth(depth);
+                                    self.settings_dirty = true;
+                                }
+                            }
+                            ui.separator();
+                            let mut depth = self.settings.state_history;
+                            ui.horizontal(|ui| {
+                                ui.label("Depth:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut depth)
+                                            .range(1..=crate::state_history::MAX_DEPTH),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.state_history = depth;
+                                    self.state_history.set_depth(depth);
+                                    self.settings_dirty = true;
+                                }
+                            });
+                            ui.small("In-memory undo/redo states (1–32).");
+                        },
+                    );
+                    ui.separator();
+                    if ui
                         .add_enabled(loaded, egui::Button::new("Debugger").shortcut_text("F11"))
                         .clicked()
                     {
@@ -3102,6 +3344,14 @@ impl App {
                         ui.close();
                         self.log_viewer.open = true;
                     }
+                    if ui.button("Frame viewer…").clicked() {
+                        ui.close();
+                        self.frame_history.open = true;
+                    }
+                    if ui.button("ROM library…").clicked() {
+                        ui.close();
+                        self.library.open_window();
+                    }
                     if ui
                         .add_enabled(loaded, egui::Button::new("Save converter / GameShark…"))
                         .on_disabled_hover_text("open a ROM first")
@@ -3109,6 +3359,25 @@ impl App {
                     {
                         ui.close();
                         self.save_tools.open = true;
+                    }
+                    ui.separator();
+                    let gif_frames = self.gif_recorder.as_ref().map(GifRecorder::frames);
+                    let gif_scale = self.settings.gif_scale;
+                    let gif_fps = self.settings.gif_fps;
+                    match crate::gif_recorder::controls(
+                        ui,
+                        &mut self.settings.gif_scale,
+                        &mut self.settings.gif_fps,
+                        gif_frames,
+                    ) {
+                        GifAction::Start | GifAction::Stop => {
+                            ui.close();
+                            self.start_gif();
+                        }
+                        GifAction::None => {}
+                    }
+                    if self.settings.gif_scale != gif_scale || self.settings.gif_fps != gif_fps {
+                        self.settings_dirty = true;
                     }
                     ui.menu_button("Autofire", |ui| {
                         let mut mask = self.settings.autofire;
@@ -3383,6 +3652,17 @@ impl App {
                 }
                 ui.separator();
                 ui.label(format!("frames: {}", self.frames_run));
+                if self.emulator.is_some() {
+                    ui.separator();
+                    ui.label(self.state_history.summary());
+                }
+                if let Some(recorder) = self.gif_recorder.as_ref() {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0x60, 0xC8, 0xFF),
+                        format!("GIF: {} frames", recorder.frames()),
+                    );
+                }
                 if !self.settings.shader.is_noop() {
                     ui.separator();
                     let shader = if self.settings.shader.is_gpu() {
@@ -3511,6 +3791,11 @@ impl App {
         if scale_changed && let Some(scale) = self.settings.scale {
             self.set_scale(ctx, scale);
         }
+        self.state_history.set_depth(self.settings.state_history);
+        self.memory_viewer.refresh_after_frames = self.settings.memory_refresh;
+        self.memory_viewer.refresh_frames = self.settings.memory_refresh_frames;
+        self.library.root = self.settings.library_root.clone().map(PathBuf::from);
+        self.library.grid = self.settings.library_grid;
         self.autofire.set_mask(self.settings.autofire);
         self.autofire.set_period(self.settings.autofire_period);
         if !self.settings.pause_on_menu_open && self.auto_paused {
@@ -3541,6 +3826,34 @@ impl App {
 
     fn tools_windows(&mut self, ctx: &egui::Context) {
         self.memory_viewer.window(ctx, self.emulator.as_ref());
+        if self.memory_viewer.refresh_after_frames != self.settings.memory_refresh
+            || self.memory_viewer.refresh_frames != self.settings.memory_refresh_frames
+        {
+            self.settings.memory_refresh = self.memory_viewer.refresh_after_frames;
+            self.settings.memory_refresh_frames = self.memory_viewer.refresh_frames;
+            self.settings_dirty = true;
+        }
+        if self.library.root.is_none() {
+            self.library.root = self.settings.library_root.clone().map(PathBuf::from);
+        }
+        self.library.grid = self.settings.library_grid;
+        if let Some(path) = self.library.window(ctx) {
+            self.open_rom(&path);
+        }
+        let root = self
+            .library
+            .root
+            .as_ref()
+            .map(|root| root.to_string_lossy().into_owned());
+        if root != self.settings.library_root {
+            self.settings.library_root = root;
+            self.settings_dirty = true;
+        }
+        if self.library.grid != self.settings.library_grid {
+            self.settings.library_grid = self.library.grid;
+            self.settings_dirty = true;
+        }
+        self.frame_history.window(ctx);
         self.palette_viewer.window(ctx, self.emulator.as_ref());
         self.tile_viewer.window(ctx, self.emulator.as_ref());
         self.map_viewer.window(ctx, self.emulator.as_ref());
@@ -3567,6 +3880,8 @@ impl App {
             || self.tile_viewer.open
             || self.map_viewer.open
             || self.log_viewer.open
+            || self.library.open
+            || self.frame_history.open
             || self.save_tools.open
             || self.state_browser.is_some()
             || self.preview.is_some()
@@ -4557,6 +4872,20 @@ impl eframe::App for App {
                 self.set_hide_menu(false);
             }
         }
+        if !typing && self.remap_capture.is_none() {
+            let (undo, redo) = ctx.input(|input| {
+                let ctrl = input.modifiers.ctrl || input.modifiers.command;
+                (
+                    ctrl && input.modifiers.alt && input.key_pressed(egui::Key::Z),
+                    ctrl && input.modifiers.alt && input.key_pressed(egui::Key::Y),
+                )
+            });
+            if undo {
+                self.undo_state();
+            } else if redo {
+                self.redo_state();
+            }
+        }
         if self.settings.pause_on_focus_loss
             && self.emulator.is_some()
             && (!focused || minimized)
@@ -4712,6 +5041,7 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop_recording();
+        self.stop_gif();
         self.gdb.stop();
         self.script = None;
         self.persist_save();

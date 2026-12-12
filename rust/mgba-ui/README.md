@@ -24,11 +24,14 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
         [--sgb-border] [--smoke N]
 ```
 
-- **File**: Open ROM, Open ROM with Patch (IPS/UPS), Recent ROMs (persisted MRU
-  of 10, clear), ROM info (title/code/maker/version/size/CRC32/MD5/SHA1/save
-  path), Replace ROM, Save/Load state file to any path, Quick save/quick load of
-  the most recently used state slot, Shutdown (unload the core), Select BIOS,
-  Quit.
+ - **File**: Open ROM, Open ROM with Patch (IPS/UPS), ROM library (SQLite
+  catalogue under the config directory; recursive `.gba`/`.gb`/`.gbc` scan with
+  title, code, platform, size, CRC32 and mtime, list/grid views, search and
+  platform filters, missing-file detection, launch, remove, rescan), Recent
+  ROMs (persisted MRU of 10, clear), ROM info
+  (title/code/maker/version/size/CRC32/MD5/SHA1/save path), Replace ROM,
+  Save/Load state file to any path, Quick save/quick load of the most recently
+  used state slot, Shutdown (unload the core), Select BIOS, Quit.
 - **Emulation**: Pause/Resume (Ctrl+P), Reset (Ctrl+R), Frame advance (Ctrl+N),
   Fast-forward (hold Tab; Ctrl+Tab latches it; speed 2x/4x/8x/unlimited and
   Increase/Decrease speed actions in the menu, audio muted while fast-forwarding),
@@ -55,10 +58,14 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
   platform.
 - **Audio**: per-channel toggles from the core (`list_audio_channels`), persisted
   per platform, plus Mute.
-- **Tools**: Debugger (F11), Cheats, Input remapping, Link session,
-  Dolphin, Scan e-Reader dotcodes, Convert e-Reader card image to raw blocks,
-  Apply patch to the running game, Game Boy Printer preview of the last print
-  with Save as….
+- **Tools**: Undo/Redo state (in-memory history of the last N state actions,
+  depth 1–32, configurable in the menu; Ctrl+Alt+Z/Ctrl+Alt+Y), Debugger (F11),
+  Cheats, Input remapping, Link session, Dolphin, Scan e-Reader dotcodes,
+  Convert e-Reader card image to raw blocks, Apply patch to the running game,
+  Game Boy Printer preview of the last print with Save as…, Frame viewer (last
+  600 frames of wall time and emulated cycles, min/avg/max FPS, over-budget
+  count, pause/clear), ROM library, and GIF export (scale 1–4, 5–30 fps, no
+  dithering, output path picker, live frame counter).
 - **Help**: About.
 
 Keys: X/Z = A/B, A/S = L/R, Enter/Backspace = Start/Select, arrows = d-pad.
@@ -69,7 +76,8 @@ messages appear as a transient on-screen OSD stack over the framebuffer.
 
 Saves (`<rom>.sav`, GB MBC3 RTC suffix) and settings
 (`%APPDATA%\mgba-ui\mgba-ui.ini`) are written automatically. `MGBA_UI_CONFIG_DIR`
-overrides the settings directory. Save states write `<rom>.ssN`, a
+overrides the settings directory; the ROM library database is
+`library.sqlite3` beside the settings file. Save states write `<rom>.ssN`, a
 `<rom>.ssN.png` thumbnail and a `<rom>.ssN.meta` timestamp/platform/size sidecar;
 slots whose thumbnail or sidecar is missing or corrupt still appear in the
 browser and can be loaded or deleted.
@@ -80,7 +88,9 @@ the recent-ROM MRU), ROM info checksums, video layer/audio channel toggles, PNG
 screenshots and their preview decode, CPU shader identity/determinism and
 per-frame cost, the GPU modes' CPU fallback, OSD add/expire behaviour, rewind
 determinism, recording decode, debugger operations, BIOS/patch/RTC/remap,
-Dolphin/GBP/printer hosts and e-Reader scanning plus raw export.
+Dolphin/GBP/printer hosts and e-Reader scanning plus raw export, the ROM
+library scan/dedupe/query/missing path, GIF header/frame decode, frame-history
+statistics, state undo/redo, and memory next/previous match.
 
 ## Not covered
 

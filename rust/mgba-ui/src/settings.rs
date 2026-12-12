@@ -34,6 +34,13 @@
 //! autorunScript=C:\scripts\boot.lua
 //! windowSize=1280x960
 //! windowPosition=120,80
+//! libraryRoot=C:\games
+//! libraryGrid=0
+//! gifScale=2
+//! gifFps=10
+//! stateHistory=8
+//! memoryRefresh=0
+//! memoryRefreshFrames=60
 //! ```
 //!
 //! The binding lines are `slot:key` pairs for the game input map, stored in the order the
@@ -197,6 +204,20 @@ pub struct Settings {
     pub window_position: Option<(f32, f32)>,
     /// Per-cartridge overrides, keyed by the override database key.
     pub overrides: BTreeMap<String, RomOverride>,
+    /// Directory last scanned by the ROM library.
+    pub library_root: Option<String>,
+    /// Whether the ROM library uses the grid layout.
+    pub library_grid: bool,
+    /// GIF export scale (`1..=4`).
+    pub gif_scale: u32,
+    /// GIF export frame rate (`5..=30`).
+    pub gif_fps: u32,
+    /// Number of in-memory save states kept for undo/redo (`1..=32`).
+    pub state_history: u32,
+    /// Whether memory searches rerun automatically.
+    pub memory_refresh: bool,
+    /// Frames between automatic memory searches.
+    pub memory_refresh_frames: u32,
 }
 
 /// How many cartridges the recent list keeps (`ConfigController::MRU_LIST_SIZE`).
@@ -242,6 +263,13 @@ impl Default for Settings {
             window_size: None,
             window_position: None,
             overrides: BTreeMap::new(),
+            library_root: None,
+            library_grid: false,
+            gif_scale: 2,
+            gif_fps: 10,
+            state_history: crate::state_history::DEFAULT_DEPTH,
+            memory_refresh: false,
+            memory_refresh_frames: 60,
         }
     }
 }
@@ -378,6 +406,32 @@ impl Settings {
                 }
                 "windowSize" => settings.window_size = parse_size(value),
                 "windowPosition" => settings.window_position = parse_position(value),
+                "libraryRoot" => {
+                    let value = value.trim();
+                    settings.library_root = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "libraryGrid" => settings.library_grid = truthy(value),
+                "gifScale" => {
+                    if let Ok(scale) = value.parse::<u32>() {
+                        settings.gif_scale = scale.clamp(1, 4);
+                    }
+                }
+                "gifFps" => {
+                    if let Ok(fps) = value.parse::<u32>() {
+                        settings.gif_fps = fps.clamp(5, 30);
+                    }
+                }
+                "stateHistory" => {
+                    if let Ok(depth) = value.parse::<u32>() {
+                        settings.state_history = depth.clamp(1, crate::state_history::MAX_DEPTH);
+                    }
+                }
+                "memoryRefresh" => settings.memory_refresh = truthy(value),
+                "memoryRefreshFrames" => {
+                    if let Ok(frames) = value.parse::<u32>() {
+                        settings.memory_refresh_frames = frames.clamp(1, 600);
+                    }
+                }
                 key if key.starts_with("override.") => {
                     let Some((cartridge, field)) = key["override.".len()..].rsplit_once('.') else {
                         continue;
@@ -477,6 +531,21 @@ impl Settings {
         if let Some((x, y)) = self.window_position {
             text.push_str(&format!("windowPosition={x},{y}\n"));
         }
+        if let Some(root) = self.library_root.as_deref() {
+            text.push_str(&format!("libraryRoot={root}\n"));
+        }
+        text.push_str(&format!("libraryGrid={}\n", u8::from(self.library_grid)));
+        text.push_str(&format!("gifScale={}\n", self.gif_scale));
+        text.push_str(&format!("gifFps={}\n", self.gif_fps));
+        text.push_str(&format!("stateHistory={}\n", self.state_history));
+        text.push_str(&format!(
+            "memoryRefresh={}\n",
+            u8::from(self.memory_refresh)
+        ));
+        text.push_str(&format!(
+            "memoryRefreshFrames={}\n",
+            self.memory_refresh_frames
+        ));
         for (cartridge, entry) in &self.overrides {
             if let Some(save_type) = entry.save_type.as_deref() {
                 text.push_str(&format!("override.{cartridge}.savetype={save_type}\n"));
@@ -566,8 +635,9 @@ impl Settings {
     }
 }
 
-/// The directory holding the settings file.
-fn config_dir() -> PathBuf {
+/// The directory holding the settings file and the ROM library database.
+#[must_use]
+pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MGBA_UI_CONFIG_DIR") {
         return PathBuf::from(dir);
     }
@@ -741,6 +811,13 @@ mod tests {
                     bios: Some("C:/bios/gba_bios.bin".to_owned()),
                 },
             )]),
+            library_root: Some("C:/roms".to_owned()),
+            library_grid: true,
+            gif_scale: 3,
+            gif_fps: 20,
+            state_history: 16,
+            memory_refresh: true,
+            memory_refresh_frames: 90,
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
     }

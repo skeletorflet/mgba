@@ -39,7 +39,10 @@ gb-overrides = { path = "../ports/gb-overrides" }
 gb-peripherals = { path = "../ports/gb-peripherals" }
 gb-software-renderer = { path = "../ports/gb-software-renderer" }
 gb-video = { path = "../ports/gb-video" }
+gif = "0.13"
 gilrs = "0.11.2"
+library = { path = "../ports/library" }
+rusqlite = { version = "0.44", features = ["bundled"] }
 gba-bios = { path = "../ports/gba-bios" }
 gba-cart-hardware = { path = "../ports/gba-cart-hardware" }
 gba-cheats = { path = "../ports/gba-cheats" }

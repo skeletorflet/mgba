@@ -29,13 +29,16 @@ mod debugger;
 mod effects;
 mod emulator;
 mod ereader;
+mod frame_view;
 mod gamepad;
 mod gb;
 mod gba;
 mod gba_gl;
 mod gdb;
+mod gif_recorder;
 mod gpu;
 mod input;
+mod library_view;
 mod link;
 mod log_view;
 mod lua;
@@ -52,6 +55,7 @@ mod rtc;
 mod save_view;
 mod settings;
 mod settings_dialog;
+mod state_history;
 mod states;
 mod video_view;
 
@@ -508,6 +512,14 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     preview::smoke()?;
     // Memory search/dump, palette decoding, tile PNG export, settings and overrides.
     memory_view::smoke(&core)?;
+    // ROM library: scan a temp directory, index it, dedupe a rescan and flag a removed file.
+    library_view::smoke(rom)?;
+    // GIF export: encode a few frames and decode the file back.
+    gif_recorder::smoke(rom, 12)?;
+    // Frame-time statistics and state undo/redo.
+    frame_view::smoke()?;
+    state_history::smoke()?;
+    history_check(&core)?;
     video_view::smoke()?;
     settings_dialog::smoke()?;
     overrides_dialog::smoke()?;
@@ -601,6 +613,13 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             window_size: Some((1280.0, 960.5)),
             window_position: Some((-40.0, 120.0)),
             overrides: Default::default(),
+            library_root: Some("C:/roms".to_owned()),
+            library_grid: true,
+            gif_scale: 3,
+            gif_fps: 20,
+            state_history: 16,
+            memory_refresh: true,
+            memory_refresh_frames: 90,
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);
@@ -794,6 +813,51 @@ fn smoke_emulator(rom: &Path, args: &Args) -> Result<Emulator, String> {
         emulator.set_sgb_border(true);
     }
     Ok(emulator)
+}
+
+/// State undo/redo round trip on the live machine: the serialised bytes and frame counter
+/// must come back exactly through undo and redo.
+fn history_check(core: &Rc<RefCell<Emulator>>) -> Result<(), String> {
+    let mut history = state_history::StateHistory::new(8);
+    let mut emulator = core.borrow_mut();
+    for _ in 0..5 {
+        emulator.run_frame();
+    }
+    let first = emulator.save_state();
+    let first_frame = emulator.frame_counter();
+    for _ in 0..5 {
+        emulator.run_frame();
+    }
+    let second = emulator.save_state();
+    let second_frame = emulator.frame_counter();
+    if first.is_empty() || second.is_empty() || first == second || first_frame == second_frame {
+        return Err("the two history states are not distinct".to_owned());
+    }
+    history.push(first.clone());
+    let restored = history
+        .undo(second.clone())
+        .ok_or_else(|| "state history had nothing to undo".to_owned())?;
+    if restored != first || !emulator.load_state(&restored) {
+        return Err("undo did not restore the first state".to_owned());
+    }
+    if emulator.frame_counter() != first_frame || emulator.save_state() != first {
+        return Err("the undone machine does not match its captured state".to_owned());
+    }
+    let redone = history
+        .redo(emulator.save_state())
+        .ok_or_else(|| "state history had nothing to redo".to_owned())?;
+    if redone != second || !emulator.load_state(&redone) {
+        return Err("redo did not restore the second state".to_owned());
+    }
+    if emulator.frame_counter() != second_frame || emulator.save_state() != second {
+        return Err("the redone machine does not match its captured state".to_owned());
+    }
+    println!(
+        "state history: undo/redo round trip ok ({} bytes, frames {first_frame} -> \
+         {second_frame})",
+        first.len()
+    );
+    Ok(())
 }
 
 /// Runs the debugger smoke check on a freshly started machine.

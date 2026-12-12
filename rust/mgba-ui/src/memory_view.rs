@@ -160,7 +160,17 @@ pub struct MemoryViewer {
     search_input: String,
     search_kind: SearchKind,
     results: Vec<SearchHit>,
+    /// Index of the highlighted match, or `0` when there are no matches.
+    result_index: usize,
     search_message: Option<String>,
+    /// Whether the search reruns as the machine advances.
+    pub refresh_after_frames: bool,
+    /// How many emulated frames pass between automatic searches.
+    pub refresh_frames: u32,
+    /// Frame counter when the search last ran.
+    last_search_frame: u32,
+    /// Whether a search has been run (so `0` matches is not confused with "never searched").
+    searched: bool,
     dump_start: String,
     dump_end: String,
     message: Option<String>,
@@ -198,7 +208,12 @@ impl Default for MemoryViewer {
             search_input: String::new(),
             search_kind: SearchKind::String,
             results: Vec::new(),
+            result_index: 0,
             search_message: None,
+            refresh_after_frames: false,
+            refresh_frames: 60,
+            last_search_frame: 0,
+            searched: false,
             dump_start: String::new(),
             dump_end: String::new(),
             message: None,
@@ -300,6 +315,16 @@ impl MemoryViewer {
             self.access.stop();
             return;
         }
+        if self.refresh_after_frames && self.searched && !self.search_input.trim().is_empty() {
+            let frame = emulator.borrow().frame_counter();
+            let interval = self.refresh_frames.max(1);
+            if frame.wrapping_sub(self.last_search_frame) >= interval {
+                let index = self.result_index;
+                self.run_search(emulator);
+                self.result_index = index.min(self.results.len().saturating_sub(1));
+                self.select_result();
+            }
+        }
         if self
             .fetched
             .is_none_or(|fetched| fetched.elapsed() >= REFRESH_INTERVAL)
@@ -334,7 +359,9 @@ impl MemoryViewer {
     /// Searches every memory block for a string or a byte sequence.
     fn run_search(&mut self, emulator: &Rc<RefCell<Emulator>>) {
         self.results.clear();
+        self.result_index = 0;
         self.search_message = None;
+        self.searched = false;
         if self.search_input.trim().is_empty() {
             self.search_message =
                 Some("Enter a non-empty string or an even number of hex digits".to_owned());
@@ -403,10 +430,42 @@ impl MemoryViewer {
                 self.search_message = Some(search_summary(count));
             }
         }
-        if let Some(result) = self.results.first() {
-            self.address = result.address & !0xF;
-            self.address_input = format!("{:08X}", self.address);
+        self.searched = true;
+        self.last_search_frame = emulator.frame_counter();
+        drop(emulator);
+        self.result_index = 0;
+        self.select_result();
+    }
+
+    /// Moves the hex view to the highlighted match.
+    fn select_result(&mut self) {
+        let Some(result) = self.results.get(self.result_index) else {
+            return;
+        };
+        self.address = result.address & !0xF;
+        self.address_input = format!("{:08X}", self.address);
+    }
+
+    /// Highlights the next match, wrapping to the first.
+    fn next_match(&mut self) {
+        if self.results.is_empty() {
+            return;
         }
+        self.result_index = (self.result_index + 1) % self.results.len();
+        self.select_result();
+    }
+
+    /// Highlights the previous match, wrapping to the last.
+    fn prev_match(&mut self) {
+        if self.results.is_empty() {
+            return;
+        }
+        self.result_index = if self.result_index == 0 {
+            self.results.len() - 1
+        } else {
+            self.result_index - 1
+        };
+        self.select_result();
     }
 
     fn dump(&mut self, emulator: &Rc<RefCell<Emulator>>) {
@@ -619,6 +678,34 @@ impl MemoryViewer {
                 self.run_search(emulator);
             }
         });
+        ui.horizontal(|ui| {
+            let enabled = !self.results.is_empty();
+            if ui
+                .add_enabled(enabled, egui::Button::new("< Previous"))
+                .clicked()
+            {
+                self.prev_match();
+            }
+            let counter = if self.results.is_empty() {
+                "No match".to_owned()
+            } else {
+                format!("Match {} of {}", self.result_index + 1, self.results.len())
+            };
+            ui.label(counter);
+            if ui
+                .add_enabled(enabled, egui::Button::new("Next >"))
+                .clicked()
+            {
+                self.next_match();
+            }
+            ui.separator();
+            ui.checkbox(&mut self.refresh_after_frames, "Refresh after");
+            ui.add(
+                egui::DragValue::new(&mut self.refresh_frames)
+                    .range(1..=600)
+                    .suffix(" frames"),
+            );
+        });
         if let Some(message) = self.search_message.as_deref() {
             ui.small(message);
         }
@@ -626,12 +713,19 @@ impl MemoryViewer {
             .max_height(140.0)
             .id_salt("memory_results")
             .show(ui, |ui| {
-                for result in &self.results {
+                let mut chosen = None;
+                for (index, result) in self.results.iter().enumerate() {
                     let label = format!("{:08X} ({} byte(s))", result.address, result.width);
-                    if ui.selectable_label(false, label).clicked() {
-                        self.address = result.address & !0xF;
-                        self.address_input = format!("{:08X}", self.address);
+                    if ui
+                        .selectable_label(self.result_index == index, label)
+                        .clicked()
+                    {
+                        chosen = Some(index);
                     }
+                }
+                if let Some(index) = chosen {
+                    self.result_index = index;
+                    self.select_result();
                 }
             });
         ui.separator();
@@ -1319,6 +1413,28 @@ pub fn smoke(emulator: &Rc<RefCell<Emulator>>) -> Result<(), String> {
     viewer.run_search(emulator);
     if viewer.results.is_empty() {
         return Err(format!("memory search did not find {:02X?}", needle));
+    }
+    // Next/previous navigation: find a single byte that occurs at least twice and walk it.
+    let repeated = bytes
+        .iter()
+        .find(|candidate| bytes.iter().filter(|byte| byte == candidate).count() >= 2)
+        .copied();
+    let Some(repeated) = repeated else {
+        return Err("the memory block has no repeated byte to navigate".to_owned());
+    };
+    viewer.search_input = format!("{repeated:02X}");
+    viewer.run_search(emulator);
+    if viewer.results.len() < 2 {
+        return Err("the repeated byte search produced fewer than two matches".to_owned());
+    }
+    let first_address = viewer.results[0].address;
+    viewer.next_match();
+    if viewer.result_index != 1 || viewer.address != viewer.results[1].address & !0xF {
+        return Err("memory next-match did not advance to the second result".to_owned());
+    }
+    viewer.prev_match();
+    if viewer.result_index != 0 || viewer.address != first_address & !0xF {
+        return Err("memory previous-match did not return to the first result".to_owned());
     }
 
     // Dump a small range and compare it with the raw reads.
