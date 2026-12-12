@@ -13,6 +13,7 @@ description = "Pure-Rust Game Boy / Game Boy Color / Game Boy Advance runner bui
 arm-core = { path = "../ports/arm-core" }
 arm-isa = { path = "../ports/arm-isa" }
 cpal = "0.18.2"
+frontend-input = { path = "../ports/frontend-input" }
 gb-audio = { path = "../ports/gb-audio" }
 gb-core = { path = "../ports/gb-core" }
 gb-machine = { path = "../ports/gb-machine" }
@@ -27,6 +28,7 @@ gba-core = { path = "../ports/gba-core" }
 gba-memory = { path = "../ports/gba-memory" }
 gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
+gilrs = "0.11.2"
 minifb = "0.29.1"
 scripting = { path = "../ports/scripting" }
 sm83 = { path = "../ports/sm83" }

@@ -16,8 +16,10 @@
 //!
 //! `--window` presents each frame in a live window (minifb) sized to the native framebuffer times
 //! `--scale`, paced to 60 fps; keyboard input feeds the emulated keys and Esc or closing the
-//! window ends the run. `--window-dry-run` exercises the same presentation path without opening a
-//! window, for headless smoke tests. `--window` also plays the emulated sound through the default
+//! window ends the run. Gamepads are opened by default (`--gamepad`; `--no-gamepad` disables
+//! them); the first connected pad is mapped through `frontend-input`'s SDL-compatible defaults.
+//! `--window-dry-run` exercises the same presentation path without opening a window, for headless
+//! smoke tests. `--window` also plays the emulated sound through the default
 //! output device (cpal); `--audio` asks for it explicitly and `--audio-dry-run` runs the same
 //! pipeline with a simulated consumer, for headless smoke tests. A missing output device is fatal
 //! (exit code 1) only for an explicit `--audio`; the `--window` default warns and continues
@@ -42,6 +44,7 @@ use std::rc::Rc;
 
 mod audio;
 mod cheat;
+mod gamepad;
 mod gba;
 mod present;
 mod rewind;
@@ -440,6 +443,7 @@ struct Args {
     window_dry_run: bool,
     audio: bool,
     audio_dry_run: bool,
+    gamepad: bool,
     rewind: bool,
     rewind_max: usize,
     rewind_to: Option<u32>,
@@ -476,6 +480,8 @@ fn parse_args() -> Result<Args, String> {
     let mut window_dry_run = false;
     let mut audio = false;
     let mut audio_dry_run = false;
+    let mut gamepad = true;
+    let mut gamepad_given = false;
     let mut rewind = false;
     let mut rewind_max = 600usize;
     let mut rewind_max_given = false;
@@ -549,6 +555,14 @@ fn parse_args() -> Result<Args, String> {
             }
             "--audio" => audio = true,
             "--audio-dry-run" => audio_dry_run = true,
+            "--gamepad" => {
+                gamepad = true;
+                gamepad_given = true;
+            }
+            "--no-gamepad" => {
+                gamepad = false;
+                gamepad_given = true;
+            }
             "--rewind" => rewind = true,
             "--rewind-max" => {
                 let value = arguments
@@ -610,6 +624,9 @@ fn parse_args() -> Result<Args, String> {
     if audio && window_dry_run {
         return Err("--audio requires a real window; use --audio-dry-run".to_owned());
     }
+    if gamepad_given && !window {
+        return Err("--gamepad and --no-gamepad require --window".to_owned());
+    }
     if rewind_max_given && !rewind && rewind_to.is_none() {
         return Err("--rewind-max requires --rewind or --rewind-to".to_owned());
     }
@@ -628,7 +645,7 @@ fn parse_args() -> Result<Args, String> {
             "usage: mgba-pure <rom> [--frames N] [--hash] [--ppm PATH] [--wav PATH] \
              [--save-state PATH] [--load-state PATH] [--cheat CODE]... [--cheat-file PATH] \
              [--model dmg|mgb|sgb|cgb|agb] [--sgb-border] \
-             [--window [--scale N] [--audio] [--rewind [--rewind-max N]]] \
+             [--window [--scale N] [--audio] [--gamepad|--no-gamepad] [--rewind [--rewind-max N]]] \
              [--window-dry-run [--scale N] [--audio-dry-run] [--rewind [--rewind-max N]]] \
              [--audio-dry-run] [--rewind-to FRAME] [--script PATH]"
                 .to_owned()
@@ -646,6 +663,7 @@ fn parse_args() -> Result<Args, String> {
         window_dry_run,
         audio,
         audio_dry_run,
+        gamepad,
         rewind,
         rewind_max,
         rewind_to,
@@ -686,6 +704,9 @@ fn report_window(presentation: &present::Presentation) {
             presentation.presented()
         );
     } else {
+        if let Some(name) = presentation.gamepad_name() {
+            println!("gamepad: {name}");
+        }
         println!("window: {} frames presented", presentation.presented());
     }
 }
@@ -872,6 +893,7 @@ fn main() -> ExitCode {
                 present: args.window.then_some(present::PresentOptions {
                     scale: args.scale,
                     dry_run: args.window_dry_run,
+                    gamepad: args.gamepad,
                 }),
                 audio: audio_request,
                 rewind: args.rewind_options(),
@@ -1042,6 +1064,7 @@ fn main() -> ExitCode {
             present::PresentOptions {
                 scale: args.scale,
                 dry_run: args.window_dry_run,
+                gamepad: args.gamepad,
             },
         ) {
             Ok(presentation) => Some(presentation),
@@ -1139,7 +1162,7 @@ fn main() -> ExitCode {
             continue;
         }
 
-        let keys = if let Some(presentation) = presentation.as_ref() {
+        let keys = if let Some(presentation) = presentation.as_mut() {
             let keys = presentation.keys() & 0xFF;
             core.borrow_mut().set_keys(u32::from(keys));
             keys

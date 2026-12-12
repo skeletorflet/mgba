@@ -9,7 +9,9 @@
 //! [`Presentation::keys`] reports the currently pressed emulator buttons, using the bit layout of
 //! `enum GBKey` / `enum GBAKey` (active high). Game Boy uses the low eight bits and reads them
 //! through [`gb_core::GbCore::set_keys`]; Game Boy Advance uses all ten through
-//! [`gba_core::GbaCore::set_keys`].
+//! [`gba_core::GbaCore::set_keys`]. A connected game controller contributes through
+//! [`crate::gamepad::Gamepad`] and the SDL-compatible defaults in `frontend-input`; keyboard
+//! bindings are unchanged.
 //!
 //! A presentation can also run without a window (`dry_run`), which exercises the same framebuffer
 //! conversion and frame counting so the presentation path can be smoke-tested on a headless
@@ -17,6 +19,8 @@
 //! path a live window uses, so `--window-dry-run --rewind` covers it headlessly.
 
 use minifb::{Key, KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
+
+use crate::gamepad::Gamepad;
 
 /// Bit for `GBKey::A` / `GBAKey::A`.
 pub const KEY_A: u16 = 1 << 0;
@@ -46,6 +50,8 @@ pub struct PresentOptions {
     pub scale: usize,
     /// Convert and count frames without creating a window (headless smoke test).
     pub dry_run: bool,
+    /// Open gamepad input when a real window is created (`--gamepad`, on by default).
+    pub gamepad: bool,
 }
 
 impl Default for PresentOptions {
@@ -53,6 +59,7 @@ impl Default for PresentOptions {
         Self {
             scale: 1,
             dry_run: false,
+            gamepad: true,
         }
     }
 }
@@ -72,6 +79,8 @@ pub struct Presentation {
     presented: u64,
     /// Dry-run Backspace polls answered so far (the scripted rewind smoke test).
     dry_run_polls: u32,
+    /// Game controller input, when a real window asked for it.
+    gamepad: Option<Gamepad>,
 }
 
 impl Presentation {
@@ -116,6 +125,12 @@ impl Presentation {
             Backend::Window(window)
         };
 
+        let gamepad = if options.gamepad && !options.dry_run {
+            Gamepad::open().ok()
+        } else {
+            None
+        };
+
         Ok(Self {
             backend,
             buffer: vec![0; width * height],
@@ -123,6 +138,7 @@ impl Presentation {
             height,
             presented: 0,
             dry_run_polls: 0,
+            gamepad,
         })
     }
 
@@ -163,13 +179,15 @@ impl Presentation {
 
     /// The emulator buttons currently held, using the `GBKey`/`GBAKey` bit layout.
     ///
-    /// Mapping: Z = A, X = B, Right Shift = Select, Enter = Start, arrow keys = D-pad,
-    /// A = L and S = R (the shoulder buttons are Game Boy Advance only).
-    pub fn keys(&self) -> u16 {
+    /// Keyboard mapping: Z = A, X = B, Right Shift = Select, Enter = Start, arrow keys = D-pad,
+    /// A = L and S = R (the shoulder buttons are Game Boy Advance only). A connected gamepad is
+    /// polled and its bits are added to the same mask.
+    pub fn keys(&mut self) -> u16 {
+        let gamepad = self.gamepad.as_mut().map_or(0, Gamepad::poll);
         let Backend::Window(window) = &self.backend else {
-            return 0;
+            return gamepad;
         };
-        let mut keys = 0u16;
+        let mut keys = gamepad;
         let mut press = |key: Key, bit: u16| {
             if window.is_key_down(key) {
                 keys |= bit;
@@ -186,6 +204,12 @@ impl Presentation {
         press(Key::A, KEY_L);
         press(Key::S, KEY_R);
         keys
+    }
+
+    /// The name of the active gamepad, if one is connected.
+    #[must_use]
+    pub fn gamepad_name(&self) -> Option<String> {
+        self.gamepad.as_ref().and_then(Gamepad::name)
     }
 
     /// Whether a rewind step was requested.

@@ -1,0 +1,20 @@
+[package]
+name = "frontend-input"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "Rust port of mGBA's SDL input defaults and event mapping, without an SDL dependency"
+
+[lib]
+name = "frontend_input"
+
+[dependencies]
+core-input = { path = "../core-input" }
+
+[dev-dependencies]
+feature-gui = { path = "../feature-gui" }
+frontend-input-oracle = { path = "tests/oracle" }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

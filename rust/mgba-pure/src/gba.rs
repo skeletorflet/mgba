@@ -442,7 +442,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
             continue;
         }
 
-        let keys = if let Some(presentation) = presentation.as_ref() {
+        let keys = if let Some(presentation) = presentation.as_mut() {
             let keys = presentation.keys();
             core.borrow_mut().set_keys(u32::from(keys));
             keys

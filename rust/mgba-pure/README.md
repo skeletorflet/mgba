@@ -23,10 +23,11 @@ mgba-pure <rom> [options]
 | `--hash` | Print an FNV hash per frame and a summary. |
 | `--ppm PATH` | Write the final frame as binary PPM (160x144, 240x160, or 256x224 with `--sgb-border`). |
 | `--wav PATH` | Write the run's audio as 16-bit stereo PCM WAV at the core's native rate. |
-| `--window` | Open a live window at native size, ~60 fps, with keyboard input. |
+| `--window` | Open a live window at native size, ~60 fps, with keyboard and gamepad input. |
 | `--scale N` | Integer window scale. |
 | `--window-dry-run` | Exercise presentation headlessly. |
 | `--audio` | Play audio through the default output device (windowed mode). |
+| `--gamepad` / `--no-gamepad` | Enable or disable the first connected gamepad (enabled by default in a window). |
 | `--audio-dry-run` | Exercise resampling/consumption headlessly. |
 | `--save-state PATH` / `--load-state PATH` | Save or load a core state. |
 | `--rewind` / `--rewind-max N` / `--rewind-to F` | Enable rewind history, bound it, or rewind to frame F (headless). Backspace rewinds in a window. |
