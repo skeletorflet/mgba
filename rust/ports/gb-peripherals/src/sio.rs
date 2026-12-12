@@ -78,6 +78,15 @@ pub trait SioDriver {
     fn write_sb(&mut self, host: &mut dyn SioHost, value: u8);
     /// `driver->writeSC(driver, value)`; the return value is ignored by `sio.c`.
     fn write_sc(&mut self, host: &mut dyn SioHost, value: u8) -> u8;
+
+    /// `driver->p->pendingSB = value` performed by a driver inside `writeSC`.
+    ///
+    /// C drivers receive `struct GBSIO*` and can write the unit's `pendingSB` directly. A Rust
+    /// driver only sees [`SioHost`], so the unit takes the latest value after `write_sc` and
+    /// stores it. `None` models a driver that leaves `pendingSB` alone.
+    fn take_pending_sb(&mut self) -> Option<u8> {
+        None
+    }
 }
 
 /// `struct GBSIO` without the embedded scheduler node and raw core pointer.
@@ -270,8 +279,14 @@ impl Sio {
         } else {
             self.deschedule_event();
         }
-        if let Some(driver) = self.driver.as_mut() {
+        let pending = if let Some(driver) = self.driver.as_mut() {
             driver.write_sc(host, sc);
+            driver.take_pending_sb()
+        } else {
+            None
+        };
+        if let Some(pending) = pending {
+            self.pending_sb = pending;
         }
     }
 }

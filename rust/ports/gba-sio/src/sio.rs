@@ -184,6 +184,23 @@ impl Sio {
         self.rcnt
     }
 
+    /// Overwrites `RCNT`.
+    ///
+    /// C drivers receive `struct GBASIO*` and write `sio->rcnt` directly (the lockstep driver
+    /// does this when it becomes ready). A Rust driver only sees its host, so the host applies
+    /// the value with this setter. No mode switch is performed, exactly like a direct field
+    /// store in C.
+    pub fn set_rcnt(&mut self, value: u16) {
+        self.rcnt = value;
+    }
+
+    /// Overwrites `SIOCNT` without running the write path.
+    ///
+    /// This is the counterpart of `sio->siocnt` stores in the C drivers.
+    pub fn set_siocnt(&mut self, value: u16) {
+        self.siocnt = value;
+    }
+
     /// `SIOCNT`.
     #[must_use]
     pub const fn siocnt(&self) -> u16 {
@@ -194,6 +211,21 @@ impl Sio {
     #[must_use]
     pub const fn driver_attached(&self) -> bool {
         self.driver.is_some()
+    }
+
+    /// The next deadline of the driver-owned event, if any. The host uses this when scheduling
+    /// its own event queue; `sio.c` itself only owns the complete event.
+    #[must_use]
+    pub fn next_driver_event(&self) -> Option<i32> {
+        self.driver.as_ref().and_then(|driver| driver.next_event())
+    }
+
+    /// Runs the driver-owned event. The host calls this when its schedule says the deadline
+    /// from [`Self::next_driver_event`] has passed.
+    pub fn run_driver_event(&mut self, cycles_late: u32) {
+        if let Some(driver) = &mut self.driver {
+            driver.run_event(cycles_late);
+        }
     }
 
     /// `GBASIODeinit`: deinitializes the driver without detaching it.

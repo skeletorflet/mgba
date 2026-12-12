@@ -76,4 +76,16 @@ pub trait SioDriver {
     fn finish_normal32(&mut self) -> Option<u32> {
         None
     }
+
+    /// The delay until the driver's own timing event, when it owns one.
+    ///
+    /// `sio.c` never inspects the driver's `mTimingEvent`; a host that lets the driver schedule
+    /// internal work (the lockstep and Dolphin drivers do) can use this hook to find the next
+    /// deadline. `None` means the driver has no event of its own.
+    fn next_event(&self) -> Option<i32> {
+        None
+    }
+
+    /// Runs the driver's own timing event (`cycles_late` cycles after its deadline).
+    fn run_event(&mut self, _cycles_late: u32) {}
 }
