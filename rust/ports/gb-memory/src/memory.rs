@@ -339,6 +339,13 @@ pub trait MemoryHost {
     fn write_io(&mut self, io: &mut [u8; GB_SIZE_IO], register: u8, value: u8);
     /// `GBUpdateIRQs`.
     fn update_irqs(&mut self);
+    /// The host's mirror of `gb->memory.ie` changed (`gb->memory.ie = value`).
+    ///
+    /// The bus owns IE, but `GBUpdateIRQs` reads it from the machine, so the machine copy must
+    /// follow the write before [`Self::update_irqs`] runs.
+    fn set_ie(&mut self, value: u8) {
+        let _ = value;
+    }
     /// `gb->cpuBlocked = value`.
     fn set_cpu_blocked(&mut self, blocked: bool);
     /// `cpu->memory.accessSource`.
@@ -864,6 +871,7 @@ impl Memory {
         match register {
             r if r == GB_REG_IE as u32 => {
                 self.ie = value;
+                host.set_ie(value);
                 host.update_irqs();
             }
             r if r == GB_REG_DMA as u32 => {

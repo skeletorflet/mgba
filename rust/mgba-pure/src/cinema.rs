@@ -78,10 +78,9 @@ impl GbCinema {
             video_frame_ended: true,
             ..CoreCallbacks::default()
         });
-        core.set_options(CoreOptions {
-            skip_bios: true,
-            ..CoreOptions::default()
-        });
+        // The C runner never sets `skipBios`; `GBReset` already skips the BIOS when no BIOS file
+        // is loaded, and a second skip would re-run it against the model it just downgraded.
+        core.set_options(CoreOptions::default());
         if !core.init() {
             return Err("core initialisation failed".to_owned());
         }

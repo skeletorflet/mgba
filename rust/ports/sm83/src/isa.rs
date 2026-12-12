@@ -128,10 +128,8 @@ pub(super) fn alu(cpu: &mut Sm83, op: u8, operand: u8) {
         }
         3 => {
             let diff = i32::from(a) - i32::from(operand) - i32::from(carry);
-            // The C expression is `(a & 0xF) - (operand & 0xF) - cpu->f.c < 0`. `f.c` is an
-            // `unsigned` bitfield, so the whole expression is converted to unsigned and the
-            // comparison is always false. Match that observable behavior.
-            let half = false;
+            // Borrow from bit 4: `(a & 0xF) - (operand & 0xF) - carry < 0`.
+            let half = (a & 0xF) as i32 - (operand & 0xF) as i32 - i32::from(carry) < 0;
             let carry_out = diff < 0;
             let result = diff as u8;
             let f = &mut cpu.state.regs.f;

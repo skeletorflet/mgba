@@ -307,6 +307,10 @@ impl MemoryHost for GbSystem {
         GbSystem::update_irqs(self);
     }
 
+    fn set_ie(&mut self, value: u8) {
+        self.ie = value;
+    }
+
     fn set_cpu_blocked(&mut self, blocked: bool) {
         self.cpu_blocked = blocked;
     }

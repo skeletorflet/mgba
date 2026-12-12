@@ -323,7 +323,7 @@ static void _SM83InstructionLDA_Bus(struct SM83Core*);
 	DEFINE_INSTRUCTION_SM83(SBC ## NAME, \
 		int diff = cpu->a - OPERAND - cpu->f.c; \
 		cpu->f.n = 1; \
-		cpu->f.h = (cpu->a & 0xF) - (OPERAND & 0xF) - cpu->f.c < 0; \
+		cpu->f.h = (int) (cpu->a & 0xF) - (int) (OPERAND & 0xF) - (int) cpu->f.c < 0; \
 		cpu->f.c = diff < 0; \
 		cpu->a = diff; \
 		cpu->f.z = !cpu->a;)
