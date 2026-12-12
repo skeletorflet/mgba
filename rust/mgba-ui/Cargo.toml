@@ -58,7 +58,9 @@ gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
 gdb-stub = { path = "../ports/gdb-stub" }
 mem-search = { path = "../ports/mem-search" }
-patch = { path = "../ports/patch" }
+ patch = { path = "../ports/patch" }
+ lzma-rs = "0.3"
+ vfs-extra = { path = "../ports/vfs-extra" }
 png = "0.18"
 rfd = "0.17"
 scripting = { path = "../ports/scripting" }

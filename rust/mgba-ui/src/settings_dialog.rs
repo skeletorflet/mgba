@@ -93,7 +93,9 @@ impl SettingsDialog {
                             Some("DMG"),
                             Some("MGB"),
                             Some("SGB"),
+                            Some("SGB2"),
                             Some("CGB"),
+                            Some("SCGB"),
                             Some("AGB"),
                         ] {
                             ui.selectable_value(
@@ -105,54 +107,52 @@ impl SettingsDialog {
                     });
                 ui.end_row();
 
-                ui.label("BIOS file");
-                ui.horizontal(|ui| {
-                    let mut text = self.draft.bios_path.clone().unwrap_or_default();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut text).hint_text("not selected"))
-                        .changed()
-                    {
-                        self.draft.bios_path = (!text.trim().is_empty()).then(|| text.clone());
-                    }
-                    if ui.button("Browse…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("BIOS", &["bin", "rom"])
-                            .add_filter("All files", &["*"])
-                            .pick_file()
-                    {
-                        self.draft.bios_path = Some(path.to_string_lossy().into_owned());
-                    }
-                    if ui.button("Clear").clicked() {
-                        self.draft.bios_path = None;
-                    }
-                });
+                ui.label("Game Boy BIOS");
+                bios_row(ui, &mut self.draft.bios_path_gb);
                 ui.end_row();
 
-                ui.label("Save directory");
-                ui.horizontal(|ui| {
-                    let mut text = self.draft.save_directory.clone().unwrap_or_default();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut text).hint_text("next to each ROM"))
-                        .changed()
-                    {
-                        self.draft.save_directory = (!text.trim().is_empty()).then(|| text.clone());
-                    }
-                    if ui.button("Browse…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.draft.save_directory = Some(path.to_string_lossy().into_owned());
-                    }
-                    if ui.button("Clear").clicked() {
-                        self.draft.save_directory = None;
-                    }
-                });
+                ui.label("GBA BIOS");
+                bios_row(ui, &mut self.draft.bios_path_gba);
                 ui.end_row();
+
+                for (label, value, hint) in [
+                    (
+                        "Save directory",
+                        &mut self.draft.save_directory,
+                        "next to each ROM",
+                    ),
+                    (
+                        "State directory",
+                        &mut self.draft.state_directory,
+                        "next to each ROM",
+                    ),
+                    (
+                        "Screenshot directory",
+                        &mut self.draft.screenshot_directory,
+                        "next to each ROM",
+                    ),
+                    (
+                        "Patch directory",
+                        &mut self.draft.patch_directory,
+                        "searched before the ROM folder",
+                    ),
+                ] {
+                    ui.label(label);
+                    directory_row(ui, value, hint);
+                    ui.end_row();
+                }
             });
         ui.separator();
         ui.checkbox(&mut self.draft.sgb_border, "Compose SGB border");
         ui.checkbox(&mut self.draft.bilinear, "Bilinear filtering");
         ui.checkbox(&mut self.draft.interframe_blend, "Interframe blending");
+        ui.checkbox(&mut self.draft.lock_aspect_ratio, "Lock aspect ratio");
         ui.checkbox(&mut self.draft.hide_menu, "Hide menu bar (Ctrl+M)");
+        ui.checkbox(&mut self.draft.show_osd, "Show OSD messages");
+        ui.checkbox(
+            &mut self.draft.show_title,
+            "Show the ROM title in the window title",
+        );
         ui.checkbox(
             &mut self.draft.pause_on_focus_loss,
             "Pause when the window loses focus or is minimized",
@@ -204,6 +204,38 @@ impl SettingsDialog {
             &mut self.draft.fast_forward_mute,
             "Mute while fast-forwarding",
         );
+        ui.checkbox(
+            &mut self.draft.mute_unfocused,
+            "Mute while the window is unfocused",
+        );
+        ui.checkbox(
+            &mut self.draft.audio_video_sync,
+            "Sync the frame clock to the audio queue",
+        );
+        ui.add(
+            egui::Slider::new(&mut self.draft.audio_buffer_ms, 8..=500)
+                .text("Queue length")
+                .suffix(" ms"),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Sample rate");
+            egui::ComboBox::from_id_salt("settings_audio_rate")
+                .selected_text(if self.draft.audio_sample_rate == 0 {
+                    "Device default".to_owned()
+                } else {
+                    format!("{} Hz", self.draft.audio_sample_rate)
+                })
+                .show_ui(ui, |ui| {
+                    for rate in [0u32, 32_000, 44_100, 48_000, 96_000] {
+                        let label = if rate == 0 {
+                            "Device default".to_owned()
+                        } else {
+                            format!("{rate} Hz")
+                        };
+                        ui.selectable_value(&mut self.draft.audio_sample_rate, rate, label);
+                    }
+                });
+        });
         ui.separator();
         ui.label("Per-channel toggles live in the Audio menu; disabled channel ids are kept here.");
         ui.monospace(format!("GBA channels: {:?}", self.draft.audio_channels_gba));
@@ -228,9 +260,71 @@ impl SettingsDialog {
         ui.separator();
         ui.monospace(format!("keyboard: {:?}", self.draft.keyboard_bindings));
         ui.monospace(format!("controller: {:?}", self.draft.controller_bindings));
+        ui.separator();
+        ui.label("Menu-action shortcuts");
+        ui.small("Open Tools > Shortcuts… to rebind them; conflicts are refused there.");
+        egui::Grid::new("settings_shortcuts")
+            .num_columns(2)
+            .spacing([16.0, 2.0])
+            .show(ui, |ui| {
+                for spec in crate::shortcuts::ACTIONS {
+                    ui.label(spec.label);
+                    ui.monospace(crate::shortcuts::text(&self.draft, spec.id));
+                    ui.end_row();
+                }
+            });
     }
 
     fn emulation(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("FPS target");
+            egui::ComboBox::from_id_salt("settings_fps")
+                .selected_text(self.draft.fps_target.label())
+                .show_ui(ui, |ui| {
+                    for target in std::iter::once(crate::settings::FpsTarget::Native).chain(
+                        crate::settings::FpsTarget::FIXED
+                            .into_iter()
+                            .map(crate::settings::FpsTarget::Fixed),
+                    ) {
+                        ui.selectable_value(&mut self.draft.fps_target, target, target.label());
+                    }
+                });
+        });
+        ui.checkbox(
+            &mut self.draft.load_last_state,
+            "Load the most recent save state when a cartridge is installed",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Autosave interval");
+            ui.add(
+                egui::DragValue::new(&mut self.draft.autosave_interval)
+                    .range(0..=3600)
+                    .suffix(" s"),
+            );
+            ui.small("0 disables automatic save states");
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("GBA idle loop");
+            ui.add(
+                egui::DragValue::new(&mut self.draft.idle_loop)
+                    .speed(1)
+                    .hexadecimal(8, false, true),
+            );
+            if ui.button("Clear").clicked() {
+                self.draft.idle_loop = 0;
+            }
+            ui.small("0 keeps the database value");
+        });
+        ui.checkbox(
+            &mut self.draft.vba_bug,
+            "Enable the VBA compatibility bug (GBA)",
+        );
+        ui.checkbox(
+            &mut self.draft.preload,
+            "Preload ROM (stored only; the ported cores expose no API)",
+        );
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("Rewind depth");
             egui::ComboBox::from_id_salt("settings_rewind")
@@ -254,7 +348,7 @@ impl SettingsDialog {
                     speed => format!("{speed}x"),
                 })
                 .show_ui(ui, |ui| {
-                    for speed in [2u32, 4, 8, 16, 0] {
+                    for speed in [2u32, 4, 8, 16, 32, 64, 0] {
                         let label = if speed == 0 {
                             "Unlimited".to_owned()
                         } else {
@@ -278,6 +372,66 @@ impl SettingsDialog {
                     }
                 });
         });
+        ui.separator();
+        ui.label("Core log");
+        ui.horizontal(|ui| {
+            ui.label("Minimum level");
+            egui::ComboBox::from_id_salt("settings_log_level")
+                .selected_text(
+                    crate::settings::LogLevelSetting::ALL
+                        .iter()
+                        .find(|(level, _)| *level == self.draft.log_level)
+                        .map_or("Info", |(_, label)| *label),
+                )
+                .show_ui(ui, |ui| {
+                    for (level, label) in crate::settings::LogLevelSetting::ALL {
+                        ui.selectable_value(&mut self.draft.log_level, level, label);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Log file");
+            file_row(ui, &mut self.draft.log_file, "memory only");
+        });
+        ui.separator();
+        ui.label("Video recording");
+        ui.horizontal(|ui| {
+            ui.label("Container");
+            egui::ComboBox::from_id_salt("settings_recording_container")
+                .selected_text(match self.draft.recording_container.as_str() {
+                    "avi" => "AVI",
+                    "mp4" => "MP4",
+                    _ => "Matroska",
+                })
+                .show_ui(ui, |ui| {
+                    for (value, label) in [
+                        ("matroska", "Matroska (.mkv)"),
+                        ("avi", "AVI"),
+                        ("mp4", "MP4"),
+                    ] {
+                        ui.selectable_value(
+                            &mut self.draft.recording_container,
+                            value.to_owned(),
+                            label,
+                        );
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Codec");
+            egui::ComboBox::from_id_salt("settings_recording_codec")
+                .selected_text(self.draft.recording_codec.to_ascii_uppercase())
+                .show_ui(ui, |ui| {
+                    for codec in ["ffv1", "huffyuv", "mjpeg"] {
+                        ui.selectable_value(
+                            &mut self.draft.recording_codec,
+                            codec.to_owned(),
+                            codec.to_ascii_uppercase(),
+                        );
+                    }
+                });
+        });
+        ui.small("Built with --features ffmpeg; the container/codec must be in the SDK.");
         ui.separator();
         ui.label("Recent ROMs");
         if self.draft.recent_roms.is_empty() {
@@ -343,6 +497,69 @@ impl SettingsDialog {
         }
         self.open = open;
         action
+    }
+}
+
+/// A directory text field with a folder picker and a clear button.
+fn directory_row(ui: &mut egui::Ui, value: &mut Option<String>, hint: &str) {
+    let mut text = value.clone().unwrap_or_default();
+    if ui
+        .add(egui::TextEdit::singleline(&mut text).hint_text(hint))
+        .changed()
+    {
+        *value = (!text.trim().is_empty()).then(|| text.clone());
+    }
+    if ui.button("Browse…").clicked()
+        && let Some(path) = rfd::FileDialog::new().pick_folder()
+    {
+        *value = Some(path.to_string_lossy().into_owned());
+    }
+    if ui.button("Clear").clicked() {
+        *value = None;
+    }
+}
+
+/// A log-file text field with a save picker and a clear button.
+fn file_row(ui: &mut egui::Ui, value: &mut Option<String>, hint: &str) {
+    let mut text = value.clone().unwrap_or_default();
+    if ui
+        .add(egui::TextEdit::singleline(&mut text).hint_text(hint))
+        .changed()
+    {
+        *value = (!text.trim().is_empty()).then(|| text.clone());
+    }
+    if ui.button("Browse…").clicked()
+        && let Some(path) = rfd::FileDialog::new()
+            .add_filter("Log file", &["log", "txt"])
+            .set_file_name("core.log")
+            .save_file()
+    {
+        *value = Some(path.to_string_lossy().into_owned());
+    }
+    if ui.button("Clear").clicked() {
+        *value = None;
+    }
+}
+
+/// A BIOS file text field with a file picker and a clear button.
+fn bios_row(ui: &mut egui::Ui, value: &mut Option<String>) {
+    let mut text = value.clone().unwrap_or_default();
+    if ui
+        .add(egui::TextEdit::singleline(&mut text).hint_text("not selected"))
+        .changed()
+    {
+        *value = (!text.trim().is_empty()).then(|| text.clone());
+    }
+    if ui.button("Browse…").clicked()
+        && let Some(path) = rfd::FileDialog::new()
+            .add_filter("BIOS", &["bin", "rom", "bios"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+    {
+        *value = Some(path.to_string_lossy().into_owned());
+    }
+    if ui.button("Clear").clicked() {
+        *value = None;
     }
 }
 

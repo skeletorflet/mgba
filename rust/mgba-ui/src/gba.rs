@@ -95,6 +95,10 @@ impl VideoSink for SoftwareSink {
     fn write_oam(&mut self, index: u32) {
         self.renderer.borrow_mut().write_oam(index);
     }
+
+    fn set_layer_offset(&mut self, id: usize, x: i32, y: i32) {
+        self.renderer.borrow_mut().set_layer_offset(id, x, y);
+    }
 }
 
 pub fn is_gba_rom(bytes: &[u8]) -> bool {

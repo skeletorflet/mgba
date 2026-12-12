@@ -51,10 +51,13 @@ mod preview;
 #[cfg(feature = "ffmpeg")]
 mod recorder;
 mod rewind;
+mod rom_file;
 mod rtc;
+mod save_game;
 mod save_view;
 mod settings;
 mod settings_dialog;
+mod shortcuts;
 mod state_history;
 mod states;
 mod video_view;
@@ -226,27 +229,44 @@ fn run_window(args: Args) -> ExitCode {
     if overridden && let Err(message) = settings.save_to(&Settings::path()) {
         eprintln!("mgba-ui: {message}");
     }
+    log_view::configure(
+        settings.log_level.bits(),
+        settings.log_file.as_deref().map(Path::new),
+    );
     let mut startup_error = None;
-    let bios = match settings.bios_path.as_deref().map(Path::new) {
-        Some(path) => match Emulator::read_bios(path) {
-            Ok(bios) => Some(bios),
-            Err(message) => {
-                startup_error = Some(message);
-                None
-            }
-        },
-        None => None,
-    };
     let initial = match args.rom.as_deref() {
         Some(path) => {
-            let result = Emulator::read_rom(path).and_then(|mut rom| {
-                if let Some(patch) = patcher::sidecar(path) {
+            let result = Emulator::read_rom_entry(path).and_then(|(mut rom, _entry)| {
+                let patch_directory = settings.patch_directory.as_deref().map(Path::new);
+                if let Some(patch) = patcher::sidecar_with_dir(path, patch_directory) {
                     match patcher::apply_file(&rom, &patch) {
                         Ok(applied) => rom = applied.rom,
                         Err(message) => startup_error = Some(message),
                     }
                 }
-                Emulator::from_rom_gui(rom, settings.model.as_deref(), bios.as_deref())
+                let gba = crate::gba::is_gba_rom(&rom);
+                let override_key = crate::overrides_dialog::rom_key(&rom);
+                let bios = match settings
+                    .bios_for(override_key.as_deref(), gba)
+                    .map(Path::new)
+                {
+                    Some(path) => match Emulator::read_bios(path) {
+                        Ok(bios) => Some(bios),
+                        Err(message) => {
+                            startup_error = Some(message);
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let mut result =
+                    Emulator::from_rom_gui(rom.clone(), settings.model.as_deref(), bios.as_deref());
+                if result.is_err() && bios.is_some() {
+                    let message = result.err().unwrap_or_default();
+                    startup_error = Some(format!("{message}; continuing without the BIOS"));
+                    result = Emulator::from_rom_gui(rom, settings.model.as_deref(), None);
+                }
+                result
             });
             match result {
                 Ok(emulator) => Some(emulator),
@@ -341,8 +361,17 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         emulator.audio_sample_rate(),
         audio::Request {
             mode: audio::Mode::DryRun,
+            buffer_ms: 64,
+            sample_rate: 48_000,
         },
     )?;
+    if audio.output_rate() != 48_000 || audio.buffer_ms() != 64 {
+        return Err(format!(
+            "the audio queue did not take 64 ms at 48 kHz (got {} ms at {} Hz)",
+            audio.buffer_ms(),
+            audio.output_rate()
+        ));
+    }
 
     let mut cheats = Cheats::new(kind);
     for code in &args.cheats {
@@ -489,6 +518,9 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         );
     }
 
+    // Archive loading: a `.zip` picks the largest ROM entry (or the largest file when no
+    // entry looks like a cartridge) and a `.lzma` stream decompresses to the same image.
+    archive_check(rom)?;
     debugger_check(rom, args)?;
     // GDB stub: bind, reject a second bind on the same port, log a client and stop.
     println!("{}", gdb::smoke()?);
@@ -522,6 +554,7 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     history_check(&core)?;
     video_view::smoke()?;
     settings_dialog::smoke()?;
+    shortcuts::smoke()?;
     overrides_dialog::smoke()?;
     log_view::smoke()?;
     save_view::smoke()?;
@@ -575,6 +608,8 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         );
         let _ = std::fs::remove_file(&path);
     }
+    // Alternate save loads without resetting; temporary mode never touches the file.
+    save_game::smoke(&mut core.borrow_mut())?;
 
     // Settings round trip through the same file the window reads on start.
     {
@@ -590,7 +625,8 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             shader: effects::Effect::LcdGrid,
             shader_intensity: 55,
             gba_renderer: settings::GbaRenderer::OpenGl,
-            bios_path: Some("C:/bios/test-bios.bin".to_owned()),
+            bios_path_gb: Some("C:/bios/gb-bios.bin".to_owned()),
+            bios_path_gba: Some("C:/bios/gba-bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],
             fast_forward_speed: 8,
@@ -606,6 +642,9 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             audio_channels_gba: vec![3],
             audio_channels_gb: vec![0],
             save_directory: None,
+            state_directory: Some("C:/states".to_owned()),
+            screenshot_directory: Some("C:/shots".to_owned()),
+            patch_directory: Some("C:/patches".to_owned()),
             autofire: 0b1010_0101,
             autofire_period: 4,
             pause_on_menu_open: true,
@@ -620,6 +659,27 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             state_history: 16,
             memory_refresh: true,
             memory_refresh_frames: 90,
+            fps_target: settings::FpsTarget::Fixed(120),
+            audio_buffer_ms: 64,
+            audio_sample_rate: 48_000,
+            audio_video_sync: true,
+            autosave_interval: 0,
+            load_last_state: false,
+            show_osd: false,
+            show_title: true,
+            idle_loop: 0x0800_1234,
+            preload: true,
+            vba_bug: true,
+            log_level: settings::LogLevelSetting::Debug,
+            log_file: Some("C:/logs/core.log".to_owned()),
+            recording_container: "avi".to_owned(),
+            recording_codec: "huffyuv".to_owned(),
+            mute_unfocused: true,
+            lock_aspect_ratio: false,
+            shortcuts: std::collections::BTreeMap::from([(
+                "pause".to_owned(),
+                "Ctrl+Shift+P".to_owned(),
+            )]),
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);
@@ -629,6 +689,36 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
         let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
         println!("settings: write/read ok ({size} bytes, {})", path.display());
         let _ = std::fs::remove_file(&path);
+    }
+
+    // FPS targets: native is the hardware rate, fixed rates scale the frame clock, and the
+    // text spelling round trips.
+    {
+        let native = settings::FpsTarget::Native.frame_duration();
+        let fast = settings::FpsTarget::Fixed(120).frame_duration();
+        if native <= fast {
+            return Err("the native FPS target is not slower than 120 Hz".to_owned());
+        }
+        for target in std::iter::once(settings::FpsTarget::Native).chain(
+            settings::FpsTarget::FIXED
+                .into_iter()
+                .map(settings::FpsTarget::Fixed),
+        ) {
+            let parsed = settings::FpsTarget::parse(&target.key());
+            if parsed != Some(target) {
+                return Err(format!("the FPS target {target:?} did not round trip"));
+            }
+        }
+        let ratio = native.as_secs_f64() / fast.as_secs_f64();
+        if (ratio - 120.0 / settings::FpsTarget::NATIVE_FPS).abs() > 0.001 {
+            return Err(format!("the FPS target ratio is wrong: {ratio}"));
+        }
+        println!(
+            "fps target: native {:.4} Hz ({:.2} ms), 120 Hz ({:.2} ms), spellings round trip",
+            settings::FpsTarget::NATIVE_FPS,
+            native.as_secs_f64() * 1000.0,
+            fast.as_secs_f64() * 1000.0
+        );
     }
 
     // Recent ROMs: the MRU keeps ten newest-first, moves a repeat to the front and persists.
@@ -801,6 +891,111 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Exercises archive loading: ZIP entry selection, error reporting and `.lzma` decompression.
+fn archive_check(rom: &Path) -> Result<(), String> {
+    use std::io::Cursor;
+    use vfs_extra::zip::ZipDir;
+    use vfs_extra::{O_CREAT, O_TRUNC, OpenFlags, VDir};
+
+    fn write_zip(path: &Path, entries: &[(&str, Vec<u8>)]) -> Result<(), String> {
+        let mut archive = ZipDir::open(path, OpenFlags::WRITE_ONLY.with(O_CREAT).with(O_TRUNC))
+            .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+        for (name, bytes) in entries {
+            let mut file = archive
+                .open_file(name, OpenFlags::WRITE_ONLY.with(O_CREAT))
+                .ok_or_else(|| format!("cannot add {name} to {}", path.display()))?;
+            file.write(bytes)
+                .map_err(|error| format!("cannot write {name}: {error}"))?;
+            file.close()
+                .map_err(|error| format!("cannot close {name}: {error}"))?;
+        }
+        archive
+            .close()
+            .map_err(|error| format!("cannot finish {}: {error}", path.display()))
+    }
+
+    let original =
+        std::fs::read(rom).map_err(|error| format!("cannot read {}: {error}", rom.display()))?;
+    let prefix = original[..original.len().min(64)].to_vec();
+    let directory = std::env::temp_dir();
+    let base = format!("mgba-ui-archive-{}", std::process::id());
+    let zip_a = directory.join(format!("{base}-a.zip"));
+    let zip_b = directory.join(format!("{base}-b.zip"));
+    let zip_c = directory.join(format!("{base}-c.zip"));
+    let bad = directory.join(format!("{base}-bad.zip"));
+    let lzma = directory.join(format!("{base}.lzma"));
+
+    let result = (|| {
+        // A ROM-extension entry wins over a much larger unrelated file.
+        write_zip(
+            &zip_a,
+            &[
+                ("notes.txt", vec![b'n'; 8192]),
+                ("nested/tiny.gba", prefix.clone()),
+            ],
+        )?;
+        let (loaded, entry) = Emulator::read_rom_entry(&zip_a)?;
+        if loaded != prefix || entry.as_deref() != Some("nested/tiny.gba") {
+            return Err(format!(
+                "the archive loader picked {:?} ({} bytes) instead of nested/tiny.gba",
+                entry,
+                loaded.len()
+            ));
+        }
+
+        // With several cartridges, the largest one wins.
+        write_zip(
+            &zip_b,
+            &[("small.gb", prefix.clone()), ("full.gba", original.clone())],
+        )?;
+        let (loaded, entry) = Emulator::read_rom_entry(&zip_b)?;
+        if loaded != original || entry.as_deref() != Some("full.gba") {
+            return Err(format!(
+                "the archive loader picked {:?} ({} bytes) instead of the full cartridge",
+                entry,
+                loaded.len()
+            ));
+        }
+
+        // Without a cartridge-looking entry, the largest file wins.
+        write_zip(
+            &zip_c,
+            &[("a.txt", vec![b'a'; 16]), ("b.bin", vec![b'b'; 4096])],
+        )?;
+        let loaded = Emulator::read_rom(&zip_c)?;
+        if loaded != vec![b'b'; 4096] {
+            return Err("the archive loader did not pick the largest plain entry".to_owned());
+        }
+
+        // A corrupt archive produces a user-visible error.
+        std::fs::write(&bad, b"this is not a zip file")
+            .map_err(|error| format!("cannot write {}: {error}", bad.display()))?;
+        if Emulator::read_rom(&bad).is_ok() {
+            return Err("a corrupt archive was accepted".to_owned());
+        }
+
+        // A `.lzma` stream decompresses to the same image.
+        let mut compressed = Vec::new();
+        lzma_rs::lzma_compress(&mut Cursor::new(original.clone()), &mut compressed)
+            .map_err(|error| format!("cannot compress the archive check: {error}"))?;
+        std::fs::write(&lzma, &compressed)
+            .map_err(|error| format!("cannot write {}: {error}", lzma.display()))?;
+        let loaded = Emulator::read_rom(&lzma)?;
+        if loaded != original {
+            return Err("the .lzma image did not decompress to the original ROM".to_owned());
+        }
+        println!(
+            "archives: zip entry selection (ROM extension, largest cartridge, largest file), \
+             corrupt error and .lzma decompression ok"
+        );
+        Ok(())
+    })();
+    for path in [&zip_a, &zip_b, &zip_c, &bad, &lzma] {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 /// Opens a fresh machine for the standalone smoke checks, honouring `--model`/`--sgb-border`.

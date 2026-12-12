@@ -154,6 +154,10 @@ impl GlVideo {
         self.renderer.write_oam(index);
     }
 
+    pub(crate) fn set_layer_offset(&mut self, id: usize, x: i32, y: i32) {
+        self.renderer.set_layer_offset(id, x, y);
+    }
+
     /// The finished frame as `0x00BBGGRR` words, read back from the GL output framebuffer.
     ///
     /// The readback is synchronous (`glFinish` + `glReadPixels`) and cached until the next
@@ -234,5 +238,9 @@ impl VideoSink for Sink {
 
     fn write_oam(&mut self, index: u32) {
         self.state.borrow_mut().write_oam(index);
+    }
+
+    fn set_layer_offset(&mut self, id: usize, x: i32, y: i32) {
+        self.state.borrow_mut().set_layer_offset(id, x, y);
     }
 }

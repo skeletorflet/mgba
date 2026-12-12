@@ -17,7 +17,8 @@
 //! shader=scanlines
 //! shaderIntensity=70
 //! gbaRenderer=opengl
-//! bios=C:\bios\gba_bios.bin
+//! biosGb=C:\bios\gb_bios.bin
+//! biosGba=C:\bios\gba_bios.bin
 //! keyboard=0:23,1:24,2:2,3:3,4:7,5:6,6:5,7:4,8:18,9:0
 //! controller=0:0,1:1,2:6,3:4,4:14,5:13,6:11,7:12,8:9,9:10
 //! bilinear=0
@@ -41,7 +42,31 @@
 //! stateHistory=8
 //! memoryRefresh=0
 //! memoryRefreshFrames=60
+//! fpsTarget=native
+//! audioBufferMs=100
+//! audioSampleRate=0
+//! audioVideoSync=0
+//! autosaveInterval=0
+//! loadLastState=0
+//! showOsd=1
+//! showTitle=1
+//! idleLoop=0x08000000
+//! preload=0
+//! vbaBug=0
+//! logLevel=info
+//! logFile=C:\logs\core.log
+//! recordingContainer=matroska
+//! recordingCodec=ffv1
+//! muteUnfocused=0
+//! lockAspectRatio=1
+//! stateDirectory=C:\states
+//! screenshotDirectory=C:\shots
+//! patchDirectory=C:\patches
+//! shortcut.pause=Ctrl+P
 //! ```
+//!
+//! `bios=` is the legacy single-BIOS key and is read as both platform values; the writer only
+//! emits `biosGb`/`biosGba`. A `shortcut.<action>` value is a chord (`Ctrl+Shift+P`) or `none`.
 //!
 //! The binding lines are `slot:key` pairs for the game input map, stored in the order the
 //! remap window writes them; an empty list means the SDL 2 defaults.
@@ -97,6 +122,158 @@ impl GbaRenderer {
     }
 }
 
+/// The frontend pacing target (`Emulation > FPS target`).
+///
+/// The cores report their clock frequency but no frame rate, so the native value is the
+/// well-known hardware rate (59.7275 Hz for both the Game Boy Advance and the Game Boy).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FpsTarget {
+    /// Throttle to the core's native rate.
+    #[default]
+    Native,
+    /// Throttle to a fixed rate.
+    Fixed(u32),
+}
+
+impl FpsTarget {
+    /// The rates the menu offers.
+    pub const FIXED: [u32; 7] = [15, 30, 45, 60, 90, 120, 240];
+
+    /// The native frame rate both cores run at.
+    pub const NATIVE_FPS: f64 = 59.7275;
+
+    /// Parses the INI spelling (`native` or a rate in Hz).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        if value == "native" || value.is_empty() {
+            return Some(Self::Native);
+        }
+        value
+            .strip_suffix("hz")
+            .unwrap_or(&value)
+            .trim()
+            .parse()
+            .ok()
+            .filter(|rate| (1..=1000).contains(rate))
+            .map(Self::Fixed)
+    }
+
+    /// The INI spelling.
+    #[must_use]
+    pub fn key(self) -> String {
+        match self {
+            Self::Native => "native".to_owned(),
+            Self::Fixed(rate) => rate.to_string(),
+        }
+    }
+
+    /// The menu label.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Native => format!("Native ({:.4} Hz)", Self::NATIVE_FPS),
+            Self::Fixed(rate) => format!("{rate} Hz"),
+        }
+    }
+
+    /// The target rate in Hz.
+    #[must_use]
+    pub fn rate(self) -> f64 {
+        match self {
+            Self::Native => Self::NATIVE_FPS,
+            Self::Fixed(rate) => f64::from(rate),
+        }
+    }
+
+    /// The wall-clock time one emulated frame should take.
+    #[must_use]
+    pub fn frame_duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(1.0 / self.rate())
+    }
+}
+
+/// The minimum level the core log sink keeps (`Tools > Settings > Emulation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevelSetting {
+    /// Drop every message.
+    Off,
+    /// Fatal and error messages.
+    Error,
+    /// Errors and warnings.
+    Warn,
+    /// Errors, warnings and information.
+    #[default]
+    Info,
+    /// Everything except stub notices.
+    Debug,
+    /// Every `core-log` level, including stub notices.
+    All,
+}
+
+impl LogLevelSetting {
+    /// The menu order and labels.
+    pub const ALL: [(Self, &'static str); 6] = [
+        (Self::Off, "Off"),
+        (Self::Error, "Error"),
+        (Self::Warn, "Warning"),
+        (Self::Info, "Info"),
+        (Self::Debug, "Debug"),
+        (Self::All, "All (with stubs)"),
+    ];
+
+    /// Parses the INI spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "error" => Some(Self::Error),
+            "warn" | "warning" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            "all" | "trace" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// The INI spelling.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::All => "all",
+        }
+    }
+
+    /// The `core-log` level bits the sink keeps.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        use core_log::LogLevel;
+        match self {
+            Self::Off => 0,
+            Self::Error => LogLevel::FATAL.bits() | LogLevel::ERROR.bits(),
+            Self::Warn => {
+                LogLevel::FATAL.bits()
+                    | LogLevel::ERROR.bits()
+                    | LogLevel::WARN.bits()
+                    | LogLevel::GAME_ERROR.bits()
+            }
+            Self::Info => {
+                LogLevel::FATAL.bits()
+                    | LogLevel::ERROR.bits()
+                    | LogLevel::WARN.bits()
+                    | LogLevel::GAME_ERROR.bits()
+                    | LogLevel::INFO.bits()
+            }
+            Self::Debug => LogLevel::ALL.bits() & !LogLevel::STUB.bits(),
+            Self::All => LogLevel::ALL.bits(),
+        }
+    }
+}
 /// The per-cartridge overrides edited in `Tools > Overrides…`.
 ///
 /// Keys are the override database keys mGBA uses: `gba:AGFE` for a Game Boy Advance game code
@@ -158,8 +335,10 @@ pub struct Settings {
     pub shader_intensity: u8,
     /// Game Boy Advance video renderer (`Video > Renderer`).
     pub gba_renderer: GbaRenderer,
-    /// Boot ROM image for the current platform, persisted between runs.
-    pub bios_path: Option<String>,
+    /// Game Boy / Game Boy Color boot ROM image, persisted between runs.
+    pub bios_path_gb: Option<String>,
+    /// Game Boy Advance boot ROM image, persisted between runs.
+    pub bios_path_gba: Option<String>,
     /// Game-action keyboard bindings (`slot:key` pairs); empty keeps the SDL defaults.
     pub keyboard_bindings: Vec<Binding>,
     /// Game-action controller bindings (`slot:button` pairs); empty keeps the SDL defaults.
@@ -190,6 +369,12 @@ pub struct Settings {
     pub audio_channels_gb: Vec<u32>,
     /// Directory `.sav` files are written to; `None` keeps them next to the ROM.
     pub save_directory: Option<String>,
+    /// Directory save states are written to; `None` keeps them next to the ROM.
+    pub state_directory: Option<String>,
+    /// Directory screenshots are written to; `None` keeps them next to the ROM.
+    pub screenshot_directory: Option<String>,
+    /// Directory searched for patches before the cartridge's own folder.
+    pub patch_directory: Option<String>,
     /// Autofire mask: bit `n` pulses key slot `n` (`Tools > Autofire`).
     pub autofire: u32,
     /// Autofire half-period in frames, the Qt `autofireThreshold`.
@@ -218,6 +403,42 @@ pub struct Settings {
     pub memory_refresh: bool,
     /// Frames between automatic memory searches.
     pub memory_refresh_frames: u32,
+    /// Pacing target for the UI's frame clock.
+    pub fps_target: FpsTarget,
+    /// Audio queue length in milliseconds.
+    pub audio_buffer_ms: u32,
+    /// Requested audio output rate in Hz; `0` keeps the device default.
+    pub audio_sample_rate: u32,
+    /// Whether the frame clock is nudged by how much audio is queued.
+    pub audio_video_sync: bool,
+    /// Seconds between automatic save states (`0` disables autosave).
+    pub autosave_interval: u32,
+    /// Whether the last quick-save slot is restored when a cartridge is installed.
+    pub load_last_state: bool,
+    /// Whether transient messages are drawn over the framebuffer.
+    pub show_osd: bool,
+    /// Whether the window title carries the cartridge title.
+    pub show_title: bool,
+    /// Global Game Boy Advance idle-loop address (`0` keeps the database value).
+    pub idle_loop: u32,
+    /// ROM preloading; the ported cores expose no API, so this is only persisted.
+    pub preload: bool,
+    /// Global VBA-compatibility bug toggle, layered under the per-cartridge override.
+    pub vba_bug: bool,
+    /// Minimum level kept by the core log sink.
+    pub log_level: LogLevelSetting,
+    /// File the core log is appended to; `None` keeps it in memory only.
+    pub log_file: Option<String>,
+    /// Container the video recorder writes (`matroska`, `avi`, `mp4`).
+    pub recording_container: String,
+    /// Video codec the recorder asks FFmpeg for (`ffv1`, `huffyuv`, …).
+    pub recording_codec: String,
+    /// Whether audio is muted while the window is unfocused.
+    pub mute_unfocused: bool,
+    /// Whether the framebuffer keeps its aspect ratio instead of filling the panel.
+    pub lock_aspect_ratio: bool,
+    /// Menu-action shortcuts, keyed by [`crate::shortcuts`] action id.
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 /// How many cartridges the recent list keeps (`ConfigController::MRU_LIST_SIZE`).
@@ -240,7 +461,8 @@ impl Default for Settings {
             shader: Effect::None,
             shader_intensity: 70,
             gba_renderer: GbaRenderer::Software,
-            bios_path: None,
+            bios_path_gb: None,
+            bios_path_gba: None,
             keyboard_bindings: Vec::new(),
             controller_bindings: Vec::new(),
             fast_forward_speed: 0,
@@ -256,6 +478,9 @@ impl Default for Settings {
             audio_channels_gba: Vec::new(),
             audio_channels_gb: Vec::new(),
             save_directory: None,
+            state_directory: None,
+            screenshot_directory: None,
+            patch_directory: None,
             autofire: 0,
             autofire_period: 1,
             pause_on_menu_open: false,
@@ -270,6 +495,24 @@ impl Default for Settings {
             state_history: crate::state_history::DEFAULT_DEPTH,
             memory_refresh: false,
             memory_refresh_frames: 60,
+            fps_target: FpsTarget::Native,
+            audio_buffer_ms: 100,
+            audio_sample_rate: 0,
+            audio_video_sync: false,
+            autosave_interval: 0,
+            load_last_state: false,
+            show_osd: true,
+            show_title: true,
+            idle_loop: 0,
+            preload: false,
+            vba_bug: false,
+            log_level: LogLevelSetting::Info,
+            log_file: None,
+            recording_container: "matroska".to_owned(),
+            recording_codec: "ffv1".to_owned(),
+            mute_unfocused: false,
+            lock_aspect_ratio: true,
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -358,8 +601,19 @@ impl Settings {
                     }
                 }
                 "bios" => {
+                    // Legacy single BIOS key: a platform-specific key written later wins.
                     let value = value.trim();
-                    settings.bios_path = (!value.is_empty()).then(|| value.to_owned());
+                    let value = (!value.is_empty()).then(|| value.to_owned());
+                    settings.bios_path_gb = value.clone();
+                    settings.bios_path_gba = value;
+                }
+                "biosGb" => {
+                    let value = value.trim();
+                    settings.bios_path_gb = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "biosGba" => {
+                    let value = value.trim();
+                    settings.bios_path_gba = (!value.is_empty()).then(|| value.to_owned());
                 }
                 "keyboard" => settings.keyboard_bindings = parse_bindings(value),
                 "controller" => settings.controller_bindings = parse_bindings(value),
@@ -388,6 +642,18 @@ impl Settings {
                 "saveDirectory" => {
                     let value = value.trim();
                     settings.save_directory = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "stateDirectory" => {
+                    let value = value.trim();
+                    settings.state_directory = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "screenshotDirectory" => {
+                    let value = value.trim();
+                    settings.screenshot_directory = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "patchDirectory" => {
+                    let value = value.trim();
+                    settings.patch_directory = (!value.is_empty()).then(|| value.to_owned());
                 }
                 "autofire" => {
                     if let Ok(mask) = value.parse::<u32>() {
@@ -430,6 +696,76 @@ impl Settings {
                 "memoryRefreshFrames" => {
                     if let Ok(frames) = value.parse::<u32>() {
                         settings.memory_refresh_frames = frames.clamp(1, 600);
+                    }
+                }
+                "fpsTarget" => {
+                    if let Some(target) = FpsTarget::parse(value) {
+                        settings.fps_target = target;
+                    }
+                }
+                "audioBufferMs" => {
+                    if let Ok(buffer) = value.parse::<u32>() {
+                        settings.audio_buffer_ms = buffer.clamp(8, 500);
+                    }
+                }
+                "audioSampleRate" => {
+                    if let Ok(rate) = value.parse::<u32>() {
+                        settings.audio_sample_rate = if rate == 0 {
+                            0
+                        } else {
+                            rate.clamp(8_000, 192_000)
+                        };
+                    }
+                }
+                "audioVideoSync" => settings.audio_video_sync = truthy(value),
+                "autosaveInterval" => {
+                    if let Ok(seconds) = value.parse::<u32>() {
+                        settings.autosave_interval = seconds.min(3_600);
+                    }
+                }
+                "loadLastState" => settings.load_last_state = truthy(value),
+                "showOsd" => settings.show_osd = truthy(value),
+                "showTitle" => settings.show_title = truthy(value),
+                "idleLoop" => {
+                    if let Some(address) = parse_unsigned(value) {
+                        settings.idle_loop = address as u32;
+                    }
+                }
+                "preload" => settings.preload = truthy(value),
+                "vbaBug" => settings.vba_bug = truthy(value),
+                "logLevel" => {
+                    if let Some(level) = LogLevelSetting::parse(value) {
+                        settings.log_level = level;
+                    }
+                }
+                "logFile" => {
+                    let value = value.trim();
+                    settings.log_file = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "recordingContainer" => {
+                    let value = value.trim().to_ascii_lowercase();
+                    if matches!(value.as_str(), "matroska" | "mkv" | "avi" | "mp4") {
+                        settings.recording_container = if value == "mkv" {
+                            "matroska".to_owned()
+                        } else {
+                            value
+                        };
+                    }
+                }
+                "recordingCodec" => {
+                    let value = value.trim().to_ascii_lowercase();
+                    if !value.is_empty() {
+                        settings.recording_codec = value;
+                    }
+                }
+                "muteUnfocused" => settings.mute_unfocused = truthy(value),
+                "lockAspectRatio" => settings.lock_aspect_ratio = truthy(value),
+                key if key.starts_with("shortcut.") => {
+                    let id = key["shortcut.".len()..].trim();
+                    if !id.is_empty() {
+                        settings
+                            .shortcuts
+                            .insert(id.to_owned(), value.trim().to_owned());
                     }
                 }
                 key if key.starts_with("override.") => {
@@ -510,11 +846,23 @@ impl Settings {
                 text.push_str(&format!("{key}={}\n", format_ids(ids)));
             }
         }
-        if let Some(bios) = self.bios_path.as_deref() {
-            text.push_str(&format!("bios={bios}\n"));
+        if let Some(bios) = self.bios_path_gb.as_deref() {
+            text.push_str(&format!("biosGb={bios}\n"));
+        }
+        if let Some(bios) = self.bios_path_gba.as_deref() {
+            text.push_str(&format!("biosGba={bios}\n"));
         }
         if let Some(directory) = self.save_directory.as_deref() {
             text.push_str(&format!("saveDirectory={directory}\n"));
+        }
+        if let Some(directory) = self.state_directory.as_deref() {
+            text.push_str(&format!("stateDirectory={directory}\n"));
+        }
+        if let Some(directory) = self.screenshot_directory.as_deref() {
+            text.push_str(&format!("screenshotDirectory={directory}\n"));
+        }
+        if let Some(directory) = self.patch_directory.as_deref() {
+            text.push_str(&format!("patchDirectory={directory}\n"));
         }
         text.push_str(&format!("autofire={}\n", self.autofire));
         text.push_str(&format!("autofirePeriod={}\n", self.autofire_period));
@@ -546,6 +894,45 @@ impl Settings {
             "memoryRefreshFrames={}\n",
             self.memory_refresh_frames
         ));
+        text.push_str(&format!("fpsTarget={}\n", self.fps_target.key()));
+        text.push_str(&format!("audioBufferMs={}\n", self.audio_buffer_ms));
+        text.push_str(&format!("audioSampleRate={}\n", self.audio_sample_rate));
+        text.push_str(&format!(
+            "audioVideoSync={}\n",
+            u8::from(self.audio_video_sync)
+        ));
+        text.push_str(&format!("autosaveInterval={}\n", self.autosave_interval));
+        text.push_str(&format!(
+            "loadLastState={}\n",
+            u8::from(self.load_last_state)
+        ));
+        text.push_str(&format!("showOsd={}\n", u8::from(self.show_osd)));
+        text.push_str(&format!("showTitle={}\n", u8::from(self.show_title)));
+        if self.idle_loop != 0 {
+            text.push_str(&format!("idleLoop={:#010X}\n", self.idle_loop));
+        }
+        text.push_str(&format!("preload={}\n", u8::from(self.preload)));
+        text.push_str(&format!("vbaBug={}\n", u8::from(self.vba_bug)));
+        text.push_str(&format!("logLevel={}\n", self.log_level.key()));
+        if let Some(file) = self.log_file.as_deref() {
+            text.push_str(&format!("logFile={file}\n"));
+        }
+        text.push_str(&format!(
+            "recordingContainer={}\n",
+            self.recording_container
+        ));
+        text.push_str(&format!("recordingCodec={}\n", self.recording_codec));
+        text.push_str(&format!(
+            "muteUnfocused={}\n",
+            u8::from(self.mute_unfocused)
+        ));
+        text.push_str(&format!(
+            "lockAspectRatio={}\n",
+            u8::from(self.lock_aspect_ratio)
+        ));
+        for (id, chord) in &self.shortcuts {
+            text.push_str(&format!("shortcut.{id}={chord}\n"));
+        }
         for (cartridge, entry) in &self.overrides {
             if let Some(save_type) = entry.save_type.as_deref() {
                 text.push_str(&format!("override.{cartridge}.savetype={save_type}\n"));
@@ -600,13 +987,17 @@ impl Settings {
         self.overrides.remove(cartridge);
     }
 
-    /// The per-cartridge BIOS path, falling back to the global one.
+    /// The per-cartridge BIOS path, falling back to the platform's global one.
     #[must_use]
-    pub fn bios_for(&self, cartridge: Option<&str>) -> Option<&str> {
+    pub fn bios_for(&self, cartridge: Option<&str>, gba: bool) -> Option<&str> {
         cartridge
             .and_then(|cartridge| self.overrides.get(cartridge))
             .and_then(|entry| entry.bios.as_deref())
-            .or(self.bios_path.as_deref())
+            .or(if gba {
+                self.bios_path_gba.as_deref()
+            } else {
+                self.bios_path_gb.as_deref()
+            })
     }
 
     /// Records `path` as the newest cartridge in [`Settings::recent_roms`].
@@ -671,7 +1062,7 @@ fn truthy(value: &str) -> bool {
 fn normalise_model(value: &str) -> Option<String> {
     let value = value.trim().to_ascii_uppercase();
     match value.as_str() {
-        "DMG" | "MGB" | "SGB" | "CGB" | "AGB" => Some(value),
+        "DMG" | "MGB" | "SGB" | "SGB2" | "CGB" | "SCGB" | "AGB" => Some(value),
         _ => None,
     }
 }
@@ -777,7 +1168,8 @@ mod tests {
             shader: Effect::LcdGrid,
             shader_intensity: 55,
             gba_renderer: GbaRenderer::OpenGl,
-            bios_path: Some("C:/bios/gb_bios.bin".to_owned()),
+            bios_path_gb: Some("C:/bios/gb_bios.bin".to_owned()),
+            bios_path_gba: Some("C:/bios/gba_bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],
             fast_forward_speed: 8,
@@ -793,6 +1185,9 @@ mod tests {
             audio_channels_gba: vec![3],
             audio_channels_gb: vec![0],
             save_directory: Some("C:/saves".to_owned()),
+            state_directory: Some("C:/states".to_owned()),
+            screenshot_directory: Some("C:/shots".to_owned()),
+            patch_directory: Some("C:/patches".to_owned()),
             autofire: 0b1010_0101,
             autofire_period: 4,
             pause_on_menu_open: true,
@@ -818,6 +1213,24 @@ mod tests {
             state_history: 16,
             memory_refresh: true,
             memory_refresh_frames: 90,
+            fps_target: FpsTarget::Fixed(90),
+            audio_buffer_ms: 64,
+            audio_sample_rate: 48_000,
+            audio_video_sync: true,
+            autosave_interval: 30,
+            load_last_state: true,
+            show_osd: false,
+            show_title: true,
+            idle_loop: 0x0800_1234,
+            preload: true,
+            vba_bug: true,
+            log_level: LogLevelSetting::Debug,
+            log_file: Some("C:/logs/core.log".to_owned()),
+            recording_container: "avi".to_owned(),
+            recording_codec: "huffyuv".to_owned(),
+            mute_unfocused: true,
+            lock_aspect_ratio: false,
+            shortcuts: BTreeMap::from([("pause".to_owned(), "Ctrl+Shift+P".to_owned())]),
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
     }

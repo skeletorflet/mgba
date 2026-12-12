@@ -6,6 +6,10 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use core_log::{LogLevel, Logger};
@@ -13,6 +17,41 @@ use eframe::egui;
 
 /// How many messages the tail keeps.
 const CAPACITY: usize = 2000;
+
+/// Bit mask of levels the sink keeps; the default is every level.
+static LEVEL: AtomicU8 = AtomicU8::new(LogLevel::ALL.bits());
+/// File every kept message is appended to, when configured.
+static FILE: Mutex<Option<File>> = Mutex::new(None);
+
+/// Applies the persisted log level and log file.
+///
+/// Called at startup and whenever Settings is applied. An unreadable file is reported on stderr
+/// and leaves the in-memory tail working.
+pub fn configure(level: u8, file: Option<&Path>) {
+    LEVEL.store(level, Ordering::Relaxed);
+    let mut slot = FILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = None;
+    let Some(path) = file else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("mgba-ui: cannot create {}: {error}", parent.display());
+        return;
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(file) => *slot = Some(file),
+        Err(error) => eprintln!("mgba-ui: cannot open {}: {error}", path.display()),
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Entry {
@@ -30,6 +69,10 @@ struct Sink(Arc<Store>);
 
 impl Logger for Sink {
     fn log(&mut self, category: i32, level: LogLevel, message: fmt::Arguments<'_>) {
+        if level.bits() & LEVEL.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let message = message.to_string();
         if let Ok(mut entries) = self.0.entries.lock() {
             if entries.len() >= CAPACITY {
                 entries.pop_front();
@@ -37,9 +80,36 @@ impl Logger for Sink {
             entries.push_back(Entry {
                 level,
                 category,
-                message: message.to_string(),
+                message: message.clone(),
             });
         }
+        let mut file = FILE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = file.as_mut() {
+            let category =
+                core_log::category_name(category).unwrap_or_else(|| format!("#{category}"));
+            let _ = writeln!(file, "[{}] {category}: {message}", level_label(level));
+        }
+    }
+}
+
+/// A short label for the level bits (`fatal`, `error`, …).
+fn level_label(level: LogLevel) -> &'static str {
+    if level.contains(LogLevel::FATAL) {
+        "fatal"
+    } else if level.contains(LogLevel::ERROR) {
+        "error"
+    } else if level.contains(LogLevel::WARN) {
+        "warn"
+    } else if level.contains(LogLevel::INFO) {
+        "info"
+    } else if level.contains(LogLevel::DEBUG) {
+        "debug"
+    } else if level.contains(LogLevel::GAME_ERROR) {
+        "game-error"
+    } else {
+        "stub"
     }
 }
 

@@ -43,6 +43,31 @@ pub fn sidecar(rom: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The sidecar patch, searching the configured patch directory first.
+///
+/// The patch folder holds `<rom file name>.ips`/`.ups` and `<rom stem>.ips`/`.ups`, which is how
+/// mGBA's `GBAPatchFind` names patch-directory entries.
+#[must_use]
+pub fn sidecar_with_dir(rom: &Path, directory: Option<&Path>) -> Option<PathBuf> {
+    if let Some(directory) = directory {
+        let mut candidates = Vec::with_capacity(4);
+        if let Some(name) = rom.file_name() {
+            let name = name.to_string_lossy();
+            candidates.push(directory.join(format!("{name}.ips")));
+            candidates.push(directory.join(format!("{name}.ups")));
+        }
+        if let Some(stem) = rom.file_stem() {
+            let stem = stem.to_string_lossy();
+            candidates.push(directory.join(format!("{stem}.ips")));
+            candidates.push(directory.join(format!("{stem}.ups")));
+        }
+        if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+            return Some(found);
+        }
+    }
+    sidecar(rom)
+}
+
 /// Reads and applies a patch file to `rom`.
 pub fn apply_file(rom: &[u8], path: &Path) -> Result<AppliedPatch, String> {
     let bytes = std::fs::read(path)

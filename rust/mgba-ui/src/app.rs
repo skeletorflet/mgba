@@ -30,15 +30,15 @@ use crate::preview::Preview;
 #[cfg(feature = "ffmpeg")]
 use crate::recorder::Recorder;
 use crate::rewind::Rewind;
+use crate::save_game::{Loaded as SaveLoaded, Persisted, SaveGame};
 use crate::save_view::SaveTools;
-use crate::settings::{GbaRenderer, Settings};
+use crate::settings::{FpsTarget, GbaRenderer, Settings};
 use crate::settings_dialog::{Action as SettingsAction, SettingsDialog};
+use crate::shortcuts;
 use crate::state_history::StateHistory;
 use crate::states;
 use crate::video_view::{AssetViewer, PaletteViewer};
 
-/// One 60 Hz emulated frame.
-const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
 /// Never run more than this many frames in one UI update (avoids a spiral after a stall).
 const MAX_CATCH_UP: u32 = 4;
 /// Wall-clock budget for an unthrottled fast-forward burst in one UI update.
@@ -172,7 +172,6 @@ fn set_disabled(ids: &mut Vec<u32>, id: usize, enabled: bool) {
     }
 }
 
-/// Applies the persisted layer/channel switches to a freshly loaded machine.
 /// The `.sav` path for `rom`, honouring the configured save directory.
 fn save_path_for(settings: &Settings, rom: &Path) -> PathBuf {
     if let Some(directory) = settings.save_directory.as_deref().map(Path::new) {
@@ -183,6 +182,36 @@ fn save_path_for(settings: &Settings, rom: &Path) -> PathBuf {
     rom.with_extension("sav")
 }
 
+/// The base path save-state slots are derived from, honouring the configured directory.
+fn state_base_for(settings: &Settings, rom: &Path) -> PathBuf {
+    match settings.state_directory.as_deref().map(Path::new) {
+        Some(directory) if !directory.as_os_str().is_empty() => {
+            directory.join(rom.file_name().unwrap_or_default())
+        }
+        _ => rom.to_path_buf(),
+    }
+}
+
+/// Creates a file's parent directory, ignoring an empty path or a race.
+fn ensure_parent(path: &Path) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+}
+
+/// The patch directory as a path, when one is configured.
+fn patch_dir(settings: &Settings) -> Option<PathBuf> {
+    settings
+        .patch_directory
+        .as_deref()
+        .map(Path::new)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// Applies the persisted layer/channel switches to a freshly loaded machine.
 fn apply_core_toggles(settings: &Settings, emulator: &mut Emulator) {
     let (layers, channels) = match emulator.kind() {
         PlatformKind::Gb => (&settings.video_layers_gb, &settings.audio_channels_gb),
@@ -334,9 +363,14 @@ pub struct App {
     settings_path: PathBuf,
     settings_dirty: bool,
     audio: Option<AudioOutput>,
-    save_path: Option<PathBuf>,
-    last_save: Option<Vec<u8>>,
+    save_game: SaveGame,
     last_save_check: Instant,
+    /// Last automatic save-state check.
+    last_autosave: Instant,
+    /// Last title pushed to the window manager.
+    window_title: String,
+    /// Whether the window is focused, cached for the unfocused-mute rule.
+    focused: bool,
     texture: Option<egui::TextureHandle>,
     /// Reused staging buffer for the shader pass, in the cores' `0x00BBGGRR` layout.
     frame_buffer: Vec<u32>,
@@ -416,6 +450,7 @@ pub struct App {
     map_viewer: AssetViewer,
     memory_viewer: MemoryViewer,
     settings_dialog: SettingsDialog,
+    shortcuts_editor: shortcuts::Editor,
     overrides_dialog: OverridesDialog,
     log_viewer: LogViewer,
     save_tools: SaveTools,
@@ -490,9 +525,11 @@ impl App {
             settings_path,
             settings_dirty: false,
             audio: None,
-            save_path: None,
-            last_save: None,
+            save_game: SaveGame::default(),
             last_save_check: Instant::now(),
+            last_autosave: Instant::now(),
+            window_title: String::new(),
+            focused: true,
             texture: None,
             frame_buffer: Vec::new(),
             shader_processor: effects::Processor::new(),
@@ -562,6 +599,7 @@ impl App {
             map_viewer: AssetViewer::map(),
             memory_viewer: MemoryViewer::default(),
             settings_dialog: SettingsDialog::new(),
+            shortcuts_editor: shortcuts::Editor::default(),
             overrides_dialog: OverridesDialog::default(),
             log_viewer: LogViewer::default(),
             save_tools: SaveTools::default(),
@@ -574,6 +612,10 @@ impl App {
             recorder: None,
         };
         crate::log_view::install();
+        crate::log_view::configure(
+            app.settings.log_level.bits(),
+            app.settings.log_file.as_deref().map(Path::new),
+        );
         if let Some(emulator) = initial {
             app.install(emulator, rom_path);
         }
@@ -596,8 +638,7 @@ impl App {
         self.stop_recording();
         self.stop_gif();
         self.persist_save();
-        self.save_path = None;
-        self.last_save = None;
+        self.save_game = SaveGame::default();
         apply_core_toggles(&self.settings, &mut emulator);
         if let Some(path) = rom_path.as_deref() {
             self.record_recent(path);
@@ -653,6 +694,15 @@ impl App {
         self.frameskip_counter = 0;
         self.start_audio();
         self.load_save_file();
+        self.last_autosave = Instant::now();
+        if self.settings.load_last_state
+            && let Some(base) = self.state_base()
+            && states::SlotPaths::for_rom(&base, self.settings.last_state_slot)
+                .state
+                .is_file()
+        {
+            self.load_slot(self.settings.last_state_slot);
+        }
         self.gdb.stop();
         self.autofire = Autofire::new(self.settings.autofire, self.settings.autofire_period);
         if let Some(script) = self.settings.autorun_script.clone() {
@@ -672,6 +722,8 @@ impl App {
         let native_rate = emulator.borrow().audio_sample_rate();
         let request = audio::Request {
             mode: audio::Mode::Device,
+            buffer_ms: self.settings.audio_buffer_ms,
+            sample_rate: self.settings.audio_sample_rate,
         };
         match AudioOutput::start(native_rate, request) {
             Ok(mut output) => {
@@ -685,57 +737,103 @@ impl App {
         }
     }
 
-    /// Loads `<rom>.sav`, if it exists, into the freshly installed machine.
+    /// Loads the current write target (normally `<rom>.sav`) into the machine.
+    ///
+    /// Temporary save mode never reads the file. If an alternate `.sav` was selected earlier,
+    /// the save game already names it and it is reused rather than reset.
     fn load_save_file(&mut self) {
-        self.last_save = None;
-        self.save_path = self
-            .rom_path
-            .as_ref()
-            .map(|rom| save_path_for(&self.settings, rom));
         self.last_save_check = Instant::now();
-        let Some(path) = self.save_path.clone() else {
+        if self.save_game.path().is_none()
+            && let Some(rom) = self.rom_path.as_ref()
+        {
+            self.save_game
+                .set_path(Some(save_path_for(&self.settings, rom)));
+        }
+        let Some(emulator) = self.emulator.clone() else {
             return;
         };
-        let Ok(data) = std::fs::read(&path) else {
+        match self.save_game.load(&mut emulator.borrow_mut()) {
+            SaveLoaded::Installed { path, bytes } => {
+                self.notice = format!("loaded save: {} ({bytes} bytes)", path.display());
+            }
+            SaveLoaded::Rejected { path, bytes } => {
+                self.notice = format!("ignored save: {} ({bytes} bytes)", path.display());
+            }
+            SaveLoaded::Error(message) => self.error = Some(message),
+            SaveLoaded::Temporary | SaveLoaded::NoPath | SaveLoaded::Missing => {}
+        }
+    }
+
+    /// `File > Load save game…`: installs a `.sav` into the running game without resetting.
+    ///
+    /// The chosen file also becomes the write target, so later saves go back to it.
+    fn load_alternate_save_dialog(&mut self) {
+        if self.emulator.is_none() {
+            self.error = Some("open a ROM before loading a save game".to_owned());
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Save game", &["sav", "srm"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        else {
             return;
         };
-        let Some(emulator) = self.emulator.as_ref() else {
+        let Some(emulator) = self.emulator.clone() else {
             return;
         };
-        if emulator.borrow_mut().load_save_media(&data) {
-            self.notice = format!("loaded save: {} ({} bytes)", path.display(), data.len());
-            self.last_save = Some(data);
+        match self
+            .save_game
+            .load_from(&mut emulator.borrow_mut(), path.clone())
+        {
+            SaveLoaded::Installed { path, bytes } => self.notify(format!(
+                "loaded save game: {} ({bytes} bytes); future saves go there",
+                path.display()
+            )),
+            SaveLoaded::Rejected { path, bytes } => {
+                self.error = Some(format!(
+                    "the core rejected {} ({bytes} bytes) as a save game",
+                    path.display()
+                ))
+            }
+            SaveLoaded::Error(message) => self.error = Some(message),
+            SaveLoaded::Temporary | SaveLoaded::NoPath | SaveLoaded::Missing => {
+                self.error = Some(format!("cannot read {}", path.display()));
+            }
+        }
+    }
+
+    /// Enters or leaves temporary save mode.
+    ///
+    /// Entering flushes the current medium to its file first, then stops all `.sav` reads and
+    /// writes until the mode is cleared. Clearing reloads the normal save file.
+    fn set_temp_save(&mut self, enabled: bool) {
+        if enabled == self.save_game.is_temporary() {
+            return;
+        }
+        if enabled {
+            self.persist_save();
+            self.save_game.set_temporary(true);
+            self.notify("temporary save game: the save medium stays in memory");
         } else {
-            self.notice = format!("ignored save: {} ({} bytes)", path.display(), data.len());
+            self.save_game.set_temporary(false);
+            self.load_save_file();
+            self.notify("temporary save game cleared; saves go to disk again");
         }
     }
 
     /// Compares the cartridge's save medium against its `.sav` file and writes it when it
     /// changed. Called periodically, when pausing, before a ROM change and on exit.
     fn persist_save(&mut self) {
-        let Some(path) = self.save_path.clone() else {
+        let Some(emulator) = self.emulator.clone() else {
             return;
         };
-        let Some(emulator) = self.emulator.as_ref() else {
-            return;
-        };
-        let Some(bytes) = emulator.borrow_mut().save_media() else {
-            return;
-        };
-        if self.last_save.as_ref() == Some(&bytes) {
-            return;
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::write(&path, &bytes) {
-            Ok(()) => {
-                self.notice = format!("wrote save: {} ({} bytes)", path.display(), bytes.len());
-                self.last_save = Some(bytes);
+        match self.save_game.persist(&mut emulator.borrow_mut()) {
+            Persisted::Written { path, bytes } => {
+                self.notice = format!("wrote save: {} ({bytes} bytes)", path.display());
             }
-            Err(error) => self.error = Some(format!("cannot write {}: {error}", path.display())),
+            Persisted::Error(message) => self.error = Some(message),
+            Persisted::Skipped | Persisted::Unchanged => {}
         }
     }
 
@@ -775,8 +873,7 @@ impl App {
         self.emulator = None;
         self.cheats = None;
         self.rom_path = None;
-        self.save_path = None;
-        self.last_save = None;
+        self.save_game = SaveGame::default();
         self.audio = None;
         self.texture = None;
         self.link_texture = None;
@@ -816,8 +913,9 @@ impl App {
         };
         let info = emulator.borrow_mut().rom_info();
         let save = self
-            .save_path
-            .clone()
+            .save_game
+            .path()
+            .map(Path::to_path_buf)
             .unwrap_or_else(|| save_path_for(&self.settings, &rom));
         self.rom_info = Some(RomInfoView { info, rom, save });
     }
@@ -1107,7 +1205,9 @@ impl App {
 
     /// Applies the mute switch, including the fast-forward mute rule.
     fn update_audio_mute(&mut self) {
-        let muted = self.settings.mute || (self.turbo_active && self.settings.fast_forward_mute);
+        let muted = self.settings.mute
+            || (self.turbo_active && self.settings.fast_forward_mute)
+            || (self.settings.mute_unfocused && !self.focused);
         if let Some(audio) = self.audio.as_mut() {
             audio.set_muted(muted);
         }
@@ -1138,16 +1238,20 @@ impl App {
     /// Shows a transient OSD message and keeps it in the status bar.
     fn notify(&mut self, message: impl Into<String>) {
         let message = message.into();
-        self.osd
-            .push(message.clone(), OsdKind::Info, Instant::now());
+        if self.settings.show_osd {
+            self.osd
+                .push(message.clone(), OsdKind::Info, Instant::now());
+        }
         self.notice = message;
     }
 
     /// Shows a transient warning; the machine keeps running.
     fn warn(&mut self, message: impl Into<String>) {
         let message = message.into();
-        self.osd
-            .push(message.clone(), OsdKind::Warning, Instant::now());
+        if self.settings.show_osd {
+            self.osd
+                .push(message.clone(), OsdKind::Warning, Instant::now());
+        }
         self.notice = message;
     }
 
@@ -1373,8 +1477,19 @@ impl App {
             return;
         };
         let (width, height) = emulator.borrow().screen_size();
-        let path = self.recording_path("mkv");
-        match Recorder::start(path, width, height) {
+        let extension = match self.settings.recording_container.as_str() {
+            "avi" => "avi",
+            "mp4" => "mp4",
+            _ => "mkv",
+        };
+        let path = self.recording_path(extension);
+        match Recorder::start(
+            path,
+            width,
+            height,
+            &self.settings.recording_container,
+            &self.settings.recording_codec,
+        ) {
             Ok(recorder) => {
                 self.notify(format!(
                     "recording {width}x{height} at {fps} fps: {path}",
@@ -1580,15 +1695,21 @@ impl App {
         self.reload_current();
     }
 
-    /// Stores a boot ROM path and reloads the current cartridge with it.
-    fn set_bios(&mut self, path: Option<PathBuf>) {
-        self.settings.bios_path = path
+    /// Stores a platform's boot ROM path and reloads the current cartridge with it.
+    fn set_bios(&mut self, gba: bool, path: Option<PathBuf>) {
+        let value = path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
+        if gba {
+            self.settings.bios_path_gba = value;
+        } else {
+            self.settings.bios_path_gb = value;
+        }
         self.settings_dirty = true;
+        let platform = if gba { "GBA" } else { "Game Boy" };
         match path {
-            Some(path) => self.notice = format!("BIOS: {}", path.display()),
-            None => self.notice = "BIOS cleared; the cores skip the boot ROM".to_owned(),
+            Some(path) => self.notice = format!("{platform} BIOS: {}", path.display()),
+            None => self.notice = format!("{platform} BIOS cleared; the core skips it"),
         }
         self.reload_current();
     }
@@ -1598,7 +1719,7 @@ impl App {
         let Some(path) = self.rom_path.clone() else {
             return;
         };
-        let patch = crate::patcher::sidecar(&path);
+        let patch = crate::patcher::sidecar_with_dir(&path, patch_dir(&self.settings).as_deref());
         self.open_rom_with_patch(&path, patch.as_deref());
     }
 
@@ -1613,21 +1734,22 @@ impl App {
         )));
     }
 
-    /// Opens a ROM, applying a sidecar `.ips`/`.ups` when one sits next to it.
+    /// Opens a ROM, applying a sidecar `.ips`/`.ups` from the patch directory or next to it.
     fn open_rom(&mut self, path: &Path) {
-        let patch = crate::patcher::sidecar(path);
+        let patch = crate::patcher::sidecar_with_dir(path, patch_dir(&self.settings).as_deref());
         self.open_rom_with_patch(path, patch.as_deref());
     }
 
     /// Opens a ROM after applying `patch`, if given, and the persisted BIOS.
     fn open_rom_with_patch(&mut self, path: &Path, patch: Option<&Path>) {
-        let mut rom = match Emulator::read_rom(path) {
-            Ok(rom) => rom,
+        let (mut rom, entry) = match Emulator::read_rom_entry(path) {
+            Ok(loaded) => loaded,
             Err(message) => {
                 self.error = Some(message);
                 return;
             }
         };
+        let gba = crate::gba::is_gba_rom(&rom);
         let mut warnings = Vec::new();
         let mut applied = None;
         if let Some(patch_path) = patch {
@@ -1642,7 +1764,7 @@ impl App {
         let override_key = crate::overrides_dialog::rom_key(&rom);
         let bios_path = self
             .settings
-            .bios_for(override_key.as_deref())
+            .bios_for(override_key.as_deref(), gba)
             .map(str::to_owned);
         let mut bios = match bios_path.as_deref().map(Path::new) {
             Some(path) => match Emulator::read_bios(path) {
@@ -1667,7 +1789,13 @@ impl App {
                 let bios_note = if bios.is_some() { " with BIOS" } else { "" };
                 let patch_note =
                     applied.map_or_else(String::new, |applied| format!(" [{applied}]"));
-                self.notice = format!("loaded {}{bios_note}{patch_note}", path.display());
+                let entry_note = entry
+                    .as_deref()
+                    .map_or_else(String::new, |entry| format!(" [{entry}]"));
+                self.notice = format!(
+                    "loaded {}{entry_note}{bios_note}{patch_note}",
+                    path.display()
+                );
                 self.error = (!warnings.is_empty()).then(|| warnings.join("; "));
                 self.install(emulator, Some(path.to_path_buf()));
             }
@@ -1702,7 +1830,8 @@ impl App {
                 return;
             }
         };
-        let bios = match self.settings.bios_path.as_deref().map(Path::new) {
+        let gba = crate::gba::is_gba_rom(&rom);
+        let bios = match self.settings.bios_for(None, gba).map(Path::new) {
             Some(path) => Emulator::read_bios(path).ok(),
             None => None,
         };
@@ -1878,13 +2007,13 @@ impl App {
         self.open_rom_with_patch(&rom, Some(&patch));
     }
 
-    fn bios_dialog(&mut self) {
+    fn bios_dialog(&mut self, gba: bool) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Boot ROM", &["bin", "rom", "bios"])
             .add_filter("All files", &["*"])
             .pick_file()
         {
-            self.set_bios(Some(path));
+            self.set_bios(gba, Some(path));
         }
     }
 
@@ -2080,13 +2209,20 @@ impl App {
         self.script_history_index = None;
     }
 
-    /// Opens the slot browser in `mode`, listing whatever is next to the current cartridge.
+    /// Opens the slot browser in `mode`, listing the configured state directory.
     fn open_state_browser(&mut self, mode: StateMode) {
-        let Some(rom) = self.rom_path.clone() else {
+        let Some(rom) = self.state_base() else {
             self.error = Some("the ROM was not loaded from a file".to_owned());
             return;
         };
         self.state_browser = Some(StateBrowser::open(rom, mode));
+    }
+
+    /// The path slot files are derived from: the ROM, or its name inside the state directory.
+    fn state_base(&self) -> Option<PathBuf> {
+        self.rom_path
+            .as_ref()
+            .map(|rom| state_base_for(&self.settings, rom))
     }
 
     /// Re-reads the open browser after a save, load or delete changed a slot.
@@ -2102,10 +2238,11 @@ impl App {
             self.error = Some("open a ROM before saving a state".to_owned());
             return false;
         };
-        let Some(rom) = self.rom_path.clone() else {
+        let Some(rom) = self.state_base() else {
             self.error = Some("the ROM was not loaded from a file".to_owned());
             return false;
         };
+        ensure_parent(&rom);
         let previous = self.state_snapshot();
         match states::save(&rom, slot, &mut emulator.borrow_mut()) {
             Ok(info) => {
@@ -2133,7 +2270,7 @@ impl App {
             self.error = Some("open a ROM before loading a state".to_owned());
             return false;
         };
-        let Some(rom) = self.rom_path.clone() else {
+        let Some(rom) = self.state_base() else {
             self.error = Some("the ROM was not loaded from a file".to_owned());
             return false;
         };
@@ -2161,9 +2298,31 @@ impl App {
         }
     }
 
+    /// Writes the quick-save slot on the configured autosave interval.
+    fn autosave(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        let Some(rom) = self.state_base() else {
+            return;
+        };
+        let slot = self.settings.last_state_slot;
+        ensure_parent(&rom);
+        match states::save(&rom, slot, &mut emulator.borrow_mut()) {
+            Ok(info) => {
+                self.last_autosave = Instant::now();
+                self.notify(format!(
+                    "autosaved slot {slot}: {}",
+                    info.paths.state.display()
+                ));
+            }
+            Err(message) => self.error = Some(message),
+        }
+    }
+
     /// Removes a slot's state, thumbnail and sidecar; returns whether anything was removed.
     fn delete_slot(&mut self, slot: u8) -> bool {
-        let Some(rom) = self.rom_path.clone() else {
+        let Some(rom) = self.state_base() else {
             self.error = Some("the ROM was not loaded from a file".to_owned());
             return false;
         };
@@ -2193,6 +2352,7 @@ impl App {
             return;
         }
         let path = self.screenshot_path();
+        ensure_parent(&path);
         match write_image(&path, &frame, width, height) {
             Ok(()) => {
                 self.notify(format!("screenshot: {}", path.display()));
@@ -2237,19 +2397,21 @@ impl App {
         }
     }
 
-    /// `<rom>-<unix timestamp>.png` next to the cartridge, like mGBA's Qt frontend.
+    /// `<rom>-<unix timestamp>.png`, in the screenshot directory or next to the cartridge.
     fn screenshot_path(&self) -> PathBuf {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        match &self.rom_path {
-            Some(rom) => {
-                let stem = rom
-                    .file_stem()
-                    .map_or_else(|| "mgba-ui".into(), |stem| stem.to_string_lossy());
-                rom.with_file_name(format!("{stem}-{timestamp}.png"))
-            }
-            None => PathBuf::from(format!("mgba-ui-{timestamp}.png")),
+        let Some(rom) = self.rom_path.as_ref() else {
+            return PathBuf::from(format!("mgba-ui-{timestamp}.png"));
+        };
+        let stem = rom
+            .file_stem()
+            .map_or_else(|| "mgba-ui".into(), |stem| stem.to_string_lossy());
+        let name = format!("{stem}-{timestamp}.png");
+        match self.settings.screenshot_directory.as_deref().map(Path::new) {
+            Some(directory) if !directory.as_os_str().is_empty() => directory.join(name),
+            _ => rom.with_file_name(name),
         }
     }
 
@@ -2288,35 +2450,23 @@ impl App {
         }
     }
 
-    fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+    fn handle_actions(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
-                Action::TogglePause => self.set_paused(!self.paused),
+                // Pause, reset, screenshot, fullscreen and rewind are menu actions with
+                // rebindable shortcuts; the ported hotkey classifier also reports them, so
+                // they are ignored here to avoid firing twice.
+                Action::TogglePause
+                | Action::Reset
+                | Action::Screenshot
+                | Action::ToggleFullscreen
+                | Action::Rewind(_) => {}
                 Action::Pause => self.set_paused(true),
-                Action::Reset => {
-                    if let Some(emulator) = self.emulator.clone() {
-                        let previous = self.state_snapshot();
-                        emulator.borrow_mut().reset();
-                        self.rewind.reset(&mut emulator.borrow_mut(), 0);
-                        self.reapply_core_toggles();
-                        self.audio_frames = 0;
-                        self.frames_run = 0;
-                        self.frame_dirty = true;
-                        self.debugger.clear_hit();
-                        self.remember_state(previous);
-                    }
-                }
                 Action::SaveState(slot) => {
                     self.save_slot(slot);
                 }
                 Action::LoadState(slot) => {
                     self.load_slot(slot);
-                }
-                Action::Screenshot => self.screenshot(),
-                Action::ToggleFullscreen => {
-                    let fullscreen =
-                        ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                 }
                 Action::FrameAdvance => {
                     // Ctrl+N steps exactly one frame while paused.
@@ -2326,12 +2476,74 @@ impl App {
                 }
                 Action::AudioWait(_) | Action::None => {}
                 Action::Debugger => self.debugger.open = true,
-                Action::Rewind(down) => {
-                    // The update loop steps back once per update while this is held, so a
-                    // press/repeat is not applied twice in the same frame.
-                    self.rewind_held = down;
-                }
                 Action::Emulated { .. } => {}
+            }
+        }
+    }
+
+    /// Resets the machine and rebases the rewind ring and state history.
+    fn reset_machine(&mut self) {
+        let Some(emulator) = self.emulator.clone() else {
+            return;
+        };
+        let previous = self.state_snapshot();
+        emulator.borrow_mut().reset();
+        self.rewind.reset(&mut emulator.borrow_mut(), 0);
+        self.reapply_core_toggles();
+        self.audio_frames = 0;
+        self.frames_run = 0;
+        self.frame_dirty = true;
+        self.debugger.clear_hit();
+        self.remember_state(previous);
+    }
+
+    /// Runs the menu actions whose configured shortcut was pressed this frame.
+    fn handle_menu_actions(&mut self, ctx: &egui::Context, actions: Vec<&'static str>) {
+        for id in actions {
+            match id {
+                "open_rom" => self.open_dialog(),
+                "open_rom_patch" => self.open_patch_dialog(),
+                "pause" => {
+                    if self.emulator.is_some() {
+                        self.set_paused(!self.paused);
+                    }
+                }
+                "reset" => self.reset_machine(),
+                "fast_forward" => {
+                    self.turbo_toggle = !self.turbo_toggle;
+                    self.set_turbo(self.turbo_toggle && self.emulator.is_some() && !self.paused);
+                }
+                "quick_save" => self.quick_save(),
+                "quick_load" => self.quick_load(),
+                "save_state" => self.open_state_browser(StateMode::Save),
+                "load_state" => self.open_state_browser(StateMode::Load),
+                "undo_state" => self.undo_state(),
+                "redo_state" => self.redo_state(),
+                "screenshot" => self.screenshot(),
+                "fullscreen" => {
+                    let fullscreen =
+                        ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                }
+                "hide_menu" => {
+                    let hidden = self.settings.hide_menu;
+                    self.set_hide_menu(!hidden);
+                }
+                "mute" => {
+                    self.settings.mute = !self.settings.mute;
+                    self.settings_dirty = true;
+                    self.update_audio_mute();
+                    let label = if self.settings.mute {
+                        "muted"
+                    } else {
+                        "unmuted"
+                    };
+                    self.notify(format!("audio {label}"));
+                }
+                "increase_speed" => self.adjust_fast_forward_speed(true),
+                "decrease_speed" => self.adjust_fast_forward_speed(false),
+                // "rewind" is a held action, handled by the update loop.
+                _ => {}
             }
         }
     }
@@ -2569,7 +2781,7 @@ impl App {
 
     /// Draws the live OSD stack over the bottom-left corner of the framebuffer.
     fn paint_osd(&self, ui: &egui::Ui, rect: egui::Rect) {
-        if self.osd.is_empty() {
+        if !self.settings.show_osd || self.osd.is_empty() {
             return;
         }
         let painter = ui.painter();
@@ -2630,13 +2842,17 @@ impl App {
             return;
         }
         let available = rect.size();
-        let fit = (available.x / width as f32).min(available.y / height as f32);
-        let scale = if self.integer_scale {
-            fit.floor().max(1.0)
+        let size = if self.settings.lock_aspect_ratio {
+            let fit = (available.x / width as f32).min(available.y / height as f32);
+            let scale = if self.integer_scale {
+                fit.floor().max(1.0)
+            } else {
+                fit
+            };
+            egui::vec2(width as f32 * scale, height as f32 * scale)
         } else {
-            fit
+            available
         };
-        let size = egui::vec2(width as f32 * scale, height as f32 * scale);
         let image_rect = egui::Rect::from_center_size(rect.center(), size);
         if let Some(gpu) = gpu {
             let time = ui.input(|input| input.time) as f32;
@@ -2666,11 +2882,23 @@ impl App {
         egui::Panel::top("menubar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("Open ROM…").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Open ROM…")
+                                .shortcut_text(shortcuts::text(&self.settings, "open_rom")),
+                        )
+                        .clicked()
+                    {
                         ui.close();
                         self.open_dialog();
                     }
-                    if ui.button("Open ROM with Patch…").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Open ROM with Patch…")
+                                .shortcut_text(shortcuts::text(&self.settings, "open_rom_patch")),
+                        )
+                        .clicked()
+                    {
                         ui.close();
                         self.open_patch_dialog();
                     }
@@ -2754,7 +2982,8 @@ impl App {
                     if ui
                         .add_enabled(
                             loaded,
-                            egui::Button::new(format!("Quick load (slot {slot})")),
+                            egui::Button::new(format!("Quick load (slot {slot})"))
+                                .shortcut_text(shortcuts::text(&self.settings, "quick_load")),
                         )
                         .on_hover_text("Load the state slot used most recently")
                         .clicked()
@@ -2763,25 +2992,54 @@ impl App {
                         self.quick_load();
                     }
                     ui.separator();
-                    if ui.button("Select BIOS…").clicked() {
-                        ui.close();
-                        self.bios_dialog();
-                    }
                     if ui
-                        .add_enabled(
-                            self.settings.bios_path.is_some(),
-                            egui::Button::new("Clear BIOS"),
-                        )
+                        .add_enabled(loaded, egui::Button::new("Load save game…"))
+                        .on_hover_text("Install a .sav into the running game and save there")
                         .clicked()
                     {
                         ui.close();
-                        self.set_bios(None);
+                        self.load_alternate_save_dialog();
                     }
-                    if let Some(path) = self.settings.bios_path.as_deref() {
-                        ui.small(format!("BIOS: {path}"));
-                    } else {
-                        ui.small("BIOS: not selected");
+                    let mut temporary = self.save_game.is_temporary();
+                    if ui
+                        .add_enabled(
+                            loaded,
+                            egui::Checkbox::new(&mut temporary, "Temporary save game"),
+                        )
+                        .on_hover_text("Keep the save medium in memory; never read or write .sav")
+                        .changed()
+                    {
+                        self.set_temp_save(temporary);
                     }
+                    ui.separator();
+                    ui.menu_button("BIOS", |ui| {
+                        for (gba, label, path) in [
+                            (false, "Game Boy BIOS…", self.settings.bios_path_gb.clone()),
+                            (true, "GBA BIOS…", self.settings.bios_path_gba.clone()),
+                        ] {
+                            if ui.button(label).clicked() {
+                                ui.close();
+                                self.bios_dialog(gba);
+                            }
+                            if ui
+                                .add_enabled(
+                                    path.is_some(),
+                                    egui::Button::new(format!(
+                                        "Clear {} BIOS",
+                                        if gba { "GBA" } else { "Game Boy" }
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                                self.set_bios(gba, None);
+                            }
+                            ui.small(path.map_or_else(
+                                || format!("{}: not selected", if gba { "GBA" } else { "GB" }),
+                                |path| format!("{}: {path}", if gba { "GBA" } else { "GB" }),
+                            ));
+                        }
+                    });
                     ui.separator();
                     if ui
                         .add_enabled(loaded, egui::Button::new("Shutdown"))
@@ -2799,26 +3057,68 @@ impl App {
                     let loaded = self.emulator.is_some();
                     let pause_label = if self.paused { "Resume" } else { "Pause" };
                     if ui
-                        .add_enabled(loaded, egui::Button::new(pause_label))
+                        .add_enabled(
+                            loaded,
+                            egui::Button::new(pause_label)
+                                .shortcut_text(shortcuts::text(&self.settings, "pause")),
+                        )
                         .clicked()
                     {
                         ui.close();
                         self.set_paused(!self.paused);
                     }
-                    if ui.add_enabled(loaded, egui::Button::new("Reset")).clicked() {
+                    if ui
+                        .add_enabled(
+                            loaded,
+                            egui::Button::new("Reset")
+                                .shortcut_text(shortcuts::text(&self.settings, "reset")),
+                        )
+                        .clicked()
+                    {
                         ui.close();
-                        self.handle_actions(&ctx, vec![Action::Reset]);
+                        self.reset_machine();
                     }
+                    ui.menu_button(
+                        format!("FPS target: {}", self.settings.fps_target.label()),
+                        |ui| {
+                            for target in std::iter::once(FpsTarget::Native)
+                                .chain(FpsTarget::FIXED.into_iter().map(FpsTarget::Fixed))
+                            {
+                                if ui
+                                    .radio(self.settings.fps_target == target, target.label())
+                                    .clicked()
+                                {
+                                    ui.close();
+                                    self.settings.fps_target = target;
+                                    self.settings_dirty = true;
+                                    self.notify(format!("FPS target: {}", target.label()));
+                                }
+                            }
+                            ui.separator();
+                            ui.small("Native is the core's 59.7275 Hz hardware rate.");
+                            ui.small(
+                                "Fixed rates pace the UI clock; fast-forward multiplies them.",
+                            );
+                        },
+                    );
                     ui.separator();
                     if ui
-                        .add_enabled(loaded, egui::Button::new("Increase fast-forward speed"))
+                        .add_enabled(
+                            loaded,
+                            egui::Button::new("Increase fast-forward speed")
+                                .shortcut_text(shortcuts::text(&self.settings, "increase_speed")),
+                        )
                         .clicked()
                     {
                         ui.close();
                         self.adjust_fast_forward_speed(true);
                     }
                     if ui
-                        .add_enabled(loaded, egui::Button::new("Decrease fast-forward speed"))
+                        .add_enabled(
+                            loaded,
+                            egui::Button::new("Decrease fast-forward speed")
+                                .shortcut_text(shortcuts::text(&self.settings, "decrease_speed")),
+                        )
                         .clicked()
                     {
                         ui.close();
@@ -2849,7 +3149,13 @@ impl App {
                     if ui
                         .add_enabled(
                             loaded,
-                            egui::Checkbox::new(&mut turbo, "Fast-forward (Ctrl+Tab)"),
+                            egui::Checkbox::new(
+                                &mut turbo,
+                                format!(
+                                    "Fast-forward ({})",
+                                    shortcuts::text(&self.settings, "fast_forward")
+                                ),
+                            ),
                         )
                         .changed()
                     {
@@ -2858,8 +3164,15 @@ impl App {
                     }
                     let speed_label = format!("Fast-forward speed: {}", self.fast_forward_label());
                     ui.menu_button(speed_label, |ui| {
-                        for (speed, label) in [(2u32, "2x"), (4, "4x"), (8, "8x"), (0, "Unlimited")]
-                        {
+                        for (speed, label) in [
+                            (2u32, "2x"),
+                            (4, "4x"),
+                            (8, "8x"),
+                            (16, "16x"),
+                            (32, "32x"),
+                            (64, "64x"),
+                            (0, "Unlimited"),
+                        ] {
                             if ui
                                 .radio(self.settings.fast_forward_speed == speed, label)
                                 .clicked()
@@ -2904,7 +3217,9 @@ impl App {
                             ("DMG", Some("DMG")),
                             ("MGB", Some("MGB")),
                             ("SGB", Some("SGB")),
+                            ("SGB2", Some("SGB2")),
                             ("CGB", Some("CGB")),
+                            ("SCGB", Some("SCGB")),
                             ("AGB", Some("AGB")),
                         ] {
                             if ui.radio(current.as_deref() == value, label).clicked() {
@@ -2918,14 +3233,21 @@ impl App {
                     ui.separator();
                     ui.add_enabled_ui(loaded, |ui| {
                         if ui
-                            .add(egui::Button::new("Save state…").shortcut_text("Shift+F1–F9"))
+                            .add(
+                                egui::Button::new("Save state…")
+                                    .shortcut_text(shortcuts::text(&self.settings, "save_state")),
+                            )
+                            .on_hover_text("F1–F9 load a slot; Shift+F1–F9 save one")
                             .clicked()
                         {
                             ui.close();
                             self.open_state_browser(StateMode::Save);
                         }
                         if ui
-                            .add(egui::Button::new("Load state…").shortcut_text("F1–F9"))
+                            .add(
+                                egui::Button::new("Load state…")
+                                    .shortcut_text(shortcuts::text(&self.settings, "load_state")),
+                            )
                             .clicked()
                         {
                             ui.close();
@@ -2974,6 +3296,17 @@ impl App {
                 });
                 ui.menu_button("View", |ui| {
                     ui.checkbox(&mut self.integer_scale, "Integer scale");
+                    let mut lock_aspect = self.settings.lock_aspect_ratio;
+                    if ui
+                        .checkbox(&mut lock_aspect, "Lock aspect ratio")
+                        .on_hover_text(
+                            "Keep the native 3:2/10:9 aspect instead of filling the panel",
+                        )
+                        .changed()
+                    {
+                        self.settings.lock_aspect_ratio = lock_aspect;
+                        self.settings_dirty = true;
+                    }
                     ui.menu_button("Scale", |ui| {
                         let current = self.settings.scale;
                         for scale in 1..=8usize {
@@ -3050,6 +3383,28 @@ impl App {
                             .changed()
                         {
                             self.settings.pause_on_menu_open = pause_menu;
+                            self.settings_dirty = true;
+                        }
+                        let mut mute_unfocused = self.settings.mute_unfocused;
+                        if ui
+                            .checkbox(&mut mute_unfocused, "Mute while unfocused")
+                            .changed()
+                        {
+                            self.settings.mute_unfocused = mute_unfocused;
+                            self.settings_dirty = true;
+                            self.update_audio_mute();
+                        }
+                        let mut show_osd = self.settings.show_osd;
+                        if ui.checkbox(&mut show_osd, "Show OSD messages").changed() {
+                            self.settings.show_osd = show_osd;
+                            self.settings_dirty = true;
+                        }
+                        let mut show_title = self.settings.show_title;
+                        if ui
+                            .checkbox(&mut show_title, "Show ROM title in the window title")
+                            .changed()
+                        {
+                            self.settings.show_title = show_title;
                             self.settings_dirty = true;
                         }
                         ui.small("Pauses when the window is unfocused or minimized.");
@@ -3276,6 +3631,10 @@ impl App {
                         self.show_remap = true;
                         self.remap_message.clear();
                         self.build_remap_menu();
+                    }
+                    if ui.button("Shortcuts…").clicked() {
+                        ui.close();
+                        self.shortcuts_editor.open = true;
                     }
                     ui.separator();
                     if ui.button("Settings…").clicked() {
@@ -3609,6 +3968,28 @@ impl App {
         });
     }
 
+    /// Pushes the cartridge title to the window manager when the setting or game changes.
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let mut title = String::from("mgba-ui");
+        if self.settings.show_title
+            && let Some(emulator) = self.emulator.as_ref()
+        {
+            let emulator = emulator.borrow();
+            let name = emulator.title();
+            if !name.is_empty() {
+                title = format!("{name} - mgba-ui");
+            } else if let Some(rom) = self.rom_path.as_ref()
+                && let Some(name) = rom.file_name()
+            {
+                title = format!("{} - mgba-ui", name.to_string_lossy());
+            }
+        }
+        if title != self.window_title {
+            self.window_title.clone_from(&title);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -3652,6 +4033,13 @@ impl App {
                 }
                 ui.separator();
                 ui.label(format!("frames: {}", self.frames_run));
+                if self.save_game.is_temporary() {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xE0, 0xA0, 0x30),
+                        "save: temporary (memory only)",
+                    );
+                }
                 if self.emulator.is_some() {
                     ui.separator();
                     ui.label(self.state_history.summary());
@@ -3767,16 +4155,31 @@ impl App {
     fn apply_settings(&mut self, ctx: &egui::Context, settings: Settings) {
         let previous = std::mem::replace(&mut self.settings, settings);
         let reload = previous.model != self.settings.model
-            || previous.bios_path != self.settings.bios_path
-            || previous.save_directory != self.settings.save_directory;
+            || previous.bios_path_gb != self.settings.bios_path_gb
+            || previous.bios_path_gba != self.settings.bios_path_gba
+            || previous.save_directory != self.settings.save_directory
+            || previous.patch_directory != self.settings.patch_directory
+            || previous.idle_loop != self.settings.idle_loop
+            || previous.vba_bug != self.settings.vba_bug
+            // The ported cores expose no preload API; reloading keeps the toggle's effect
+            // consistent even though only the settings file stores it for now.
+            || previous.preload != self.settings.preload;
         let renderer_changed = previous.gba_renderer != self.settings.gba_renderer;
         let rewind_changed = previous.rewind_frames != self.settings.rewind_frames;
         let scale_changed = previous.scale != self.settings.scale;
+        let audio_changed = previous.audio_buffer_ms != self.settings.audio_buffer_ms
+            || previous.audio_sample_rate != self.settings.audio_sample_rate;
         self.settings_dirty = true;
         self.frame_dirty = true;
-        if let Some(audio) = self.audio.as_mut() {
+        if audio_changed {
+            self.start_audio();
+        } else if let Some(audio) = self.audio.as_mut() {
             audio.set_volume(self.settings.volume);
         }
+        crate::log_view::configure(
+            self.settings.log_level.bits(),
+            self.settings.log_file.as_deref().map(Path::new),
+        );
         self.update_audio_mute();
         if renderer_changed {
             self.apply_gba_renderer();
@@ -3874,6 +4277,7 @@ impl App {
             || self.show_dolphin
             || self.show_about
             || self.settings_dialog.open
+            || self.shortcuts_editor.open
             || self.overrides_dialog.open
             || self.memory_viewer.open
             || self.palette_viewer.open
@@ -3946,7 +4350,7 @@ impl App {
                 }
             }
             DebugRequest::Reset => {
-                self.handle_actions(ctx, vec![Action::Reset]);
+                self.reset_machine();
                 self.debugger.clear_hit();
             }
         }
@@ -4772,9 +5176,12 @@ impl App {
                 ui.monospace(
                     "Ctrl+Tab: toggle fast-forward (speed in Emulation > Fast-forward speed)",
                 );
+                ui.monospace(
+                    "Tools > Shortcuts… rebinds every menu action, with conflicts refused",
+                );
                 ui.monospace("Arrows: d-pad      F1-F9 / Shift+F1-F9: load/save slot");
                 ui.monospace("Emulation > Save/Load state…: slot browser with PNG thumbnails");
-                ui.monospace("Ctrl+Z / Ctrl+Backspace / `: hold to rewind continuously");
+                ui.monospace("Ctrl+Z: hold to rewind continuously (rebindable)");
                 ui.monospace("Ctrl+G: hold the GameShark button");
                 ui.monospace("Ctrl+M: show/hide the menu bar      Esc: leave fullscreen");
                 ui.monospace("F11: debugger window");
@@ -4818,7 +5225,7 @@ impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         self.capture_geometry(&ctx);
-        let capturing = self.remap_capture.is_some();
+        let capturing = self.remap_capture.is_some() || self.shortcuts_editor.capturing();
         if !ctx.input(|input| input.focused) {
             // Keyboards release through `Input::events`; the pad has to do it itself.
             self.pad_keys = 0;
@@ -4839,30 +5246,24 @@ impl eframe::App for App {
         } else {
             player2_keys(&ctx)
         };
-        self.handle_actions(&ctx, actions);
+        self.handle_actions(actions);
 
         let typing = ctx.egui_wants_keyboard_input();
-        let (escape, toggle_menu, ctrl_rewind, shark_held, focused, minimized) =
-            ctx.input(|input| {
-                let ctrl = input.modifiers.ctrl || input.modifiers.command;
-                (
-                    input.key_pressed(egui::Key::Escape),
-                    input.key_pressed(egui::Key::M) && ctrl,
-                    !typing
-                        && ctrl
-                        && (input.key_down(egui::Key::Z) || input.key_down(egui::Key::Backspace)),
-                    !typing && input.key_down(egui::Key::G) && ctrl,
-                    input.focused,
-                    input.viewport().minimized.unwrap_or(false),
-                )
-            });
-        if !focused || typing {
-            self.rewind_held = false;
+        let (escape, shark_held, focused, minimized) = ctx.input(|input| {
+            let ctrl = input.modifiers.ctrl || input.modifiers.command;
+            (
+                input.key_pressed(egui::Key::Escape),
+                !typing && input.key_down(egui::Key::G) && ctrl,
+                input.focused,
+                input.viewport().minimized.unwrap_or(false),
+            )
+        });
+        if self.focused != focused {
+            self.focused = focused;
+            self.update_audio_mute();
         }
-        if toggle_menu {
-            let hidden = self.settings.hide_menu;
-            self.set_hide_menu(!hidden);
-        }
+        self.rewind_held =
+            !typing && !capturing && shortcuts::held(&ctx, &self.settings, "rewind", false);
         if escape && self.remap_capture.is_none() && !typing {
             let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
             if fullscreen {
@@ -4872,19 +5273,9 @@ impl eframe::App for App {
                 self.set_hide_menu(false);
             }
         }
-        if !typing && self.remap_capture.is_none() {
-            let (undo, redo) = ctx.input(|input| {
-                let ctrl = input.modifiers.ctrl || input.modifiers.command;
-                (
-                    ctrl && input.modifiers.alt && input.key_pressed(egui::Key::Z),
-                    ctrl && input.modifiers.alt && input.key_pressed(egui::Key::Y),
-                )
-            });
-            if undo {
-                self.undo_state();
-            } else if redo {
-                self.redo_state();
-            }
+        let menu_actions = shortcuts::poll(&ctx, &self.settings, capturing);
+        if !menu_actions.is_empty() {
+            self.handle_menu_actions(&ctx, menu_actions);
         }
         if self.settings.pause_on_focus_loss
             && self.emulator.is_some()
@@ -4915,30 +5306,11 @@ impl eframe::App for App {
             self.game_shark_down = shark_down;
         }
 
-        // Tab holds fast-forward; Ctrl+Tab latches it. Remapping and text fields take priority.
-        let (turbo_held, turbo_toggled) = if capturing || !ctx.input(|input| input.focused) {
-            (false, false)
-        } else {
-            ctx.input(|input| {
-                let ctrl = input.modifiers.ctrl || input.modifiers.command;
-                let toggled = input.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Tab,
-                            pressed: true,
-                            repeat: false,
-                            modifiers,
-                            ..
-                        } if modifiers.ctrl || modifiers.command
-                    )
-                });
-                (input.key_down(egui::Key::Tab) && !ctrl, toggled)
-            })
-        };
-        if turbo_toggled {
-            self.turbo_toggle = !self.turbo_toggle;
-        }
+        // Tab holds fast-forward; the configurable chord (Ctrl+Tab by default) latches it.
+        let turbo_held = !capturing
+            && ctx.input(|input| {
+                input.key_down(egui::Key::Tab) && !(input.modifiers.ctrl || input.modifiers.command)
+            });
 
         let now = Instant::now();
         self.osd.expire(now);
@@ -4947,7 +5319,7 @@ impl eframe::App for App {
         let running = !self.paused && self.emulator.is_some();
         let turboing = running && (self.turbo_toggle || turbo_held);
         self.set_turbo(turboing);
-        let rewinding = (self.rewind_held || ctrl_rewind)
+        let rewinding = self.rewind_held
             && self.emulator.is_some()
             && self.frames_run > 0
             && self.rewind.len() > 1
@@ -4978,7 +5350,22 @@ impl eframe::App for App {
                 self.frame_accumulator = Duration::ZERO;
             } else {
                 let multiplier = if turboing { speed.max(1) } else { 1 };
-                let step = FRAME_TIME / multiplier;
+                let mut step = self.settings.fps_target.frame_duration() / multiplier;
+                if !turboing
+                    && self.settings.audio_video_sync
+                    && let Some(audio) = self.audio.as_ref()
+                    && !audio.is_muted()
+                {
+                    // Nudge the clock against how much audio is queued: run ahead when the
+                    // device is starving, and slow down before the queue grows too long.
+                    let queued = audio.queued_ms();
+                    let buffer = audio.buffer_ms().max(8) as f32;
+                    if queued > buffer * 0.75 {
+                        step = step.saturating_mul(2);
+                    } else if queued < buffer * 0.25 {
+                        step /= 2;
+                    }
+                }
                 let catch_up = MAX_CATCH_UP.saturating_mul(multiplier);
                 self.frame_accumulator += now
                     .saturating_duration_since(self.last_update)
@@ -5008,6 +5395,12 @@ impl eframe::App for App {
             self.last_save_check = Instant::now();
             self.persist_save();
         }
+        let autosave = Duration::from_secs(u64::from(self.settings.autosave_interval));
+        if !autosave.is_zero() && self.last_autosave.elapsed() >= autosave {
+            self.last_autosave = Instant::now();
+            self.autosave();
+        }
+        self.update_window_title(&ctx);
 
         // Panels must be added before the central panel consumes the remaining space.
         self.menus(root);
@@ -5026,6 +5419,9 @@ impl eframe::App for App {
         self.printer_window(&ctx);
         self.rom_info_window(&ctx);
         self.state_window(&ctx);
+        if self.shortcuts_editor.window(&ctx, &mut self.settings) {
+            self.settings_dirty = true;
+        }
         self.error_window(&ctx);
         self.about_window(&ctx);
 

@@ -102,12 +102,19 @@ pub fn apply(emulator: &mut Emulator, settings: &Settings) -> bool {
     let Some(key) = emulator.override_key() else {
         return false;
     };
-    let entry = settings.rom_override(&key);
+    // The global idle-loop/VBA toggles layer under the per-cartridge entry, the way mGBA's
+    // command-line overrides sit above the shipped database but below a saved override.
+    let mut merged = settings.rom_override(&key).cloned().unwrap_or_default();
+    if merged.idle_loop.is_none() && settings.idle_loop != 0 {
+        merged.idle_loop = Some(settings.idle_loop);
+    }
+    merged.vba_bug |= settings.vba_bug;
     if key.starts_with("gba:") {
-        gba_override_for(&key, entry)
+        gba_override_for(&key, Some(&merged))
             .is_some_and(|override_| emulator.apply_gba_override(override_))
     } else {
-        gb_override_for(&key, entry).is_some_and(|override_| emulator.apply_gb_override(override_))
+        gb_override_for(&key, Some(&merged))
+            .is_some_and(|override_| emulator.apply_gb_override(override_))
     }
 }
 

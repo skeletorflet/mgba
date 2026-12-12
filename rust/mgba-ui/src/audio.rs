@@ -24,10 +24,6 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 
 /// Rate the dry-run consumer runs at (no device is opened).
 const DRY_RUN_RATE: u32 = 48_000;
-/// Maximum queued audio, in milliseconds.
-const RING_MS: u32 = 250;
-/// Silence queued before playback starts, in milliseconds.
-const PRIME_MS: u32 = 50;
 /// Frame rate used to pace the dry-run consumer.
 const FRAME_RATE: u32 = 60;
 
@@ -62,6 +58,10 @@ pub enum Mode {
 pub struct Request {
     /// Device or dry run.
     pub mode: Mode,
+    /// Queue length in milliseconds (`8..=500`); the cost of a longer queue is latency.
+    pub buffer_ms: u32,
+    /// Requested output rate in Hz; `0` keeps the device's default (dry run: 48 kHz).
+    pub sample_rate: u32,
 }
 
 struct Shared {
@@ -232,12 +232,12 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn capacity_frames(rate: u32) -> usize {
-    ((rate as usize) * RING_MS as usize / 1000).max(16)
+fn capacity_frames(rate: u32, buffer_ms: u32) -> usize {
+    ((rate as usize) * buffer_ms as usize / 1000).max(16)
 }
 
-fn prime_frames(rate: u32) -> usize {
-    (rate as usize) * PRIME_MS as usize / 1000
+fn prime_frames(rate: u32, buffer_ms: u32) -> usize {
+    (rate as usize) * (buffer_ms / 4) as usize / 1000
 }
 
 fn build_stream<T>(
@@ -287,6 +287,7 @@ pub struct Output {
     dry_frames_per_tick: usize,
     volume: f32,
     muted: bool,
+    buffer_ms: u32,
 }
 
 impl Output {
@@ -298,11 +299,19 @@ impl Output {
         if native_rate == 0 {
             return Err("the core reported a zero audio sample rate".to_owned());
         }
+        let buffer_ms = request.buffer_ms.clamp(8, 500);
         match request.mode {
             Mode::DryRun => {
-                let output_rate = DRY_RUN_RATE;
-                let shared = Arc::new(Mutex::new(Shared::new(capacity_frames(output_rate))));
-                lock(&shared).prime(prime_frames(output_rate));
+                let output_rate = if request.sample_rate == 0 {
+                    DRY_RUN_RATE
+                } else {
+                    request.sample_rate.clamp(8_000, 192_000)
+                };
+                let shared = Arc::new(Mutex::new(Shared::new(capacity_frames(
+                    output_rate,
+                    buffer_ms,
+                ))));
+                lock(&shared).prime(prime_frames(output_rate, buffer_ms));
                 Ok(Self {
                     shared,
                     _stream: None,
@@ -317,13 +326,14 @@ impl Output {
                     dry_frames_per_tick: (output_rate / FRAME_RATE) as usize,
                     volume: 1.0,
                     muted: false,
+                    buffer_ms,
                 })
             }
-            Mode::Device => Self::start_device(native_rate),
+            Mode::Device => Self::start_device(native_rate, buffer_ms, request.sample_rate),
         }
     }
 
-    fn start_device(native_rate: u32) -> Result<Self, String> {
+    fn start_device(native_rate: u32, buffer_ms: u32, requested_rate: u32) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -335,13 +345,27 @@ impl Output {
             .default_output_config()
             .map_err(|error| format!("no default output configuration: {error}"))?;
         let sample_format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.into();
+        let mut config: cpal::StreamConfig = supported.into();
+        if requested_rate != 0 && requested_rate != config.sample_rate {
+            let ranges = device
+                .supported_output_configs()
+                .map_err(|error| format!("cannot enumerate output configurations: {error}"))?;
+            if let Some(range) = ranges
+                .filter(|range| range.contains_rate(requested_rate))
+                .max_by_key(|range| range.sample_format() == sample_format)
+            {
+                config = range.with_sample_rate(requested_rate).into();
+            }
+        }
         if config.channels == 0 {
             return Err("the default output configuration has no channels".to_owned());
         }
         let output_rate = config.sample_rate;
 
-        let shared = Arc::new(Mutex::new(Shared::new(capacity_frames(output_rate))));
+        let shared = Arc::new(Mutex::new(Shared::new(capacity_frames(
+            output_rate,
+            buffer_ms,
+        ))));
         let stream = match sample_format {
             SampleFormat::F32 => build_stream::<f32>(&device, &config, Arc::clone(&shared))?,
             SampleFormat::I16 => build_stream::<i16>(&device, &config, Arc::clone(&shared))?,
@@ -352,7 +376,7 @@ impl Output {
             SampleFormat::F64 => build_stream::<f64>(&device, &config, Arc::clone(&shared))?,
             other => return Err(format!("unsupported audio sample format: {other}")),
         };
-        lock(&shared).prime(prime_frames(output_rate));
+        lock(&shared).prime(prime_frames(output_rate, buffer_ms));
         stream
             .play()
             .map_err(|error| format!("cannot start audio playback: {error}"))?;
@@ -371,6 +395,7 @@ impl Output {
             dry_frames_per_tick: (output_rate / FRAME_RATE) as usize,
             volume: 1.0,
             muted: false,
+            buffer_ms,
         })
     }
 
@@ -378,6 +403,19 @@ impl Output {
     #[must_use]
     pub const fn output_rate(&self) -> u32 {
         self.output_rate
+    }
+
+    /// The configured queue length, in milliseconds.
+    #[must_use]
+    pub const fn buffer_ms(&self) -> u32 {
+        self.buffer_ms
+    }
+
+    /// How much audio is queued, in milliseconds.
+    #[must_use]
+    pub fn queued_ms(&self) -> f32 {
+        let shared = lock(&self.shared);
+        shared.queued_frames() as f32 * 1000.0 / self.output_rate as f32
     }
 
     /// Whether output is muted.
@@ -398,7 +436,7 @@ impl Output {
             lock(&self.shared).clear();
         } else if self.muted {
             self.resampler = Resampler::new(self.native_rate, self.output_rate);
-            lock(&self.shared).prime(prime_frames(self.output_rate));
+            lock(&self.shared).prime(prime_frames(self.output_rate, self.buffer_ms));
         }
         self.muted = muted;
     }
@@ -410,7 +448,7 @@ impl Output {
 
     /// Re-primes the ring after a pause so the device has a cushion again.
     pub fn resume(&mut self) {
-        lock(&self.shared).prime(prime_frames(self.output_rate));
+        lock(&self.shared).prime(prime_frames(self.output_rate, self.buffer_ms));
     }
 
     /// Drops everything queued after a rewind and restarts the resampler from the restored
@@ -423,7 +461,7 @@ impl Output {
         let mut shared = lock(&self.shared);
         shared.clear();
         if !self.muted {
-            shared.prime(prime_frames(self.output_rate));
+            shared.prime(prime_frames(self.output_rate, self.buffer_ms));
         }
     }
 

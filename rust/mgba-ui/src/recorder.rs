@@ -31,21 +31,27 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Opens `path` and configures an FFV1/Matroska encoder for `width`x`height` frames.
-    pub fn start(path: PathBuf, width: usize, height: usize) -> Result<Self, String> {
+    /// Opens `path` and configures `codec`/`container` for `width`x`height` frames.
+    pub fn start(
+        path: PathBuf,
+        width: usize,
+        height: usize,
+        container: &str,
+        codec: &str,
+    ) -> Result<Self, String> {
         if width == 0 || height == 0 {
             return Err("the renderer has no framebuffer to record".to_owned());
         }
         let mut encoder = Encoder::new();
         encoder
-            .set_video(Some("ffv1"), 0, 0)
-            .map_err(|error| format!("cannot select the FFV1 encoder: {error}"))?;
+            .set_video(Some(codec), 0, 0)
+            .map_err(|error| format!("cannot select the {codec} encoder: {error}"))?;
         encoder
             .set_audio(None, 0)
             .map_err(|error| format!("cannot disable audio: {error}"))?;
         encoder
-            .set_container(Some("matroska"))
-            .map_err(|error| format!("cannot select the Matroska container: {error}"))?;
+            .set_container(Some(container))
+            .map_err(|error| format!("cannot select the {container} container: {error}"))?;
         encoder
             .set_input_format(ColorFormat::Rgbx8)
             .map_err(|error| format!("cannot select the RGB0 input format: {error}"))?;

@@ -112,14 +112,21 @@ impl Emulator {
         }
     }
 
-    /// Reads a ROM image from disk.
+    /// Reads a ROM image from disk, opening `.zip` and `.lzma` archives.
     pub fn read_rom(path: &Path) -> Result<Vec<u8>, String> {
-        let rom = std::fs::read(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        if rom.is_empty() {
-            return Err(format!("{} is empty", path.display()));
+        Self::read_rom_entry(path).map(|(rom, _)| rom)
+    }
+
+    /// Reads a ROM image and reports the archive entry it came from, if any.
+    pub fn read_rom_entry(path: &Path) -> Result<(Vec<u8>, Option<String>), String> {
+        let loaded = crate::rom_file::read(path)?;
+        if loaded.bytes.is_empty() {
+            return Err(match loaded.entry.as_deref() {
+                Some(entry) => format!("archive entry {entry} in {} is empty", path.display()),
+                None => format!("{} is empty", path.display()),
+            });
         }
-        Ok(rom)
+        Ok((loaded.bytes, loaded.entry))
     }
 
     /// Reads a boot ROM image from disk.
