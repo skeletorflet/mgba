@@ -21,6 +21,7 @@ mgba-pure <rom> [options]
 | --- | --- |
 | `--frames N` | Run N frames after any script. |
 | `--hash` | Print an FNV hash per frame and a summary. |
+| `--frameskip N` | Render one frame out of N+1 (`opts.frameskip`; negative is automatic). |
 | `--ppm PATH` | Write the final frame as binary PPM (160x144, 240x160, or 256x224 with `--sgb-border`). |
 | `--wav PATH` | Write the run's audio as 16-bit stereo PCM WAV at the core's native rate. |
 | `--window` | Open a live window at native size, ~60 fps, with keyboard and gamepad input. |

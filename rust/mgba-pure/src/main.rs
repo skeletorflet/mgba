@@ -434,6 +434,8 @@ struct Args {
     rom: String,
     frames: u32,
     hashes: bool,
+    /// Frames between rendered frames (`opts.frameskip`); negative is automatic.
+    frameskip: i32,
     ppm: Option<String>,
     wav: Option<String>,
     save_state: Option<String>,
@@ -471,6 +473,7 @@ fn parse_args() -> Result<Args, String> {
     let mut rom = None;
     let mut frames = 60u32;
     let mut hashes = false;
+    let mut frameskip = 0i32;
     let mut ppm = None;
     let mut wav = None;
     let mut save_state = None;
@@ -612,6 +615,14 @@ fn parse_args() -> Result<Args, String> {
             }
             "--sgb-border" => sgb_border = true,
             "--hash" => hashes = true,
+            "--frameskip" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--frameskip needs a value".to_owned())?;
+                frameskip = value
+                    .parse()
+                    .map_err(|_| format!("invalid frameskip: {value}"))?;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
             }
@@ -673,6 +684,7 @@ fn parse_args() -> Result<Args, String> {
         rom,
         frames,
         hashes,
+        frameskip,
         ppm,
         wav,
         save_state,
@@ -908,6 +920,7 @@ fn main() -> ExitCode {
             gba::RunOptions {
                 frames: args.frames,
                 hashes: args.hashes,
+                frameskip: args.frameskip,
                 ppm: args.ppm.as_deref(),
                 wav: args.wav.as_deref(),
                 state: gba::StatePaths {
@@ -936,6 +949,7 @@ fn main() -> ExitCode {
     });
     core.set_options(CoreOptions {
         skip_bios: true,
+        frameskip: args.frameskip,
         ..CoreOptions::default()
     });
     if let Some(model) = args.model {

@@ -179,6 +179,8 @@ pub struct RunOptions<'a> {
     pub frames: u32,
     /// Print per-frame hashes.
     pub hashes: bool,
+    /// Frames between rendered frames (`opts.frameskip`); negative is automatic.
+    pub frameskip: i32,
     /// Write the final frame as a PPM.
     pub ppm: Option<&'a str>,
     /// Write the captured audio as a WAV.
@@ -214,6 +216,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     let RunOptions {
         frames,
         hashes,
+        frameskip,
         ppm,
         wav,
         state: state_paths,
@@ -231,6 +234,7 @@ fn run_inner(rom_path: &str, rom: Vec<u8>, options: RunOptions<'_>) -> Result<()
     let mut core = GbaCore::new();
     core.set_options(CoreOptions {
         skip_bios: true,
+        frameskip,
         ..CoreOptions::default()
     });
     if !core.init() {

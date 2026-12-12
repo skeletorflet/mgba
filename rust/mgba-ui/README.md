@@ -26,6 +26,8 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
 
 - **File**: Open ROM, Open ROM with Patch (IPS/UPS), Select BIOS, Quit.
 - **Emulation**: Pause/Resume (Ctrl+P), Reset (Ctrl+R), Frame advance (Ctrl+N),
+  Fast-forward (hold Tab; Ctrl+Tab latches it; speed 2x/4x/8x/unlimited in the
+  menu, audio muted while fast-forwarding),
   Save state… / Load state… slot browsers with PNG thumbnails, timestamps and
   delete/overwrite confirmation (Shift+F1–F9 / F1–F9 still save/load slots 1–9),
   Rewind (Ctrl+Z/backquote), Rewind depth, Record video (ffmpeg feature),
