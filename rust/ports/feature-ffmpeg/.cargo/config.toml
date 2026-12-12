@@ -1,0 +1,14 @@
+# Point ffmpeg-sys-next at the shared, dynamically linked SDK vendored next to this
+# crate (rust/vendor/ffmpeg). `relative = true` resolves against the crate root,
+# which is the parent of this `.cargo` directory.
+#
+# The SDK's runtime DLLs live in the sibling `bin` directory; prepend it to PATH
+# before running tests (see the crate documentation).
+[env]
+FFMPEG_DIR = { value = "../../vendor/ffmpeg", relative = true }
+
+# ffmpeg-sys-next generates its bindings with bindgen, which needs libclang.
+# Most development machines already have LLVM installed. If not, install the
+# `libclang` Python wheel (or LLVM) and point LIBCLANG_PATH at the directory
+# containing libclang.dll, e.g.:
+#   LIBCLANG_PATH=/path/to/site-packages/clang/native cargo test
