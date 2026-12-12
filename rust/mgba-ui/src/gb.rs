@@ -12,6 +12,8 @@ use gb_machine::{Renderer, RendererHandle};
 use gb_software_renderer as sw;
 use gb_video::{GbModel as VideoModel, SgbMemory, VideoRenderer};
 
+use crate::audio::Sample;
+
 /// `struct VFile` backed by a byte vector.
 struct VecFile {
     data: Vec<u8>,
@@ -248,6 +250,8 @@ fn store_sgb_block(target: &mut Option<Vec<u8>>, source: &[u8]) {
 pub struct GbSession {
     pub(crate) core: GbCore,
     renderer: RendererHandle,
+    /// The audio frames produced by the most recent [`GbSession::run_frame`].
+    samples: Vec<Sample>,
 }
 
 impl GbSession {
@@ -302,15 +306,55 @@ impl GbSession {
         }
         core.reset();
 
-        Ok(Self { core, renderer })
+        Ok(Self {
+            core,
+            renderer,
+            samples: Vec::new(),
+        })
     }
 
-    /// Advances one frame, draining the audio hand-off buffer (the GUI has no sound output).
+    /// Advances one frame and hands its audio to [`GbSession::audio_samples`].
     pub fn run_frame(&mut self) {
         self.core.run_frame();
+        self.samples.clear();
         if let Some(mut system) = self.core.system_mut() {
-            system.audio_buffer.clear();
+            self.samples.extend(
+                system
+                    .audio_buffer
+                    .drain(..)
+                    .map(|sample| Sample::new(sample.left, sample.right)),
+            );
         }
+    }
+
+    /// The audio frames produced by the last [`GbSession::run_frame`].
+    #[must_use]
+    pub fn audio_samples(&self) -> &[Sample] {
+        &self.samples
+    }
+
+    /// `_GBCoreAudioSampleRate`: the Game Boy audio unit's native rate.
+    #[must_use]
+    pub fn audio_sample_rate(&self) -> u32 {
+        self.core.audio_sample_rate()
+    }
+
+    /// The cartridge's save RAM, if it has any.
+    pub fn save_media(&mut self) -> Option<Vec<u8>> {
+        self.core.savedata_clone()
+    }
+
+    /// Loads a `.sav` file into the cartridge's save RAM.
+    pub fn load_save_media(&mut self, data: &[u8]) -> bool {
+        self.core.load_save(Box::new(VecFile::new(data.to_vec())))
+    }
+
+    /// Makes sure the cartridge exposes save RAM, for cartridges that never touch it.
+    pub fn ensure_save_media(&mut self) -> bool {
+        if self.core.savedata_clone().is_some() {
+            return true;
+        }
+        self.core.savedata_restore(&[0xFF; 0x2000], true)
     }
 
     /// Resets the machine, keeping the ROM and the installed renderer.

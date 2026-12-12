@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 arm-core = { path = "../ports/arm-core" }
 arm-isa = { path = "../ports/arm-isa" }
+cpal = "0.18.2"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 frontend-input = { path = "../ports/frontend-input" }
 gb-core = { path = "../ports/gb-core" }
@@ -23,12 +24,14 @@ gb-machine = { path = "../ports/gb-machine" }
 gb-peripherals = { path = "../ports/gb-peripherals" }
 gb-software-renderer = { path = "../ports/gb-software-renderer" }
 gb-video = { path = "../ports/gb-video" }
+gilrs = "0.11.2"
 gba-bios = { path = "../ports/gba-bios" }
 gba-cheats = { path = "../ports/gba-cheats" }
 gba-core = { path = "../ports/gba-core" }
 gba-memory = { path = "../ports/gba-memory" }
 gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
+png = "0.18"
 rfd = "0.17"
 scripting = { path = "../ports/scripting" }
 

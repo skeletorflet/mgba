@@ -1,25 +1,31 @@
 //! `mgba-ui`: an eframe/egui frontend for the ported mGBA cores.
 //!
 //! A ROM path is optional; without one the window opens empty and File > Open ROM… loads a
-//! cartridge. `--smoke N` runs N frames headlessly (no window, no event loop), exercises a
-//! savestate round trip and the cheat list, prints the frame count and exits 0 for CI.
+//! cartridge. `--smoke N` runs N frames headlessly (no window, no event loop), exercises the
+//! audio dry run, the save-game round trip, the settings file, the savestate/cheat paths and a
+//! PNG screenshot, prints the frame count and exits 0 for CI.
 
 mod app;
+mod audio;
 mod cheats;
 mod emulator;
+mod gamepad;
 mod gb;
 mod gba;
 mod input;
 mod lua;
+mod settings;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cheats::Cheats;
 use emulator::{Emulator, PlatformKind};
 use lua::{Error as ScriptError, Runtime, Screenshot};
+use settings::Settings;
 
 const USAGE: &str = "usage: mgba-ui [ROM] [--smoke N] [--scale N] [--cheat CODE]... \
 [--script PATH] [--ppm PATH] [--model dmg|mgb|sgb|cgb|agb] [--sgb-border]";
@@ -144,15 +150,7 @@ fn main() -> ExitCode {
             eprintln!("mgba-ui: --smoke needs a ROM path");
             return ExitCode::FAILURE;
         };
-        return match smoke(
-            rom,
-            frames,
-            &args.cheats,
-            args.script.as_deref(),
-            args.ppm.as_deref(),
-            args.model.as_deref(),
-            args.sgb_border,
-        ) {
+        return match smoke(rom, frames, &args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("mgba-ui: {message}");
@@ -165,9 +163,28 @@ fn main() -> ExitCode {
 }
 
 fn run_window(args: Args) -> ExitCode {
+    // Command-line values override the persisted settings for this run and are written back
+    // (the menus mark the settings dirty the same way).
+    let mut settings = Settings::load();
+    let mut overridden = false;
+    if let Some(scale) = args.scale {
+        settings.scale = Some(scale);
+        overridden = true;
+    }
+    if let Some(model) = args.model.clone() {
+        settings.model = Some(model);
+        overridden = true;
+    }
+    if args.sgb_border {
+        settings.sgb_border = true;
+        overridden = true;
+    }
+    if overridden && let Err(message) = settings.save_to(&Settings::path()) {
+        eprintln!("mgba-ui: {message}");
+    }
     let mut startup_error = None;
     let initial = match args.rom.as_deref() {
-        Some(path) => match Emulator::open_with_model(path, args.model.as_deref()) {
+        Some(path) => match Emulator::open_gui(path, settings.model.as_deref()) {
             Ok(emulator) => Some(emulator),
             Err(message) => {
                 startup_error = Some(message);
@@ -179,13 +196,13 @@ fn run_window(args: Args) -> ExitCode {
     let (width, height, scale) = match initial.as_ref() {
         Some(emulator) => {
             let (width, height) = emulator.screen_size();
-            let scale = args.scale.unwrap_or(match emulator.kind() {
+            let scale = settings.scale.unwrap_or(match emulator.kind() {
                 PlatformKind::Gb => 4,
                 PlatformKind::Gba => 3,
             });
             (width, height, scale)
         }
-        None => (320, 288, args.scale.unwrap_or(2)),
+        None => (320, 288, settings.scale.unwrap_or(2)),
     };
     let window_size = egui_window_size(width, height, scale);
     let options = eframe::NativeOptions {
@@ -198,7 +215,6 @@ fn run_window(args: Args) -> ExitCode {
     let rom_path = args.rom;
     let cheats = args.cheats;
     let script = args.script;
-    let sgb_border = args.sgb_border;
     match eframe::run_native(
         "mgba-ui",
         options,
@@ -209,7 +225,7 @@ fn run_window(args: Args) -> ExitCode {
                 cheats,
                 script,
                 startup_error,
-                sgb_border,
+                settings,
             )))
         }),
     ) {
@@ -226,18 +242,10 @@ fn egui_window_size(width: usize, height: usize, scale: usize) -> [f32; 2] {
     [(width * scale) as f32, (height * scale + 96) as f32]
 }
 
-/// Runs N frames without a window, then exercises the savestate and cheat paths.
-fn smoke(
-    rom: &Path,
-    frames: u32,
-    cheat_codes: &[String],
-    script: Option<&Path>,
-    ppm: Option<&Path>,
-    forced_model: Option<&str>,
-    sgb_border: bool,
-) -> Result<(), String> {
-    let mut emulator = Emulator::open_with_model(rom, forced_model)?;
-    if sgb_border {
+/// Runs N frames without a window, then exercises the options/save/screenshot paths.
+fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
+    let mut emulator = Emulator::open_with_model(rom, args.model.as_deref())?;
+    if args.sgb_border {
         if !emulator.supports_sgb_border() {
             return Err("--sgb-border requires an SGB model (use --model sgb)".to_owned());
         }
@@ -256,8 +264,15 @@ fn smoke(
     }
     println!("screen: {width}x{height}");
 
+    let mut audio = audio::Output::start(
+        emulator.audio_sample_rate(),
+        audio::Request {
+            mode: audio::Mode::DryRun,
+        },
+    )?;
+
     let mut cheats = Cheats::new(kind);
-    for code in cheat_codes {
+    for code in &args.cheats {
         cheats.add(&mut emulator, code)?;
     }
     if !cheats.is_empty() {
@@ -267,7 +282,7 @@ fn smoke(
     let core = Rc::new(RefCell::new(emulator));
     let mut script_runtime = None;
     let script_errors = Rc::new(RefCell::new(Vec::new()));
-    if let Some(path) = script {
+    if let Some(path) = args.script.as_deref() {
         let path_text = path
             .to_str()
             .ok_or_else(|| format!("{} is not valid UTF-8", path.display()))?;
@@ -284,7 +299,7 @@ fn smoke(
             {
                 return Err("the renderer produced no framebuffer".to_owned());
             }
-            emulator::write_ppm(Path::new(path), &frame, width, height)
+            emulator::write_image(Path::new(path), &frame, width, height)
         });
         let before = core.borrow().frame_counter();
         match Runtime::start(
@@ -328,9 +343,81 @@ fn smoke(
             ));
         }
         cheats.apply(&mut core.borrow_mut());
+        {
+            let core = core.borrow();
+            audio.push(core.audio_samples());
+        }
+        audio.tick();
     }
 
     println!("frames: {frames}");
+    audio.report();
+
+    // Save-game round trip: write the cartridge's medium to a temp `.sav`, load it back and
+    // compare. A cartridge that never touches its save hardware still exposes a medium through
+    // `ensure_save_media`, so the serialisation path is exercised on both platforms.
+    {
+        let path = temp_path("sav");
+        let bytes = {
+            let mut emulator = core.borrow_mut();
+            match emulator.save_media() {
+                Some(bytes) => Some(bytes),
+                None if emulator.ensure_save_media() => emulator.save_media(),
+                None => None,
+            }
+        };
+        let Some(bytes) = bytes else {
+            return Err("the core exposed no save media".to_owned());
+        };
+        std::fs::write(&path, &bytes)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        let readback = std::fs::read(&path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if !core.borrow_mut().load_save_media(&readback) {
+            return Err(format!(
+                "the core rejected its own {} byte save",
+                readback.len()
+            ));
+        }
+        let restored = core
+            .borrow_mut()
+            .save_media()
+            .ok_or_else(|| "the save medium disappeared after loading it".to_owned())?;
+        if restored != bytes {
+            return Err(format!(
+                "save round trip changed the medium ({} vs {} bytes)",
+                bytes.len(),
+                restored.len()
+            ));
+        }
+        println!(
+            "save: round trip ok ({} bytes, {})",
+            bytes.len(),
+            path.display()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Settings round trip through the same file the window reads on start.
+    {
+        let path = temp_path("ini");
+        let expected = settings::Settings {
+            scale: Some(3),
+            mute: true,
+            volume: 0.75,
+            frameskip: 2,
+            model: Some("CGB".to_owned()),
+            sgb_border: true,
+        };
+        expected.save_to(&path)?;
+        let loaded = settings::Settings::load_from(&path);
+        if loaded != expected {
+            return Err(format!("settings did not round trip: {loaded:?}"));
+        }
+        let size = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+        println!("settings: write/read ok ({size} bytes, {})", path.display());
+        let _ = std::fs::remove_file(&path);
+    }
 
     // Savestate round trip: the bytes must restore exactly what was serialised.
     {
@@ -370,7 +457,7 @@ fn smoke(
 
     let mut frame = vec![0u32; width * height];
     if core.borrow().copy_screen(&mut frame, width, height) {
-        if let Some(path) = ppm {
+        if let Some(path) = args.ppm.as_deref() {
             emulator::write_ppm(path, &frame, width, height)?;
             println!("ppm: {}", path.display());
         }
@@ -382,7 +469,42 @@ fn smoke(
             }
         }
         println!("framebuffer: {width}x{height} {hash:016x}");
+
+        // The F12 screenshot path, to a temp file so the run leaves the tree alone.
+        let path = temp_path("png");
+        emulator::write_png(&path, &frame, width, height)?;
+        let file = std::fs::File::open(&path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let reader = decoder
+            .read_info()
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let info = reader.info();
+        if (info.width as usize, info.height as usize) != (width, height) {
+            return Err(format!(
+                "the PNG is {}x{}, expected {width}x{height}",
+                info.width, info.height
+            ));
+        }
+        println!(
+            "png: {}x{} ok ({})",
+            info.width,
+            info.height,
+            path.display()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     Ok(())
+}
+
+/// A unique file name in the temp directory for the headless checks.
+fn temp_path(extension: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    std::env::temp_dir().join(format!(
+        "mgba-ui-smoke-{}-{stamp}.{extension}",
+        std::process::id()
+    ))
 }

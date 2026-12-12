@@ -7,6 +7,7 @@ use scripting::{
     Checksum, ChecksumType, GameInfo, MemoryBlock, MemoryBlockFlags, Platform as ScriptPlatform,
 };
 
+use crate::audio::Sample;
 use crate::gb::GbSession;
 use crate::gba::{GbaSession, is_gba_rom};
 
@@ -39,19 +40,30 @@ pub enum Emulator {
 }
 
 impl Emulator {
-    /// Loads a ROM from disk, picking the core from the cartridge header.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_with_model(path, None)
-    }
-
     /// Loads a ROM from disk and optionally forces the Game Boy model.
     pub fn open_with_model(path: &Path, model: Option<&str>) -> Result<Self, String> {
+        let rom = Self::read_rom(path)?;
+        Self::from_rom_with_model(rom, model)
+    }
+
+    /// Loads a ROM the way the window does: the forced model only applies to Game Boy
+    /// cartridges, so a persisted model never blocks opening a Game Boy Advance game.
+    pub fn open_gui(path: &Path, model: Option<&str>) -> Result<Self, String> {
+        let rom = Self::read_rom(path)?;
+        if is_gba_rom(&rom) {
+            Self::from_rom_with_model(rom, None)
+        } else {
+            Self::from_rom_with_model(rom, model)
+        }
+    }
+
+    fn read_rom(path: &Path) -> Result<Vec<u8>, String> {
         let rom = std::fs::read(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         if rom.is_empty() {
             return Err(format!("{} is empty", path.display()));
         }
-        Self::from_rom_with_model(rom, model)
+        Ok(rom)
     }
 
     /// Creates the machine that matches `rom`, optionally forcing the Game Boy model.
@@ -183,6 +195,48 @@ impl Emulator {
         match self {
             Self::Gb(session) => session.core.frequency(),
             Self::Gba(session) => session.core.frequency(),
+        }
+    }
+
+    /// The audio unit's native sample rate.
+    #[must_use]
+    pub fn audio_sample_rate(&self) -> u32 {
+        match self {
+            Self::Gb(session) => session.audio_sample_rate(),
+            Self::Gba(session) => session.audio_sample_rate(),
+        }
+    }
+
+    /// The audio frames produced by the most recent `run_frame`.
+    #[must_use]
+    pub fn audio_samples(&self) -> &[Sample] {
+        match self {
+            Self::Gb(session) => session.audio_samples(),
+            Self::Gba(session) => session.audio_samples(),
+        }
+    }
+
+    /// The cartridge's save media, if it has any.
+    pub fn save_media(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Gb(session) => session.save_media(),
+            Self::Gba(session) => session.save_media(),
+        }
+    }
+
+    /// Loads a `.sav` file into the cartridge's save media.
+    pub fn load_save_media(&mut self, data: &[u8]) -> bool {
+        match self {
+            Self::Gb(session) => session.load_save_media(data),
+            Self::Gba(session) => session.load_save_media(data),
+        }
+    }
+
+    /// Makes sure the cartridge exposes save media, even if the game never touches it.
+    pub fn ensure_save_media(&mut self) -> bool {
+        match self {
+            Self::Gb(session) => session.ensure_save_media(),
+            Self::Gba(session) => session.ensure_save_media(),
         }
     }
 
@@ -522,4 +576,57 @@ pub fn write_ppm(path: &Path, frame: &[u32], width: usize, height: usize) -> Res
         data.push(((pixel >> 16) & 0xFF) as u8);
     }
     std::fs::write(path, &data).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// The red, green and blue channels of one renderer pixel, packed as `0x00BBGGRR`.
+fn rgb(pixel: u32) -> [u8; 3] {
+    [
+        (pixel & 0xFF) as u8,
+        ((pixel >> 8) & 0xFF) as u8,
+        ((pixel >> 16) & 0xFF) as u8,
+    ]
+}
+
+/// Writes a `width`x`height` frame as an 8-bit RGB PNG.
+pub fn write_png(path: &Path, frame: &[u32], width: usize, height: usize) -> Result<(), String> {
+    let expected = width * height;
+    if frame.len() < expected {
+        return Err(format!(
+            "framebuffer is {} pixels, expected {width}x{height}",
+            frame.len()
+        ));
+    }
+    let width = u32::try_from(width).map_err(|_| "the framebuffer is too wide".to_owned())?;
+    let height = u32::try_from(height).map_err(|_| "the framebuffer is too tall".to_owned())?;
+    let file = std::fs::File::create(path)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let mut data = Vec::with_capacity(expected * 3);
+    for &pixel in &frame[..expected] {
+        data.extend_from_slice(&rgb(pixel));
+    }
+    writer
+        .write_image_data(&data)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Writes a frame as PNG or PPM, choosing by the path's extension.
+///
+/// The Lua `screenshot` call takes an arbitrary name, so the extension decides the format;
+/// anything other than `.png` stays PPM, which is what the port wrote before.
+pub fn write_image(path: &Path, frame: &[u32], width: usize, height: usize) -> Result<(), String> {
+    let png = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"));
+    if png {
+        write_png(path, frame, width, height)
+    } else {
+        write_ppm(path, frame, width, height)
+    }
 }

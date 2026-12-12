@@ -19,6 +19,8 @@ use gba_memory::{LsmDirection as MemoryLsmDirection, MemoryHost as _};
 use gba_software_renderer::{Renderer, RendererHost};
 use gba_video::{VideoHost as _, VideoRenderer as _};
 
+use crate::audio::Sample;
+
 /// `REG_IE >> 1`.
 const REG_IE: usize = 0x200 >> 1;
 /// `REG_IF >> 1`.
@@ -109,6 +111,8 @@ pub fn is_gba_rom(bytes: &[u8]) -> bool {
 pub struct GbaSession {
     pub(crate) core: GbaCore,
     renderer: Rc<RefCell<Renderer>>,
+    /// The audio frames produced by the most recent [`GbaSession::run_frame`].
+    samples: Vec<Sample>,
 }
 
 impl GbaSession {
@@ -152,15 +156,58 @@ impl GbaSession {
             system.set_executor(Box::new(executor));
         }
 
-        Ok(Self { core, renderer })
+        Ok(Self {
+            core,
+            renderer,
+            samples: Vec::new(),
+        })
     }
 
-    /// Advances one frame, draining the audio hand-off buffer (the GUI has no sound output).
+    /// Advances one frame and hands its audio to [`GbaSession::audio_samples`].
     pub fn run_frame(&mut self) {
         self.core.run_frame();
+        self.samples.clear();
         if let Some(system) = self.core.system_mut() {
-            system.host_mut().audio_buffer.clear();
+            self.samples.extend(
+                system
+                    .host_mut()
+                    .audio_buffer
+                    .drain(..)
+                    .map(|sample| Sample::new(sample.left, sample.right)),
+            );
         }
+    }
+
+    /// The audio frames produced by the last [`GbaSession::run_frame`].
+    #[must_use]
+    pub fn audio_samples(&self) -> &[Sample] {
+        &self.samples
+    }
+
+    /// `_GBACoreAudioSampleRate`: the GBA audio unit's native rate.
+    #[must_use]
+    pub fn audio_sample_rate(&self) -> u32 {
+        self.core.audio_sample_rate()
+    }
+
+    /// The cartridge's save medium, sized by its detected save hardware.
+    pub fn save_media(&mut self) -> Option<Vec<u8>> {
+        self.core.savedata_clone()
+    }
+
+    /// Loads a `.sav` file as the cartridge's save medium.
+    pub fn load_save_media(&mut self, data: &[u8]) -> bool {
+        let mut file = VecFile::new(data.to_vec());
+        self.core.load_save(&mut file)
+    }
+
+    /// Makes sure the cartridge exposes a 32 KiB save medium, for cartridges that never touch
+    /// their save hardware.
+    pub fn ensure_save_media(&mut self) -> bool {
+        if self.core.savedata_clone().is_some() {
+            return true;
+        }
+        self.core.savedata_restore(&[0xFF; 0x8000], false)
     }
 
     /// Resets the machine, keeping the ROM and the installed executor.
