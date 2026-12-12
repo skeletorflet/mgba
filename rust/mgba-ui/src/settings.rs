@@ -14,6 +14,8 @@
 //! model=CGB
 //! sgbBorder=0
 //! rewindFrames=600
+//! shader=scanlines
+//! shaderIntensity=70
 //! bios=C:\bios\gba_bios.bin
 //! keyboard=0:23,1:24,2:2,3:3,4:7,5:6,6:5,7:4,8:18,9:0
 //! controller=0:0,1:1,2:6,3:4,4:14,5:13,6:11,7:12,8:9,9:10
@@ -23,6 +25,8 @@
 //! remap window writes them; an empty list means the SDL 2 defaults.
 
 use std::path::{Path, PathBuf};
+
+use crate::effects::Effect;
 
 /// One remapped input slot: the game action index and its binding.
 pub type Binding = (i32, i32);
@@ -45,6 +49,10 @@ pub struct Settings {
     pub sgb_border: bool,
     /// Frames of rewind history kept in memory (`0` disables rewind).
     pub rewind_frames: u32,
+    /// CPU post-processing mode for the framebuffer (`View > Shader`).
+    pub shader: Effect,
+    /// Effect strength in percent (`0..=100`); 70 is the mGBA-style default.
+    pub shader_intensity: u8,
     /// Boot ROM image for the current platform, persisted between runs.
     pub bios_path: Option<String>,
     /// Game-action keyboard bindings (`slot:key` pairs); empty keeps the SDL defaults.
@@ -67,6 +75,8 @@ impl Default for Settings {
             model: None,
             sgb_border: false,
             rewind_frames: 600,
+            shader: Effect::None,
+            shader_intensity: 70,
             bios_path: None,
             keyboard_bindings: Vec::new(),
             controller_bindings: Vec::new(),
@@ -142,6 +152,16 @@ impl Settings {
                         settings.rewind_frames = frames.min(MAX_REWIND_FRAMES);
                     }
                 }
+                "shader" => {
+                    if let Some(effect) = Effect::parse(value) {
+                        settings.shader = effect;
+                    }
+                }
+                "shaderIntensity" => {
+                    if let Ok(intensity) = value.parse::<u8>() {
+                        settings.shader_intensity = intensity.min(100);
+                    }
+                }
                 "bios" => {
                     let value = value.trim();
                     settings.bios_path = (!value.is_empty()).then(|| value.to_owned());
@@ -167,6 +187,8 @@ impl Settings {
         text.push_str(&format!("model={}\n", self.model.as_deref().unwrap_or("")));
         text.push_str(&format!("sgbBorder={}\n", u8::from(self.sgb_border)));
         text.push_str(&format!("rewindFrames={}\n", self.rewind_frames));
+        text.push_str(&format!("shader={}\n", self.shader.key()));
+        text.push_str(&format!("shaderIntensity={}\n", self.shader_intensity));
         if let Some(bios) = self.bios_path.as_deref() {
             text.push_str(&format!("bios={bios}\n"));
         }
@@ -272,6 +294,8 @@ mod tests {
             model: Some("CGB".to_owned()),
             sgb_border: true,
             rewind_frames: 300,
+            shader: Effect::LcdGrid,
+            shader_intensity: 55,
             bios_path: Some("C:/bios/gb_bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],
@@ -282,9 +306,12 @@ mod tests {
     #[test]
     fn malformed_values_fall_back_to_defaults() {
         let settings = Settings::parse(
-            "[ui]\nscale=0\nvolume=NaN\nframeskip=99\nmodel=GC\nrewindFrames=9999\n",
+            "[ui]\nscale=0\nvolume=NaN\nframeskip=99\nmodel=GC\nrewindFrames=9999\n\
+             shader=blur\nshaderIntensity=200\n",
         );
         assert_eq!(settings.scale, None);
+        assert_eq!(settings.shader, Effect::None);
+        assert_eq!(settings.shader_intensity, 100);
         assert_eq!(settings.volume, 1.0);
         assert_eq!(settings.frameskip, 10);
         assert_eq!(settings.model, None);

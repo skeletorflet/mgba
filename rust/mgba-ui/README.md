@@ -28,25 +28,30 @@ mgba-ui [rom] [--scale N] [--cheat CODE] [--script PATH] [--model ...]
 - **Emulation**: Pause/Resume (Ctrl+P), Reset (Ctrl+R), Frame advance (Ctrl+N),
   Save/Load state slots (Shift+F1–F9 / F1–F9), Rewind (Ctrl+Z/backquote),
   Rewind depth, Record video (ffmpeg feature), Mute/Volume.
-- **View**: integer scale, SGB border.
+- **View**: integer scale, SGB border, Shader (None, Scanlines, LCD grid, CRT,
+  Sharp bilinear) with an intensity slider.
 - **Tools**: Debugger (F11), Cheats, Input remapping, Link session,
   Dolphin, Scan e-Reader dotcodes.
 - **Help**: About.
 
 Keys: X/Z = A/B, A/S = L/R, Enter/Backspace = Start/Select, arrows = d-pad.
 Player 2 in a link session: U/O = A/B, Y = Select, P = Start, I/J/K/L = d-pad.
-F12 writes a PNG screenshot next to the ROM.
+F12 writes a PNG screenshot next to the ROM and opens the preview window with
+Save as…. Pause, state, screenshot, rewind, recording, cheat and error
+messages appear as a transient on-screen OSD stack over the framebuffer.
 
 Saves (`<rom>.sav`, GB MBC3 RTC suffix) and settings
 (`%APPDATA%\mgba-ui\mgba-ui.ini`) are written automatically. `MGBA_UI_CONFIG_DIR`
 overrides the settings directory.
 
 `--smoke N` runs headlessly and verifies frames, state slots, cheats, audio
-(dry run), saves, settings, PNG screenshots, rewind determinism, recording
-decode, debugger operations, BIOS/patch/RTC/remap, Dolphin/GBP/printer hosts and
-e-Reader scanning.
+(dry run), saves, settings, PNG screenshots and their preview decode, CPU shader
+identity/determinism and per-frame cost, OSD add/expire behaviour, rewind
+determinism, recording decode, debugger operations, BIOS/patch/RTC/remap,
+Dolphin/GBP/printer hosts and e-Reader scanning.
 
 ## Not covered
 
-GPU shaders, OSD/screenshot preview dialogs, save-state thumbnails, and full
-Qt menu/dialog parity.
+GPU GLSL shaders: `View > Shader` is a CPU post-processing pass over the visible
+framebuffer before the texture upload, not a ShaderGen pipeline. Save-state
+thumbnails and full Qt menu/dialog parity remain out of scope.

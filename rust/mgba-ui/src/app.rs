@@ -12,11 +12,14 @@ use frontend_input::{Action, BINDING_CONTROLLER, BINDING_KEY, InputMap};
 use crate::audio::{self, Output as AudioOutput};
 use crate::cheats::Cheats;
 use crate::debugger::{Debugger, Request as DebugRequest};
+use crate::effects::{self, Effect};
 use crate::emulator::{Emulator, PlatformKind, write_image};
 use crate::gamepad::Gamepad;
 use crate::input::{Input, map_key};
 use crate::link::{LinkSession, player2_keys};
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
+use crate::osd::{Kind as OsdKind, Osd};
+use crate::preview::Preview;
 #[cfg(feature = "ffmpeg")]
 use crate::recorder::Recorder;
 use crate::rewind::Rewind;
@@ -56,6 +59,11 @@ pub struct App {
     last_save: Option<Vec<u8>>,
     last_save_check: Instant,
     texture: Option<egui::TextureHandle>,
+    /// Reused staging buffer for the shader pass, in the cores' `0x00BBGGRR` layout.
+    frame_buffer: Vec<u32>,
+    /// CPU post-processing with its own snapshot buffer (no per-frame allocation).
+    shader_processor: effects::Processor,
+    preview: Option<Preview>,
     image_size: (usize, usize),
     paused: bool,
     integer_scale: bool,
@@ -75,6 +83,8 @@ pub struct App {
     cheat_input: String,
     cheat_error: Option<String>,
     notice: String,
+    osd: Osd,
+    osd_error: Option<String>,
     frames_run: u64,
     fps: f32,
     fps_frames: u32,
@@ -134,6 +144,9 @@ impl App {
             last_save: None,
             last_save_check: Instant::now(),
             texture: None,
+            frame_buffer: Vec::new(),
+            shader_processor: effects::Processor::new(),
+            preview: None,
             image_size: (width, height),
             paused: false,
             integer_scale: true,
@@ -162,6 +175,8 @@ impl App {
             cheat_input: String::new(),
             cheat_error: None,
             notice: String::new(),
+            osd: Osd::new(),
+            osd_error: None,
             frames_run: 0,
             fps: 0.0,
             fps_frames: 0,
@@ -215,6 +230,10 @@ impl App {
         self.script_errors.borrow_mut().clear();
         self.image_size = (width, height);
         self.texture = None;
+        self.frame_buffer.clear();
+        self.preview = None;
+        self.osd.clear();
+        self.osd_error = None;
         self.paused = false;
         self.frames_run = 0;
         self.fps = 0.0;
@@ -296,6 +315,7 @@ impl App {
 
     /// Settings the pause state, keeping the audio queue and the save file in sync.
     fn set_paused(&mut self, paused: bool) {
+        let changed = self.paused != paused;
         self.paused = paused;
         if paused {
             self.fps = 0.0;
@@ -309,6 +329,46 @@ impl App {
                 audio.resume();
             }
         }
+        if changed {
+            self.notify(if paused { "paused" } else { "running" });
+        }
+    }
+
+    /// Shows a transient OSD message and keeps it in the status bar.
+    fn notify(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.osd
+            .push(message.clone(), OsdKind::Info, Instant::now());
+        self.notice = message;
+    }
+
+    /// Shows a transient warning; the machine keeps running.
+    fn warn(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.osd
+            .push(message.clone(), OsdKind::Warning, Instant::now());
+        self.notice = message;
+    }
+
+    /// Selects a post-processing effect and repaints the current frame with it.
+    fn set_shader(&mut self, effect: Effect) {
+        if self.settings.shader == effect {
+            return;
+        }
+        self.settings.shader = effect;
+        self.settings_dirty = true;
+        self.frame_dirty = true;
+    }
+
+    /// Sets the effect strength, clamped to the settings range.
+    fn set_shader_intensity(&mut self, intensity: u8) {
+        let intensity = intensity.min(100);
+        if self.settings.shader_intensity == intensity {
+            return;
+        }
+        self.settings.shader_intensity = intensity;
+        self.settings_dirty = true;
+        self.frame_dirty = true;
     }
 
     /// Replaces the rewind history depth and rebases the ring at the current frame.
@@ -326,11 +386,11 @@ impl App {
     /// Steps the timeline back one frame, redrawing the restored position.
     fn rewind_one(&mut self) {
         let Some(emulator) = self.emulator.as_ref() else {
-            self.notice = "open a ROM before rewinding".to_owned();
+            self.warn("open a ROM before rewinding");
             return;
         };
         if self.script.is_some() {
-            self.notice = "rewind is unavailable while a Lua script is running".to_owned();
+            self.warn("rewind is unavailable while a Lua script is running");
             return;
         }
         let emulator = Rc::clone(emulator);
@@ -347,12 +407,12 @@ impl App {
                 if let Some(audio) = self.audio.as_mut() {
                     audio.rewind();
                 }
-                self.notice = format!(
+                self.notify(format!(
                     "rewound to frame {} ({:016x})",
                     restored.position, restored.hash
-                );
+                ));
             }
-            Err(message) => self.notice = message,
+            Err(message) => self.warn(message),
         }
     }
 
@@ -366,7 +426,7 @@ impl App {
             let frames = recorder.frames();
             match recorder.finish() {
                 Ok(path) => {
-                    self.notice = format!("recorded {frames} frames: {}", path.display());
+                    self.notify(format!("recorded {frames} frames: {}", path.display()));
                 }
                 Err(message) => self.error = Some(message),
             }
@@ -388,11 +448,11 @@ impl App {
         let path = self.recording_path("mkv");
         match Recorder::start(path, width, height) {
             Ok(recorder) => {
-                self.notice = format!(
+                self.notify(format!(
                     "recording {width}x{height} at {fps} fps: {path}",
                     fps = crate::recorder::RECORDING_FPS,
                     path = recorder.path().display()
-                );
+                ));
                 self.recorder = Some(recorder);
             }
             Err(message) => self.error = Some(message),
@@ -842,7 +902,7 @@ impl App {
             return;
         }
         match std::fs::write(&path, &state) {
-            Ok(()) => self.notice = format!("saved slot {slot}: {}", path.display()),
+            Ok(()) => self.notify(format!("saved slot {slot}: {}", path.display())),
             Err(error) => self.error = Some(format!("cannot write {}: {error}", path.display())),
         }
     }
@@ -868,7 +928,7 @@ impl App {
             // contiguous and the pre-load future cannot be rewound into.
             self.rewind
                 .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
-            self.notice = format!("loaded slot {slot}: {}", path.display());
+            self.notify(format!("loaded slot {slot}: {}", path.display()));
             self.frame_dirty = true;
         } else {
             self.error = Some(format!(
@@ -892,7 +952,13 @@ impl App {
         }
         let path = self.screenshot_path();
         match write_image(&path, &frame, width, height) {
-            Ok(()) => self.notice = format!("screenshot: {}", path.display()),
+            Ok(()) => {
+                self.notify(format!("screenshot: {}", path.display()));
+                match Preview::load(&path) {
+                    Ok(preview) => self.preview = Some(preview),
+                    Err(message) => self.error = Some(message),
+                }
+            }
             Err(message) => self.error = Some(message),
         }
     }
@@ -954,9 +1020,17 @@ impl App {
             self.cheat_error = Some("open a ROM before adding cheats".to_owned());
             return;
         };
-        match cheats.add(&mut emulator.borrow_mut(), code) {
-            Ok(()) => self.cheat_error = None,
-            Err(message) => self.cheat_error = Some(message),
+        let result = cheats.add(&mut emulator.borrow_mut(), code);
+        match result {
+            Ok(()) => {
+                self.cheat_error = None;
+                self.notify(format!("cheat applied: {code}"));
+            }
+            Err(message) => {
+                self.osd
+                    .push(message.clone(), OsdKind::Error, Instant::now());
+                self.cheat_error = Some(message);
+            }
         }
     }
 
@@ -1106,27 +1180,40 @@ impl App {
             self.texture = None;
             return;
         }
-        let mut pixels = vec![egui::Color32::BLACK; width * height];
-        let mut copied = false;
-        emulator.borrow().with_pixels(|stride, source| {
+        // Copy the visible frame into the reused staging buffer, run the CPU shader on it and
+        // only then build the colour image for the texture. `Effect::None` is a no-op, so the
+        // uploaded pixels stay byte-identical to the renderer's.
+        self.frame_buffer.resize(width * height, 0);
+        let copied = emulator.borrow().with_pixels(|stride, source| {
             if source.len() < stride * height || stride < width {
-                return;
+                return false;
             }
             for y in 0..height {
-                let row = &source[y * stride..y * stride + width];
-                for (target, &pixel) in pixels[y * width..(y + 1) * width].iter_mut().zip(row) {
-                    *target = egui::Color32::from_rgb(
-                        (pixel & 0xFF) as u8,
-                        ((pixel >> 8) & 0xFF) as u8,
-                        ((pixel >> 16) & 0xFF) as u8,
-                    );
-                }
+                self.frame_buffer[y * width..(y + 1) * width]
+                    .copy_from_slice(&source[y * stride..y * stride + width]);
             }
-            copied = true;
+            true
         });
         if !copied {
             return;
         }
+        self.shader_processor.apply(
+            self.settings.shader,
+            self.settings.shader_intensity,
+            &mut self.frame_buffer[..width * height],
+            width,
+            height,
+        );
+        let pixels: Vec<egui::Color32> = self.frame_buffer[..width * height]
+            .iter()
+            .map(|&pixel| {
+                egui::Color32::from_rgb(
+                    (pixel & 0xFF) as u8,
+                    ((pixel >> 8) & 0xFF) as u8,
+                    ((pixel >> 16) & 0xFF) as u8,
+                )
+            })
+            .collect();
         self.image_size = (width, height);
         let image = egui::ColorImage::new([width, height], pixels);
         match self.texture.as_mut() {
@@ -1167,6 +1254,7 @@ impl App {
                     egui::TextStyle::Body.resolve(ui.style()),
                     egui::Color32::WHITE,
                 );
+                self.paint_osd(ui, rect);
                 return;
             }
             if self.texture.is_none() {
@@ -1177,10 +1265,39 @@ impl App {
                     egui::TextStyle::Heading.resolve(ui.style()),
                     egui::Color32::GRAY,
                 );
+                self.paint_osd(ui, rect);
                 return;
             }
             self.paint_buffer(ui, rect, true);
+            self.paint_osd(ui, rect);
         });
+    }
+
+    /// Draws the live OSD stack over the bottom-left corner of the framebuffer.
+    fn paint_osd(&self, ui: &egui::Ui, rect: egui::Rect) {
+        if self.osd.is_empty() {
+            return;
+        }
+        let painter = ui.painter();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let padding = egui::vec2(8.0, 4.0);
+        let mut bottom = rect.bottom() - 8.0;
+        for message in self.osd.messages().iter().rev() {
+            let color = match message.kind {
+                OsdKind::Info => egui::Color32::WHITE,
+                OsdKind::Warning => egui::Color32::from_rgb(0xF0, 0xC0, 0x50),
+                OsdKind::Error => egui::Color32::from_rgb(0xFF, 0x70, 0x70),
+            };
+            let galley = painter.layout_no_wrap(message.text.clone(), font.clone(), color);
+            let size = galley.size();
+            let background = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 8.0, bottom - size.y - padding.y * 2.0),
+                size + padding * 2.0,
+            );
+            painter.rect_filled(background, 4.0, egui::Color32::from_black_alpha(170));
+            painter.galley(background.min + padding, galley, color);
+            bottom = background.top() - 4.0;
+        }
     }
 
     /// Draws one machine's framebuffer centred inside `rect`.
@@ -1414,6 +1531,29 @@ impl App {
                         }
                         self.frame_dirty = true;
                     }
+                    ui.menu_button("Shader", |ui| {
+                        let current = self.settings.shader;
+                        for effect in Effect::ALL {
+                            if ui.radio(current == effect, effect.label()).clicked() {
+                                ui.close();
+                                self.set_shader(effect);
+                            }
+                        }
+                        ui.separator();
+                        let mut intensity = self.settings.shader_intensity;
+                        if ui
+                            .add_enabled(
+                                current != Effect::None,
+                                egui::Slider::new(&mut intensity, 0..=100).text("Intensity"),
+                            )
+                            .on_disabled_hover_text("select an effect first")
+                            .changed()
+                        {
+                            self.set_shader_intensity(intensity);
+                        }
+                        ui.separator();
+                        ui.small("CPU post-processing before the texture upload (no GLSL).");
+                    });
                     ui.separator();
                     if ui.button("Toggle fullscreen").clicked() {
                         ui.close();
@@ -2017,10 +2157,76 @@ impl App {
         }
     }
 
-    fn error_window(&mut self, ctx: &egui::Context) {
-        let Some(message) = self.error.clone() else {
+    /// The screenshot preview window: shows the PNG F12 just wrote and offers Save as….
+    fn preview_window(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.preview.as_mut() else {
             return;
         };
+        let mut open = true;
+        let mut save_as = false;
+        egui::Window::new("Screenshot")
+            .open(&mut open)
+            .resizable(true)
+            .show(ctx, |ui| {
+                let (width, height) = preview.size();
+                ui.horizontal(|ui| {
+                    ui.label(format!("{width}x{height}"));
+                    if ui.button("Save as…").clicked() {
+                        save_as = true;
+                    }
+                });
+                ui.small(preview.path().display().to_string());
+                let texture = preview.texture(ctx).id();
+                let available = ui.available_size();
+                let scale = (available.x / width as f32)
+                    .min(available.y / height as f32)
+                    .clamp(0.25, 4.0);
+                let size = egui::vec2(width as f32 * scale, height as f32 * scale);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().image(
+                    texture,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            });
+        if save_as {
+            let default_name = self.preview.as_ref().and_then(|preview| {
+                preview
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+            let mut dialog = rfd::FileDialog::new().add_filter("PNG image", &["png"]);
+            if let Some(name) = default_name {
+                dialog = dialog.set_file_name(name);
+            }
+            let result = dialog.save_file().and_then(|target| {
+                self.preview
+                    .as_ref()
+                    .map(|preview| preview.save_as(&target))
+            });
+            match result {
+                Some(Ok(())) => self.notify("saved screenshot copy"),
+                Some(Err(message)) => self.error = Some(message),
+                None => {}
+            }
+        }
+        if !open {
+            self.preview = None;
+        }
+    }
+
+    fn error_window(&mut self, ctx: &egui::Context) {
+        let Some(message) = self.error.clone() else {
+            self.osd_error = None;
+            return;
+        };
+        if self.osd_error.as_deref() != Some(message.as_str()) {
+            self.osd
+                .push(message.clone(), OsdKind::Error, Instant::now());
+            self.osd_error = Some(message.clone());
+        }
         egui::Window::new("Error")
             .collapsible(false)
             .resizable(false)
@@ -2119,7 +2325,8 @@ impl App {
                 ui.monospace("Ctrl+R: reset      F1-F9 / Shift+F1-F9: load/save slot");
                 ui.monospace("Ctrl+Z / Ctrl+Backspace / `: rewind one frame");
                 ui.monospace("F11: debugger window");
-                ui.monospace("F12: screenshot (PNG)");
+                ui.monospace("F12: screenshot (PNG) with preview and Save as…");
+                ui.monospace("View > Shader: CPU scanlines / LCD grid / CRT / sharp, no GLSL");
                 ui.monospace("Tools > Input remapping: rebind keyboard/controller actions");
                 ui.monospace(
                     "Tools > Scan e-Reader dotcodes: decode a card image onto the e-Reader",
@@ -2160,6 +2367,7 @@ impl eframe::App for App {
         self.handle_actions(&ctx, actions);
 
         let now = Instant::now();
+        self.osd.expire(now);
         if !self.paused && self.emulator.is_some() {
             // Fixed 60 Hz step driven by wall-clock time, so a 30 Hz UI update still runs two
             // emulated frames and a 144 Hz one still runs exactly sixty.
@@ -2199,6 +2407,7 @@ impl eframe::App for App {
         self.remap_window(&ctx);
         self.dolphin_window(&ctx);
         self.debugger_window(&ctx);
+        self.preview_window(&ctx);
         self.error_window(&ctx);
         self.about_window(&ctx);
 

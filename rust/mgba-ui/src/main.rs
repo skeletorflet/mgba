@@ -5,8 +5,9 @@
 //! audio dry run, the save-game round trip, the settings file (including the BIOS path and
 //! remapped bindings), the savestate/cheat paths, rewind determinism, the debugger (memory
 //! read/write/restore, breakpoint/watchpoint models and a single step), an IPS patch, the
-//! MBC3 RTC save suffix, the key mapper, the e-Reader dot-code scanner and a PNG screenshot,
-//! prints the frame count and exits 0 for CI.
+//! MBC3 RTC save suffix, the key mapper, the e-Reader dot-code scanner, a PNG screenshot with
+//! its preview decode, the CPU shader effects (identity, determinism and per-frame cost) and
+//! the OSD message stack, prints the frame count and exits 0 for CI.
 //!
 //! With `--features ffmpeg` the smoke run also encodes a short FFV1/Matroska recording and
 //! decodes it back, checking the frame count and dimensions. Building that feature needs the
@@ -24,6 +25,7 @@ mod app;
 mod audio;
 mod cheats;
 mod debugger;
+mod effects;
 mod emulator;
 mod ereader;
 mod gamepad;
@@ -32,8 +34,10 @@ mod gba;
 mod input;
 mod link;
 mod lua;
+mod osd;
 mod patcher;
 mod peripherals;
+mod preview;
 #[cfg(feature = "ffmpeg")]
 mod recorder;
 mod rewind;
@@ -405,6 +409,12 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     // e-Reader scanning: render a dot-code PNG from a synthetic card, decode it back and queue
     // the blocks on a synthetic e-Reader.
     ereader::smoke()?;
+    // CPU shaders: None is the raw frame, every effect is deterministic and measured.
+    effects::smoke()?;
+    // OSD stack: add, expire and cap behaviour.
+    osd::smoke()?;
+    // Screenshot preview: write a PNG, decode it back through the preview loader and copy it.
+    preview::smoke()?;
     // Rewind determinism: run 30 frames with capture, restore frame 20 and compare the
     // framebuffer hash with a fresh 20-frame run.
     rewind_check(rom, args)?;
@@ -467,6 +477,8 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             model: Some("CGB".to_owned()),
             sgb_border: true,
             rewind_frames: 300,
+            shader: effects::Effect::LcdGrid,
+            shader_intensity: 55,
             bios_path: Some("C:/bios/test-bios.bin".to_owned()),
             keyboard_bindings: vec![(0, 23), (1, 24)],
             controller_bindings: vec![(0, 0), (1, 1)],
