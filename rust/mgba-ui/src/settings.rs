@@ -33,6 +33,7 @@
 //! The binding lines are `slot:key` pairs for the game input map, stored in the order the
 //! remap window writes them; an empty list means the SDL 2 defaults.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::effects::Effect;
@@ -80,6 +81,43 @@ impl GbaRenderer {
             Self::Software => "Software",
             Self::OpenGl => "OpenGL",
         }
+    }
+}
+
+/// The per-cartridge overrides edited in `Tools > Overrides…`.
+///
+/// Keys are the override database keys mGBA uses: `gba:AGFE` for a Game Boy Advance game code
+/// and `gb:1A2B3C4D` for the CRC32 of a Game Boy cartridge header. Every field is optional; a
+/// missing field leaves the shipped override (or the core default) alone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RomOverride {
+    /// `savetype` spelling (`SRAM`, `FLASH1M`, `EEPROM`, …); `None` keeps the shipped value.
+    pub save_type: Option<String>,
+    /// `hardware` bit mask (`HW_*`); `None` keeps the shipped value.
+    pub hardware: Option<u32>,
+    /// Idle loop address; `None` keeps the shipped value.
+    pub idle_loop: Option<u32>,
+    /// Whether to enable the VBA GPIO compatibility bug.
+    pub vba_bug: bool,
+    /// Forced Game Boy model.
+    pub model: Option<String>,
+    /// Forced memory bank controller id.
+    pub mbc: Option<i32>,
+    /// Boot ROM image used for this cartridge, overriding the global BIOS path.
+    pub bios: Option<String>,
+}
+
+impl RomOverride {
+    /// Whether nothing is overridden.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.save_type.is_none()
+            && self.hardware.is_none()
+            && self.idle_loop.is_none()
+            && !self.vba_bug
+            && self.model.is_none()
+            && self.mbc.is_none()
+            && self.bios.is_none()
     }
 }
 
@@ -137,6 +175,10 @@ pub struct Settings {
     pub audio_channels_gba: Vec<u32>,
     /// Disabled Game Boy audio channel ids.
     pub audio_channels_gb: Vec<u32>,
+    /// Directory `.sav` files are written to; `None` keeps them next to the ROM.
+    pub save_directory: Option<String>,
+    /// Per-cartridge overrides, keyed by the override database key.
+    pub overrides: BTreeMap<String, RomOverride>,
 }
 
 /// How many cartridges the recent list keeps (`ConfigController::MRU_LIST_SIZE`).
@@ -174,6 +216,8 @@ impl Default for Settings {
             video_layers_gb: Vec::new(),
             audio_channels_gba: Vec::new(),
             audio_channels_gb: Vec::new(),
+            save_directory: None,
+            overrides: BTreeMap::new(),
         }
     }
 }
@@ -289,6 +333,37 @@ impl Settings {
                 "videoLayersGb" => settings.video_layers_gb = parse_ids(value),
                 "audioChannelsGba" => settings.audio_channels_gba = parse_ids(value),
                 "audioChannelsGb" => settings.audio_channels_gb = parse_ids(value),
+                "saveDirectory" => {
+                    let value = value.trim();
+                    settings.save_directory = (!value.is_empty()).then(|| value.to_owned());
+                }
+                key if key.starts_with("override.") => {
+                    let Some((cartridge, field)) = key["override.".len()..].rsplit_once('.') else {
+                        continue;
+                    };
+                    let entry = settings.overrides.entry(cartridge.to_owned()).or_default();
+                    match field {
+                        "savetype" => {
+                            let value = value.trim().to_ascii_uppercase();
+                            entry.save_type =
+                                (!value.is_empty() && value != "AUTO").then_some(value);
+                        }
+                        "hardware" => {
+                            entry.hardware = parse_unsigned(value).map(|bits| bits as u32)
+                        }
+                        "idleLoop" => {
+                            entry.idle_loop = parse_unsigned(value).map(|bits| bits as u32)
+                        }
+                        "vbaBug" => entry.vba_bug = truthy(value),
+                        "model" => entry.model = normalise_override_model(value),
+                        "mbc" => entry.mbc = value.trim().parse().ok(),
+                        "bios" => {
+                            let value = value.trim();
+                            entry.bios = (!value.is_empty()).then(|| value.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -343,6 +418,32 @@ impl Settings {
         if let Some(bios) = self.bios_path.as_deref() {
             text.push_str(&format!("bios={bios}\n"));
         }
+        if let Some(directory) = self.save_directory.as_deref() {
+            text.push_str(&format!("saveDirectory={directory}\n"));
+        }
+        for (cartridge, entry) in &self.overrides {
+            if let Some(save_type) = entry.save_type.as_deref() {
+                text.push_str(&format!("override.{cartridge}.savetype={save_type}\n"));
+            }
+            if let Some(hardware) = entry.hardware {
+                text.push_str(&format!("override.{cartridge}.hardware={hardware}\n"));
+            }
+            if let Some(idle_loop) = entry.idle_loop {
+                text.push_str(&format!("override.{cartridge}.idleLoop={idle_loop}\n"));
+            }
+            if entry.vba_bug {
+                text.push_str(&format!("override.{cartridge}.vbaBug=1\n"));
+            }
+            if let Some(model) = entry.model.as_deref() {
+                text.push_str(&format!("override.{cartridge}.model={model}\n"));
+            }
+            if let Some(mbc) = entry.mbc {
+                text.push_str(&format!("override.{cartridge}.mbc={mbc}\n"));
+            }
+            if let Some(bios) = entry.bios.as_deref() {
+                text.push_str(&format!("override.{cartridge}.bios={bios}\n"));
+            }
+        }
         if !self.keyboard_bindings.is_empty() {
             text.push_str(&format!(
                 "keyboard={}\n",
@@ -356,6 +457,31 @@ impl Settings {
             ));
         }
         text
+    }
+
+    /// The override for `cartridge`, when one was saved.
+    #[must_use]
+    pub fn rom_override(&self, cartridge: &str) -> Option<&RomOverride> {
+        self.overrides.get(cartridge)
+    }
+
+    /// The override for `cartridge`, creating an empty one.
+    pub fn rom_override_mut(&mut self, cartridge: &str) -> &mut RomOverride {
+        self.overrides.entry(cartridge.to_owned()).or_default()
+    }
+
+    /// Removes the override for `cartridge`.
+    pub fn clear_rom_override(&mut self, cartridge: &str) {
+        self.overrides.remove(cartridge);
+    }
+
+    /// The per-cartridge BIOS path, falling back to the global one.
+    #[must_use]
+    pub fn bios_for(&self, cartridge: Option<&str>) -> Option<&str> {
+        cartridge
+            .and_then(|cartridge| self.overrides.get(cartridge))
+            .and_then(|entry| entry.bios.as_deref())
+            .or(self.bios_path.as_deref())
     }
 
     /// Records `path` as the newest cartridge in [`Settings::recent_roms`].
@@ -422,6 +548,25 @@ fn normalise_model(value: &str) -> Option<String> {
         "DMG" | "MGB" | "SGB" | "CGB" | "AGB" => Some(value),
         _ => None,
     }
+}
+
+/// Uppercases a model name, accepting the Game Boy override spellings.
+fn normalise_override_model(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_uppercase();
+    match value.as_str() {
+        "DMG" | "MGB" | "SGB" | "SGB2" | "CGB" | "SCGB" | "AGB" => Some(value),
+        _ => None,
+    }
+}
+
+/// Parses a decimal or `0x`-prefixed unsigned integer.
+fn parse_unsigned(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let (digits, radix) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .map_or((value, 10), |digits| (digits, 16));
+    u64::from_str_radix(digits, radix).ok()
 }
 
 /// Parses a `|`-separated list of cartridge paths, dropping empty entries.
@@ -503,6 +648,19 @@ mod tests {
             video_layers_gb: vec![1],
             audio_channels_gba: vec![3],
             audio_channels_gb: vec![0],
+            save_directory: Some("C:/saves".to_owned()),
+            overrides: BTreeMap::from([(
+                "gba:AGFE".to_owned(),
+                RomOverride {
+                    save_type: Some("FLASH1M".to_owned()),
+                    hardware: Some(1),
+                    idle_loop: Some(0x0800_0000),
+                    vba_bug: true,
+                    model: None,
+                    mbc: None,
+                    bios: Some("C:/bios/gba_bios.bin".to_owned()),
+                },
+            )]),
         };
         assert_eq!(Settings::parse(&settings.to_ini()), settings);
     }

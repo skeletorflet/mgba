@@ -36,8 +36,11 @@ mod gba_gl;
 mod gpu;
 mod input;
 mod link;
+mod log_view;
 mod lua;
+mod memory_view;
 mod osd;
+mod overrides_dialog;
 mod patcher;
 mod peripherals;
 mod preview;
@@ -45,8 +48,11 @@ mod preview;
 mod recorder;
 mod rewind;
 mod rtc;
+mod save_view;
 mod settings;
+mod settings_dialog;
 mod states;
+mod video_view;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -165,6 +171,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() -> ExitCode {
+    log_view::install();
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) if message.is_empty() => {
@@ -481,6 +488,13 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     osd::smoke()?;
     // Screenshot preview: write a PNG, decode it back through the preview loader and copy it.
     preview::smoke()?;
+    // Memory search/dump, palette decoding, tile PNG export, settings and overrides.
+    memory_view::smoke(&core)?;
+    video_view::smoke()?;
+    settings_dialog::smoke()?;
+    overrides_dialog::smoke()?;
+    log_view::smoke()?;
+    save_view::smoke()?;
     // Rewind determinism: run 30 frames with capture, restore frame 20 and compare the
     // framebuffer hash with a fresh 20-frame run.
     rewind_check(rom, args)?;
@@ -561,6 +575,8 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             video_layers_gb: vec![1],
             audio_channels_gba: vec![3],
             audio_channels_gb: vec![0],
+            save_directory: None,
+            overrides: Default::default(),
         };
         expected.save_to(&path)?;
         let loaded = settings::Settings::load_from(&path);
@@ -677,6 +693,28 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             return Err("the core rejected the post-cheat restore state".to_owned());
         }
         println!("cheats: add/disable/enable/apply/remove ok");
+    }
+
+    // Per-cartridge overrides: apply a forced save type (GBA) or the shipped database (GB),
+    // reset through the core and confirm the machine still advances a frame.
+    {
+        let mut settings = Settings::default();
+        let key = core.borrow_mut().override_key();
+        if let Some(key) = key {
+            if key.starts_with("gba:") {
+                settings.rom_override_mut(&key).save_type = Some("SRAM".to_owned());
+            }
+            if !overrides_dialog::apply(&mut core.borrow_mut(), &settings) {
+                return Err(format!("the core rejected the override for {key}"));
+            }
+            let before = core.borrow().frame_counter();
+            core.borrow_mut().run_frame();
+            let after = core.borrow().frame_counter();
+            if after == before {
+                return Err("the machine did not advance after applying an override".to_owned());
+            }
+            println!("overrides: applied and reset for {key}");
+        }
     }
 
     let mut frame = vec![0u32; width * height];

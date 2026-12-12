@@ -17,14 +17,20 @@ use crate::emulator::{Emulator, PlatformKind, RomInfo, write_image};
 use crate::gamepad::Gamepad;
 use crate::input::{Input, map_key};
 use crate::link::{LinkSession, player2_keys};
+use crate::log_view::LogViewer;
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
+use crate::memory_view::MemoryViewer;
 use crate::osd::{Kind as OsdKind, Osd};
+use crate::overrides_dialog::OverridesDialog;
 use crate::preview::Preview;
 #[cfg(feature = "ffmpeg")]
 use crate::recorder::Recorder;
 use crate::rewind::Rewind;
+use crate::save_view::SaveTools;
 use crate::settings::{GbaRenderer, Settings};
+use crate::settings_dialog::{Action as SettingsAction, SettingsDialog};
 use crate::states;
+use crate::video_view::{AssetViewer, PaletteViewer};
 
 /// One 60 Hz emulated frame.
 const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
@@ -162,6 +168,16 @@ fn set_disabled(ids: &mut Vec<u32>, id: usize, enabled: bool) {
 }
 
 /// Applies the persisted layer/channel switches to a freshly loaded machine.
+/// The `.sav` path for `rom`, honouring the configured save directory.
+fn save_path_for(settings: &Settings, rom: &Path) -> PathBuf {
+    if let Some(directory) = settings.save_directory.as_deref().map(Path::new) {
+        let mut name = rom.file_stem().unwrap_or_default().to_os_string();
+        name.push(".sav");
+        return directory.join(name);
+    }
+    rom.with_extension("sav")
+}
+
 fn apply_core_toggles(settings: &Settings, emulator: &mut Emulator) {
     let (layers, channels) = match emulator.kind() {
         PlatformKind::Gb => (&settings.video_layers_gb, &settings.audio_channels_gb),
@@ -363,6 +379,15 @@ pub struct App {
     link_size: (usize, usize),
     link_dirty: bool,
     link_keys: u32,
+    /// Asset and memory viewers.
+    palette_viewer: PaletteViewer,
+    tile_viewer: AssetViewer,
+    map_viewer: AssetViewer,
+    memory_viewer: MemoryViewer,
+    settings_dialog: SettingsDialog,
+    overrides_dialog: OverridesDialog,
+    log_viewer: LogViewer,
+    save_tools: SaveTools,
     #[cfg(feature = "ffmpeg")]
     recorder: Option<Recorder>,
 }
@@ -479,9 +504,18 @@ impl App {
             link_size: (160, 144),
             link_dirty: false,
             link_keys: 0,
+            palette_viewer: PaletteViewer::default(),
+            tile_viewer: AssetViewer::tiles(),
+            map_viewer: AssetViewer::map(),
+            memory_viewer: MemoryViewer::default(),
+            settings_dialog: SettingsDialog::new(),
+            overrides_dialog: OverridesDialog::default(),
+            log_viewer: LogViewer::default(),
+            save_tools: SaveTools::default(),
             #[cfg(feature = "ffmpeg")]
             recorder: None,
         };
+        crate::log_view::install();
         if let Some(emulator) = initial {
             app.install(emulator, rom_path);
         }
@@ -510,6 +544,12 @@ impl App {
         if self.sgb_border {
             emulator.set_sgb_border(true);
         }
+        // The override databases are applied at reset, like mGBA's `GBAOverrideApply`.
+        let overridden = crate::overrides_dialog::apply(&mut emulator, &self.settings);
+        apply_core_toggles(&self.settings, &mut emulator);
+        if self.sgb_border {
+            emulator.set_sgb_border(true);
+        }
         self.cheats = Some(Cheats::new(emulator.kind()));
         self.debugger.reset(emulator.kind());
         self.rom_path = rom_path;
@@ -531,6 +571,8 @@ impl App {
         self.blend_previous.clear();
         self.preview = None;
         self.state_browser = None;
+        self.memory_viewer.reset();
+        self.overrides_dialog.open = false;
         self.show_printer = false;
         self.osd.clear();
         self.osd_error = None;
@@ -546,6 +588,9 @@ impl App {
         self.frameskip_counter = 0;
         self.start_audio();
         self.load_save_file();
+        if overridden {
+            self.notice = format!("{} (cartridge overrides applied)", self.notice);
+        }
     }
 
     /// Starts (or restarts) the audio pipeline for the current machine.
@@ -573,7 +618,10 @@ impl App {
     /// Loads `<rom>.sav`, if it exists, into the freshly installed machine.
     fn load_save_file(&mut self) {
         self.last_save = None;
-        self.save_path = self.rom_path.as_ref().map(|rom| rom.with_extension("sav"));
+        self.save_path = self
+            .rom_path
+            .as_ref()
+            .map(|rom| save_path_for(&self.settings, rom));
         self.last_save_check = Instant::now();
         let Some(path) = self.save_path.clone() else {
             return;
@@ -606,6 +654,11 @@ impl App {
         };
         if self.last_save.as_ref() == Some(&bytes) {
             return;
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
         match std::fs::write(&path, &bytes) {
             Ok(()) => {
@@ -655,6 +708,8 @@ impl App {
         self.blend_previous.clear();
         self.preview = None;
         self.state_browser = None;
+        self.memory_viewer.reset();
+        self.overrides_dialog.open = false;
         self.rom_info = None;
         self.printer_preview = None;
         self.show_printer = false;
@@ -685,7 +740,7 @@ impl App {
         let save = self
             .save_path
             .clone()
-            .unwrap_or_else(|| rom.with_extension("sav"));
+            .unwrap_or_else(|| save_path_for(&self.settings, &rom));
         self.rom_info = Some(RomInfoView { info, rom, save });
     }
 
@@ -1361,7 +1416,12 @@ impl App {
                 Err(message) => warnings.push(message),
             }
         }
-        let mut bios = match self.settings.bios_path.as_deref().map(Path::new) {
+        let override_key = crate::overrides_dialog::rom_key(&rom);
+        let bios_path = self
+            .settings
+            .bios_for(override_key.as_deref())
+            .map(str::to_owned);
+        let mut bios = match bios_path.as_deref().map(Path::new) {
             Some(path) => match Emulator::read_bios(path) {
                 Ok(bios) => Some(bios),
                 Err(message) => {
@@ -2774,6 +2834,82 @@ impl App {
                         self.remap_message.clear();
                         self.build_remap_menu();
                     }
+                    ui.separator();
+                    if ui.button("Settings…").clicked() {
+                        ui.close();
+                        self.settings_dialog.open(&self.settings);
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Overrides…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.overrides_dialog
+                            .open(self.emulator.as_ref(), &self.settings);
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Memory viewer…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.memory_viewer.open_memory();
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("I/O registers…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.memory_viewer.open_io();
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Memory access log…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.memory_viewer.open_access();
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Palette viewer…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.palette_viewer.open = true;
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Tile viewer…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.tile_viewer.open = true;
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Map viewer…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.map_viewer.open = true;
+                    }
+                    if ui.button("Log viewer…").clicked() {
+                        ui.close();
+                        self.log_viewer.open = true;
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Save converter / GameShark…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.save_tools.open = true;
+                    }
+                    ui.separator();
                     if ui
                         .add_enabled(loaded, egui::Button::new("Run Lua script…"))
                         .clicked()
@@ -3091,6 +3227,66 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Applies a settings draft returned by the settings dialog.
+    fn apply_settings(&mut self, ctx: &egui::Context, settings: Settings) {
+        let previous = std::mem::replace(&mut self.settings, settings);
+        let reload = previous.model != self.settings.model
+            || previous.bios_path != self.settings.bios_path
+            || previous.save_directory != self.settings.save_directory;
+        let renderer_changed = previous.gba_renderer != self.settings.gba_renderer;
+        let rewind_changed = previous.rewind_frames != self.settings.rewind_frames;
+        let scale_changed = previous.scale != self.settings.scale;
+        self.settings_dirty = true;
+        self.frame_dirty = true;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_volume(self.settings.volume);
+        }
+        self.update_audio_mute();
+        if renderer_changed {
+            self.apply_gba_renderer();
+        }
+        if rewind_changed {
+            self.rewind = Rewind::new(self.settings.rewind_frames as usize);
+            if let Some(emulator) = self.emulator.as_ref() {
+                self.rewind
+                    .reset(&mut emulator.borrow_mut(), self.frames_run as u32);
+            }
+        }
+        if scale_changed && let Some(scale) = self.settings.scale {
+            self.set_scale(ctx, scale);
+        }
+        if reload {
+            self.reload_current();
+        }
+        self.notify("settings applied");
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if let SettingsAction::Apply(settings) = self.settings_dialog.window(ctx) {
+            self.apply_settings(ctx, *settings);
+        }
+    }
+
+    fn overrides_window(&mut self, ctx: &egui::Context) {
+        if self
+            .overrides_dialog
+            .window(ctx, &mut self.settings, self.emulator.as_ref())
+        {
+            self.settings_dirty = true;
+            self.reload_current();
+        }
+    }
+
+    fn tools_windows(&mut self, ctx: &egui::Context) {
+        self.memory_viewer.window(ctx, self.emulator.as_ref());
+        self.palette_viewer.window(ctx, self.emulator.as_ref());
+        self.tile_viewer.window(ctx, self.emulator.as_ref());
+        self.map_viewer.window(ctx, self.emulator.as_ref());
+        self.log_viewer.window(ctx);
+        self.save_tools
+            .window(ctx, self.emulator.as_ref(), &mut self.cheats);
     }
 
     fn debugger_window(&mut self, ctx: &egui::Context) {
@@ -4005,6 +4201,9 @@ impl eframe::App for App {
         self.status_bar(root);
         self.view(root);
         self.cheats_window(&ctx);
+        self.settings_window(&ctx);
+        self.overrides_window(&ctx);
+        self.tools_windows(&ctx);
         self.remap_window(&ctx);
         self.dolphin_window(&ctx);
         self.debugger_window(&ctx);

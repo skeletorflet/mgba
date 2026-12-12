@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "ab_glyph"
+version = "0.2.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "owned_ttf_parser",
+]
+
+[[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "accesskit"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -385,6 +401,13 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "mgba-util",
+]
+
+[[package]]
+name = "core-log"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -1046,6 +1069,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-sharkport"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "gba-sio"
 version = "0.1.0"
 dependencies = [
@@ -1269,7 +1299,7 @@ dependencies = [
  "byteorder-lite",
  "moxcms",
  "num-traits",
- "png",
+ "png 0.18.1",
 ]
 
 [[package]]
@@ -1524,6 +1554,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59dbb09ed53f8e4f314e353dc6c1853ae5b4c480a668a422657804a544ea9f65"
 
 [[package]]
+name = "mem-search"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1543,6 +1580,7 @@ dependencies = [
  "arm-core",
  "arm-decoder",
  "arm-isa",
+ "core-log",
  "cpal",
  "debugger-tools",
  "eframe",
@@ -1551,6 +1589,8 @@ dependencies = [
  "frontend-input",
  "gb-core",
  "gb-machine",
+ "gb-mbc",
+ "gb-overrides",
  "gb-peripherals",
  "gb-software-renderer",
  "gb-video",
@@ -1561,17 +1601,22 @@ dependencies = [
  "gba-ereader",
  "gba-gl-renderer",
  "gba-memory",
+ "gba-overrides",
+ "gba-savedata",
+ "gba-sharkport",
  "gba-sio",
  "gba-software-renderer",
  "gba-video",
  "gdb-stub",
  "gilrs",
+ "mem-search",
  "patch",
- "png",
+ "png 0.18.1",
  "rfd",
  "scripting",
  "sio-drivers",
  "sm83-decoder",
+ "util-image",
 ]
 
 [[package]]
@@ -2097,6 +2142,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "owned_ttf_parser"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
+dependencies = [
+ "ttf-parser",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2182,6 +2236,19 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "png"
+version = "0.17.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526"
+dependencies = [
+ "bitflags 1.3.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "png"
@@ -2724,6 +2791,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 
 [[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2746,6 +2819,15 @@ name = "unicode-segmentation"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "util-image"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "cc",
+ "png 0.17.16",
+]
 
 [[package]]
 name = "uuid"

@@ -24,6 +24,7 @@ path = "src/main.rs"
 arm-core = { path = "../ports/arm-core" }
 arm-decoder = { path = "../ports/arm-decoder" }
 arm-isa = { path = "../ports/arm-isa" }
+core-log = { path = "../ports/core-log" }
 cpal = "0.18.2"
 debugger-tools = { path = "../ports/debugger-tools" }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
@@ -32,6 +33,8 @@ feature-gui = { path = "../ports/feature-gui" }
 frontend-input = { path = "../ports/frontend-input" }
 gb-core = { path = "../ports/gb-core" }
 gb-machine = { path = "../ports/gb-machine" }
+gb-mbc = { path = "../ports/gb-mbc" }
+gb-overrides = { path = "../ports/gb-overrides" }
 gb-peripherals = { path = "../ports/gb-peripherals" }
 gb-software-renderer = { path = "../ports/gb-software-renderer" }
 gb-video = { path = "../ports/gb-video" }
@@ -40,6 +43,9 @@ gba-bios = { path = "../ports/gba-bios" }
 gba-cart-hardware = { path = "../ports/gba-cart-hardware" }
 gba-cheats = { path = "../ports/gba-cheats" }
 gba-core = { path = "../ports/gba-core" }
+gba-overrides = { path = "../ports/gba-overrides" }
+gba-savedata = { path = "../ports/gba-savedata" }
+gba-sharkport = { path = "../ports/gba-sharkport" }
 gba-ereader = { path = "../ports/gba-ereader" }
 gba-gl-renderer = { path = "../ports/gba-gl-renderer" }
 gba-sio = { path = "../ports/gba-sio" }
@@ -47,12 +53,14 @@ gba-memory = { path = "../ports/gba-memory" }
 gba-software-renderer = { path = "../ports/gba-software-renderer" }
 gba-video = { path = "../ports/gba-video" }
 gdb-stub = { path = "../ports/gdb-stub" }
+mem-search = { path = "../ports/mem-search" }
 patch = { path = "../ports/patch" }
 png = "0.18"
 rfd = "0.17"
 scripting = { path = "../ports/scripting" }
 sio-drivers = { path = "../ports/sio-drivers" }
 sm83-decoder = { path = "../ports/sm83-decoder" }
+util-image = { path = "../ports/util-image" }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

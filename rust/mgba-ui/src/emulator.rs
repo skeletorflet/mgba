@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
+use gb_overrides::Override as GbOverride;
 use gba_core::GbaCore;
+use gba_overrides::Override as GbaOverride;
 use scripting::{
     Checksum, ChecksumType, GameInfo, MemoryBlock, MemoryBlockFlags, Platform as ScriptPlatform,
 };
@@ -61,6 +63,21 @@ pub struct RomInfo {
     pub md5: Option<[u8; 16]>,
     /// SHA-1 digest of the ROM image.
     pub sha1: Option<[u8; 20]>,
+}
+
+/// The video memory, palette and I/O block behind the tile, palette and I/O viewers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoSnapshot {
+    /// Which core produced the snapshot.
+    pub platform: PlatformKind,
+    /// Video RAM (Game Boy Advance: 96 KiB; Game Boy: both 8 KiB banks).
+    pub vram: Vec<u8>,
+    /// Raw palette entries in the cores' RGB555 order.
+    pub palette: Vec<u16>,
+    /// The I/O block: Game Boy Advance words are little-endian, Game Boy is bytes from 0xFF00.
+    pub io: Vec<u8>,
+    /// Whether the Game Boy is running in Color mode.
+    pub cgb: bool,
 }
 
 /// A loaded machine.
@@ -882,6 +899,103 @@ impl Emulator {
                     segment_start: block.segment_start,
                 })
                 .collect(),
+        }
+    }
+
+    /// Copies one memory block by id, for the memory viewer, search and access log.
+    pub fn memory_block(&mut self, id: usize) -> Option<Vec<u8>> {
+        match self {
+            Self::Gb(session) => {
+                let id = u32::try_from(id).ok()?;
+                session.core.get_memory_block(id).map(|(bytes, _)| bytes)
+            }
+            Self::Gba(session) => session
+                .core
+                .get_memory_block(id)
+                .map(|(bytes, _)| bytes.to_vec()),
+        }
+    }
+
+    /// Snapshots the memory the asset viewers decode.
+    pub fn video_snapshot(&mut self) -> Option<VideoSnapshot> {
+        match self {
+            Self::Gb(session) => {
+                let system = session.core.system()?;
+                Some(VideoSnapshot {
+                    platform: PlatformKind::Gb,
+                    vram: system.vram.to_vec(),
+                    palette: system.video.palette.to_vec(),
+                    io: system.io.to_vec(),
+                    cgb: system.model.is_cgb(),
+                })
+            }
+            Self::Gba(session) => {
+                let system = session.core.system()?;
+                let io = system
+                    .host()
+                    .io
+                    .io()
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect();
+                Some(VideoSnapshot {
+                    platform: PlatformKind::Gba,
+                    vram: system.host().vram.clone(),
+                    palette: system
+                        .host()
+                        .pram
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| u16::from_le_bytes(*bytes))
+                        .collect(),
+                    io,
+                    cgb: false,
+                })
+            }
+        }
+    }
+
+    /// The key the override database uses for this cartridge: `gba:AGFE` or `gb:........`.
+    pub fn override_key(&mut self) -> Option<String> {
+        match self {
+            Self::Gb(session) => {
+                let system = session.core.system()?;
+                let header = system.rom.get(0x100..0x150)?;
+                Some(format!("gb:{:08X}", gb_machine::crc32(header)))
+            }
+            Self::Gba(session) => {
+                let system = session.core.system()?;
+                let code = system.host().rom.get(0xAC..0xB0)?;
+                Some(format!(
+                    "gba:{}",
+                    code.iter()
+                        .map(|&byte| char::from(byte))
+                        .collect::<String>()
+                ))
+            }
+        }
+    }
+
+    /// Replaces this machine's Game Boy Advance override and resets it.
+    pub fn apply_gba_override(&mut self, override_: GbaOverride) -> bool {
+        if let Self::Gba(session) = self {
+            session.core.set_override(override_);
+            session.core.reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replaces this machine's Game Boy override and resets it.
+    pub fn apply_gb_override(&mut self, override_: GbOverride) -> bool {
+        if let Self::Gb(session) = self {
+            session.core.set_override(override_);
+            session.core.reset();
+            true
+        } else {
+            false
         }
     }
 
