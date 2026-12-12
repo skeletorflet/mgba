@@ -266,6 +266,17 @@ impl GbRunner {
         self.cheats.apply(&mut self.core);
     }
 
+    /// The video frame counter the debugger uses to detect a completed frame while stepping.
+    #[must_use]
+    pub fn frame_counter(&self) -> u32 {
+        self.core.frame_counter()
+    }
+
+    /// Applies the cheat codes for the frame that just finished.
+    pub fn apply_cheats(&mut self) {
+        self.cheats.apply(&mut self.core);
+    }
+
     pub fn set_keys(&mut self, keys: u32) {
         self.core.set_keys(keys);
     }

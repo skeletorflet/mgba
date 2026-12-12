@@ -20,7 +20,7 @@ use sdl2::VideoSubsystem;
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Texture, WindowCanvas};
-use sdl2::video::{FullscreenType, GLContext, Window, WindowBuilder};
+use sdl2::video::{FullscreenType, GLContext, GLProfile, Window, WindowBuilder};
 
 use crate::GlFrame;
 use crate::frame_to_rgb565;
@@ -233,7 +233,16 @@ impl GlPresenter {
         title: &str,
         base: (u32, u32),
         viewport: Viewport,
+        es: bool,
     ) -> Result<Self, String> {
+        if es {
+            // `SDL_GL_CONTEXT_PROFILE_ES` + ES 2.0, the attributes the C `BUILD_GLES2` build
+            // implies. They must be set before the window is created; a driver without ES
+            // support fails the context creation below rather than silently giving desktop GL.
+            let attributes = video.gl_attr();
+            attributes.set_context_profile(GLProfile::GLES);
+            attributes.set_context_version(2, 0);
+        }
         let (width, height) = viewport.window_size(base);
         let window = WindowBuilder::new(video, title, width, height)
             .position_centered()
@@ -523,11 +532,39 @@ impl Video {
         scale: u32,
         fullscreen: bool,
     ) -> Result<Self, String> {
+        Self::new_gl_profile(video, title, base, scale, fullscreen, false)
+    }
+
+    /// Creates the OpenGL presentation path, explicitly requesting an OpenGL ES 2 profile.
+    ///
+    /// This is the `BUILD_GLES2` path: `gles2-sdl.c` links GLES and the renderer selects its ES
+    /// shaders from `GL_VERSION`. SDL rejects the context when the driver has no ES support,
+    /// which the caller turns into the same software fallback as any other GL failure.
+    pub fn new_gl_es(
+        video: &VideoSubsystem,
+        title: &str,
+        base: (u32, u32),
+        scale: u32,
+        fullscreen: bool,
+    ) -> Result<Self, String> {
+        Self::new_gl_profile(video, title, base, scale, fullscreen, true)
+    }
+
+    fn new_gl_profile(
+        video: &VideoSubsystem,
+        title: &str,
+        base: (u32, u32),
+        scale: u32,
+        fullscreen: bool,
+        es: bool,
+    ) -> Result<Self, String> {
         let viewport = Viewport {
             scale: clamped_scale(i32::try_from(scale).unwrap_or(1)),
             fullscreen,
         };
-        Ok(Self::Gl(GlPresenter::new(video, title, base, viewport)?))
+        Ok(Self::Gl(GlPresenter::new(
+            video, title, base, viewport, es,
+        )?))
     }
 
     /// The glow context for the GBA GL renderer, when GL presentation was selected.

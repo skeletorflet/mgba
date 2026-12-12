@@ -19,9 +19,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mgba_sdl::audio::Audio;
 use mgba_sdl::cheats;
 use mgba_sdl::cli::{Parsed, parse_args, usage_text};
-use mgba_sdl::debugger::{self, CLIDebugger};
+use mgba_sdl::debugger::{self, Debugger};
 use mgba_sdl::input::{Bindings, KeyAction, classify};
-use mgba_sdl::players::{GbRumbleSink, Players, Rotation, RumbleSink};
+use mgba_sdl::players::{GbRumbleSink, Players, Rotation, RotationConfig, RumbleSink};
 use mgba_sdl::video::{Video, clamped_scale};
 use mgba_sdl::{Core, RumbleSinkKind, save_frame_png};
 use sdl2::event::Event;
@@ -67,13 +67,21 @@ fn run(parsed: &Parsed) -> Result<(), String> {
         .ok_or_else(|| "no ROM given".to_owned())?;
     let mut rom =
         std::fs::read(&rom_path).map_err(|error| format!("could not read {rom_path}: {error}"))?;
-    if let Some(path) = parsed.arguments.patch.as_deref() {
-        match std::fs::read(path) {
+    // `mArgumentsApplyFileLoads`: an explicit `-p`, otherwise `mCoreAutoloadPatch`'s sibling
+    // `.bps`/`.ups`/`.ips`. An unreadable explicit patch does not fall back, as in C.
+    let patch_path = parsed
+        .arguments
+        .patch
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| mgba_sdl::autoload_patch(&rom_path));
+    if let Some(path) = patch_path {
+        match std::fs::read(&path) {
             Ok(bytes) => match mgba_sdl::apply_patch(rom.clone(), &bytes) {
                 Ok(patched) => rom = patched,
-                Err(error) => eprintln!("patch {path} was rejected: {error:?}"),
+                Err(error) => eprintln!("patch {} was rejected: {error:?}", path.display()),
             },
-            Err(error) => eprintln!("could not read patch {path}: {error}"),
+            Err(error) => eprintln!("could not read patch {}: {error}", path.display()),
         }
     }
     let (config, options) = parsed.config();
@@ -105,7 +113,7 @@ fn run(parsed: &Parsed) -> Result<(), String> {
     let mut event_pump = sdl.event_pump()?;
 
     let players = Rc::new(RefCell::new(Players::open(&sdl)));
-    install_peripherals(&core, &players);
+    install_peripherals(&core, &players, &config);
 
     let base = core.borrow().dimensions();
     let max = core.borrow().max_dimensions();
@@ -119,7 +127,7 @@ fn run(parsed: &Parsed) -> Result<(), String> {
         max,
         scale,
         fullscreen,
-        parsed.gl,
+        gl_request(parsed),
     )?;
     // Releases the GBA GL renderer before the presenter (and its context) is dropped, even on
     // an early error return.
@@ -278,7 +286,12 @@ fn run(parsed: &Parsed) -> Result<(), String> {
             }
         }
 
-        core.borrow_mut().run_frame();
+        // The debugger drives the frame while breakpoints, watchpoints or a trace need the
+        // per-instruction stepping loop; otherwise this is a plain `core->runFrame()`.
+        match debugger.as_mut() {
+            Some(debugger) => debugger.run_frame(&core),
+            None => core.borrow_mut().run_frame(),
+        }
         frames += 1;
         step = false;
         present(&mut video, &core.borrow(), paused)?;
@@ -345,14 +358,65 @@ fn run(parsed: &Parsed) -> Result<(), String> {
 
 /// Installs the rotation source and rumble sink matching the loaded core, like `main.c`'s
 /// `setPeripheral(mPERIPH_RUMBLE, ...)` and the SDL player's rotation hooks.
-fn install_peripherals(core: &Rc<RefCell<Core>>, players: &Rc<RefCell<Players>>) {
+fn install_peripherals(
+    core: &Rc<RefCell<Core>>,
+    players: &Rc<RefCell<Players>>,
+    config: &core_config::CoreConfig,
+) {
+    // `mSDLPlayerLoadConfig`: read the first joystick's `gba.input-profile.<GUID>` axes, with
+    // `mSDLJoystickLoad`'s fallbacks. Without a joystick the attach-time defaults stand.
+    let rotation = {
+        let players = players.borrow();
+        RotationConfig::from_config(
+            config,
+            players.profile_guid().as_deref(),
+            players.num_axes(),
+        )
+    };
     let mut core = core.borrow_mut();
-    core.set_rotation_source(Some(Box::new(Rotation::new(Rc::clone(players)))));
+    core.set_rotation_source(Some(Box::new(Rotation::with_config(
+        Rc::clone(players),
+        rotation,
+    ))));
     let sink = match &*core {
         Core::Gba(_) => RumbleSinkKind::Gba(Box::new(RumbleSink::new(Rc::clone(players)))),
         Core::Gb(_) => RumbleSinkKind::Gb(Box::new(GbRumbleSink::new(Rc::clone(players)))),
     };
     core.set_rumble(sink);
+}
+
+/// Which GL context the run asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlRequest {
+    /// Software presentation only.
+    None,
+    /// Desktop OpenGL (`--gl`).
+    Gl,
+    /// OpenGL ES 2 (`--gles` or `MGBA_SDL_GLES`).
+    Gles,
+}
+
+/// The GL request from `--gl`/`--gles` and the environment.
+fn gl_request(parsed: &Parsed) -> GlRequest {
+    if gles_requested(parsed) {
+        GlRequest::Gles
+    } else if parsed.gl {
+        GlRequest::Gl
+    } else {
+        GlRequest::None
+    }
+}
+
+/// Whether the run asks for an OpenGL ES context: `--gles`, or `MGBA_SDL_GLES` set to a truthy
+/// value (`1`, `true`, `yes`, `on`, case-insensitive).
+fn gles_requested(parsed: &Parsed) -> bool {
+    parsed.gles
+        || std::env::var("MGBA_SDL_GLES").is_ok_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 /// Creates the presentation path, falling back to software when GL is requested but the context
@@ -364,17 +428,32 @@ fn new_video(
     max: (u32, u32),
     scale: u32,
     fullscreen: bool,
-    want_gl: bool,
+    request: GlRequest,
 ) -> Result<Video, String> {
-    let want_gl = want_gl && matches!(&*core.borrow(), Core::Gba(_));
-    if want_gl {
-        match Video::new_gl(
-            video_subsystem,
-            feature_cli::PROJECT_NAME,
-            base,
-            scale,
-            fullscreen,
-        ) {
+    let request = if matches!(&*core.borrow(), Core::Gba(_)) {
+        request
+    } else {
+        GlRequest::None
+    };
+    if request != GlRequest::None {
+        let created = if request == GlRequest::Gles {
+            Video::new_gl_es(
+                video_subsystem,
+                feature_cli::PROJECT_NAME,
+                base,
+                scale,
+                fullscreen,
+            )
+        } else {
+            Video::new_gl(
+                video_subsystem,
+                feature_cli::PROJECT_NAME,
+                base,
+                scale,
+                fullscreen,
+            )
+        };
+        match created {
             Ok(video) => {
                 let context = video
                     .gl_context()
@@ -457,7 +536,7 @@ fn handle_key(
     muted: &mut bool,
     redraw: &mut bool,
     rewinding: &mut bool,
-    debugger: &mut Option<CLIDebugger>,
+    debugger: &mut Option<Debugger>,
     rom: &str,
     keycode: Keycode,
     modifiers: Mod,

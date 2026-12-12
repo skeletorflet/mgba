@@ -8,13 +8,15 @@
 //!
 //! Sensors mirror `_mSDLRotationSample`: an accel/gyro capable controller is preferred, with the
 //! raw joystick axes standing in for the tilt (`axisX`/`axisY`) and gyroscope inputs otherwise.
-//! Custom per-device axis configuration (`gba.input-profile.<GUID>.tiltAxisX` and friends) is not
-//! read; the defaults below match `_mSDLAttachPlayer`.
+//! [`RotationConfig`] reads the same per-device keys as `mSDLJoystickLoad`
+//! (`gba.input-profile.<GUID>.tiltAxisX` and friends) with the `gba.input.SDLB.*` fallback and
+//! `_mSDLAttachPlayer`'s defaults.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use core_config::CoreConfig;
 use core_interface::RumbleIntegrator;
 use sdl2::Sdl;
 use sdl2::controller::GameController;
@@ -167,6 +169,23 @@ impl Players {
         self.rumble_calls
     }
 
+    /// The first player's joystick GUID string, the `name` `mSDLJoystickLoad` builds its
+    /// `gba.input-profile.<GUID>` section from.
+    #[must_use]
+    pub fn profile_guid(&self) -> Option<String> {
+        Some(self.players.first()?.joystick.as_ref()?.guid().string())
+    }
+
+    /// The first player's raw axis count, `SDL_JoystickNumAxes`.
+    #[must_use]
+    pub fn num_axes(&self) -> i32 {
+        self.players
+            .first()
+            .and_then(|player| player.joystick.as_ref())
+            .and_then(|joystick| i32::try_from(joystick.num_axes()).ok())
+            .unwrap_or(0)
+    }
+
     /// The raw joystick axis value the rotation source reads (`SDL_JoystickGetAxis`).
     #[must_use]
     pub fn axis(&self, axis: i32) -> Option<i16> {
@@ -223,6 +242,110 @@ impl Players {
     }
 }
 
+/// The axis bindings `struct mSDLRotation` starts with and `mSDLJoystickLoad` overrides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RotationConfig {
+    /// Joystick axis read as tilt X, or `-1` when the accelerometer supplies it.
+    pub axis_x: i32,
+    /// Joystick axis read as tilt Y, or `-1` when the accelerometer supplies it.
+    pub axis_y: i32,
+    /// Joystick axis read as the gyroscope X angle.
+    pub gyro_x: i32,
+    /// Joystick axis read as the gyroscope Y angle.
+    pub gyro_y: i32,
+    /// Joystick axis read as the gyroscope rate, or `-1` for the angle derivative.
+    pub gyro_z: i32,
+    /// Scale applied to the accumulated gyroscope delta.
+    pub gyro_sensitivity: f32,
+}
+
+impl Default for RotationConfig {
+    fn default() -> Self {
+        // `mSDLAttachPlayer`'s defaults.
+        Self {
+            axis_x: 2,
+            axis_y: 3,
+            gyro_x: 0,
+            gyro_y: 1,
+            gyro_z: -1,
+            gyro_sensitivity: 2.2e9,
+        }
+    }
+}
+
+impl RotationConfig {
+    /// `mSDLJoystickLoad`: the per-GUID custom values, then the `gba.input.SDLB` fallback.
+    ///
+    /// `profile` is the joystick GUID string; `num_axes` bounds the accepted axis indices as
+    /// `SDL_JoystickNumAxes` does. A value for the profile section wins even when it is invalid,
+    /// exactly like `mInputGetCustomValue` returning the profile string before the fallback.
+    #[must_use]
+    pub fn from_config(config: &CoreConfig, profile: Option<&str>, num_axes: i32) -> Self {
+        let mut rotation = Self::default();
+        if let Some(axis) = custom_axis(config, profile, "tiltAxisX", num_axes) {
+            rotation.axis_x = axis;
+        }
+        if let Some(axis) = custom_axis(config, profile, "tiltAxisY", num_axes) {
+            rotation.axis_y = axis;
+        }
+        if let Some(axis) = custom_axis(config, profile, "gyroAxisX", num_axes) {
+            rotation.gyro_x = axis;
+        }
+        if let Some(axis) = custom_axis(config, profile, "gyroAxisY", num_axes) {
+            rotation.gyro_y = axis;
+        }
+        if let Some(axis) = custom_axis(config, profile, "gyroAxisZ", num_axes) {
+            rotation.gyro_z = axis;
+        }
+        if let Some(value) = custom_value(config, profile, "gyroSensitivity")
+            && let Ok(sensitivity) = value.parse::<f32>()
+        {
+            rotation.gyro_sensitivity = sensitivity;
+        }
+        rotation
+    }
+}
+
+/// `mInputGetCustomValue`: the profile section, then the binding-type section.
+fn custom_value<'a>(config: &'a CoreConfig, profile: Option<&str>, key: &str) -> Option<&'a str> {
+    if let Some(profile) = profile
+        && let Some(value) = config.get_value(&format!("gba.input-profile.{profile}.{key}"))
+    {
+        return Some(value);
+    }
+    config.get_value(&format!("gba.input.SDLB.{key}"))
+}
+
+/// `mSDLJoystickLoad`'s `strtol(value, &end, 0)` plus the `0 <= axis < numAxes` check.
+fn custom_axis(
+    config: &CoreConfig,
+    profile: Option<&str>,
+    key: &str,
+    num_axes: i32,
+) -> Option<i32> {
+    let value = custom_value(config, profile, key)?;
+    parse_axis(value, num_axes)
+}
+
+fn parse_axis(value: &str, num_axes: i32) -> Option<i32> {
+    // `strtol` skips leading whitespace and accepts hex (`0x`) and octal (`0`) prefixes; the
+    // whole string must be consumed for the C code to accept the value.
+    let digits = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0B', '\x0C']);
+    let (digits, radix) = if let Some(rest) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (rest, 16)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        (&digits[1..], 8)
+    } else {
+        (digits, 10)
+    };
+    let dimension = i64::from_str_radix(digits, radix).ok()?;
+    let axis = i32::try_from(dimension).ok()?;
+    (0..num_axes).contains(&axis).then_some(axis)
+}
+
 /// `struct mSDLRotation`: the rotation source installed on the GBA core.
 pub struct Rotation {
     players: Rc<RefCell<Players>>,
@@ -244,14 +367,20 @@ impl Rotation {
     /// `mSDLAttachPlayer`'s rotation defaults.
     #[must_use]
     pub fn new(players: Rc<RefCell<Players>>) -> Self {
+        Self::with_config(players, RotationConfig::default())
+    }
+
+    /// A rotation source with `mSDLJoystickLoad`'s per-device axis bindings.
+    #[must_use]
+    pub fn with_config(players: Rc<RefCell<Players>>, config: RotationConfig) -> Self {
         Self {
             players,
-            axis_x: 2,
-            axis_y: 3,
-            gyro_x: 0,
-            gyro_y: 1,
-            gyro_z: -1,
-            gyro_sensitivity: 2.2e9,
+            axis_x: config.axis_x,
+            axis_y: config.axis_y,
+            gyro_x: config.gyro_x,
+            gyro_y: config.gyro_y,
+            gyro_z: config.gyro_z,
+            gyro_sensitivity: config.gyro_sensitivity,
             old_x: 0,
             old_y: 0,
             accel_x: 0.0,
@@ -482,6 +611,54 @@ mod tests {
 
         rotation.z_delta = 2.0;
         assert_eq!(rotation.gyro_z_with(), (2.0 * 2.2e9) as i32);
+    }
+
+    #[test]
+    fn rotation_config_reads_the_device_profile_then_the_fallback() {
+        let mut config = CoreConfig::new(Some("sdl"));
+        config.set_override_value(
+            "gba.input-profile.03000000000000000000000000000000.tiltAxisX",
+            Some("5"),
+        );
+        config.set_override_value(
+            "gba.input-profile.03000000000000000000000000000000.gyroAxisZ",
+            Some("4"),
+        );
+        config.set_override_value("gba.input.SDLB.tiltAxisX", Some("4"));
+        config.set_override_value("gba.input.SDLB.tiltAxisY", Some("0x1"));
+        config.set_override_value("gba.input.SDLB.gyroAxisX", Some("2"));
+        let rotation =
+            RotationConfig::from_config(&config, Some("03000000000000000000000000000000"), 6);
+        // Profile values win; unset keys fall back to `gba.input.SDLB`; the rest keep the
+        // `_mSDLAttachPlayer` defaults.
+        assert_eq!(rotation.axis_x, 5);
+        assert_eq!(rotation.axis_y, 1);
+        assert_eq!(rotation.gyro_x, 2);
+        assert_eq!(rotation.gyro_y, 1);
+        assert_eq!(rotation.gyro_z, 4);
+
+        let fallback = RotationConfig::from_config(&config, None, 6);
+        assert_eq!(fallback.axis_x, 4);
+        assert_eq!(fallback.axis_y, 1);
+        assert_eq!(fallback.gyro_z, -1);
+    }
+
+    #[test]
+    fn rotation_config_rejects_out_of_range_and_malformed_axes() {
+        let mut config = CoreConfig::new(Some("sdl"));
+        config.set_override_value("gba.input-profile.abcd.tiltAxisX", Some("9"));
+        config.set_override_value("gba.input-profile.abcd.tiltAxisY", Some("-1"));
+        config.set_override_value("gba.input.SDLB.tiltAxisX", Some("3"));
+        config.set_override_value("gba.input.SDLB.tiltAxisY", Some("3"));
+        config.set_override_value("gba.input.SDLB.gyroAxisX", Some("2x"));
+        config.set_override_value("gba.input.SDLB.gyroAxisY", Some(""));
+        let rotation = RotationConfig::from_config(&config, Some("abcd"), 4);
+        // An invalid profile value shadows the fallback, as `mInputGetCustomValue` returns the
+        // profile string first; the malformed/empty values keep the defaults.
+        assert_eq!(rotation.axis_x, 2);
+        assert_eq!(rotation.axis_y, 3);
+        assert_eq!(rotation.gyro_x, 0);
+        assert_eq!(rotation.gyro_y, 1);
     }
 
     #[test]

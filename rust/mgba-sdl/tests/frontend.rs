@@ -171,7 +171,7 @@ fn debugger_command_path_runs_headlessly() {
         .stdin
         .as_mut()
         .expect("stdin")
-        .write_all(b"status\nnext\nq\n")
+        .write_all(b"status\nnext\nb 0x08000000\nwatch-range/w 0x02000000 0x02000004\ntrace 1\nq\n")
         .expect("write debugger commands");
     let output = child.wait_with_output().expect("wait");
     assert!(output.status.success(), "{output:?}");
@@ -184,6 +184,156 @@ fn debugger_command_path_runs_headlessly() {
         stdout.contains("r0:"),
         "debugger registers missing: {stdout}"
     );
+    assert!(
+        stdout.contains("Added breakpoint #1"),
+        "breakpoint command missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("Added watchpoint #2"),
+        "watchpoint command missing: {stdout}"
+    );
+    assert!(
+        stdout.contains(" | "),
+        "trace command printed no instruction: {stdout}"
+    );
+}
+
+#[test]
+fn sibling_patch_autoloads_and_explicit_patch_overrides() {
+    let rom = rom();
+    let bytes = std::fs::read(&rom).expect("read ROM");
+
+    let autoload = temp("autoload");
+    let explicit = temp("explicit");
+    for directory in [&autoload, &explicit] {
+        let _ = std::fs::remove_dir_all(directory);
+        std::fs::create_dir_all(directory).expect("create temp dir");
+    }
+
+    // The same IPS the explicit-patch test uses: rewrite the entry point to a self-branch so
+    // the display never initialises.
+    let mut ips = b"PATCH".to_vec();
+    ips.extend_from_slice(&[0, 0, 0, 0, 4]);
+    ips.extend_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+    ips.extend_from_slice(b"EOF");
+
+    let sibling_rom = autoload.join("game.gba");
+    std::fs::write(&sibling_rom, &bytes).expect("write sibling ROM");
+    std::fs::write(autoload.join("game.ips"), &ips).expect("write sibling patch");
+
+    let explicit_rom = explicit.join("game.gba");
+    std::fs::write(&explicit_rom, &bytes).expect("write explicit ROM");
+    let explicit_patch = explicit.join("override.ips");
+    std::fs::write(&explicit_patch, &ips).expect("write explicit patch");
+
+    let noop = explicit.join("noop.ips");
+    std::fs::write(&noop, b"PATCHEOF").expect("write no-op patch");
+
+    let auto_png = autoload.join("auto.png");
+    let explicit_png = explicit.join("explicit.png");
+    let noop_png = explicit.join("noop.png");
+    let plain_png = explicit.join("plain.png");
+
+    let auto = run(&[
+        "--frames",
+        "11",
+        "--screenshot",
+        auto_png.to_str().unwrap(),
+        sibling_rom.to_str().unwrap(),
+    ]);
+    assert!(auto.status.success(), "autoload run failed: {auto:?}");
+    let explicit_run = run(&[
+        "--frames",
+        "11",
+        "--screenshot",
+        explicit_png.to_str().unwrap(),
+        "-p",
+        explicit_patch.to_str().unwrap(),
+        explicit_rom.to_str().unwrap(),
+    ]);
+    assert!(
+        explicit_run.status.success(),
+        "explicit run failed: {explicit_run:?}"
+    );
+    let noop_run = run(&[
+        "--frames",
+        "11",
+        "--screenshot",
+        noop_png.to_str().unwrap(),
+        "-p",
+        noop.to_str().unwrap(),
+        sibling_rom.to_str().unwrap(),
+    ]);
+    assert!(noop_run.status.success(), "no-op run failed: {noop_run:?}");
+    let plain = run(&[
+        "--frames",
+        "11",
+        "--screenshot",
+        plain_png.to_str().unwrap(),
+        explicit_rom.to_str().unwrap(),
+    ]);
+    assert!(plain.status.success(), "plain run failed: {plain:?}");
+
+    assert_eq!(
+        differing_pixels(&auto_png, &explicit_png),
+        0,
+        "the sibling patch must behave like an explicit -p"
+    );
+    assert_eq!(
+        differing_pixels(&noop_png, &plain_png),
+        0,
+        "-p must replace the sibling patch"
+    );
+    assert!(
+        differing_pixels(&auto_png, &plain_png) > 0,
+        "the sibling patch did not reach the emulated ROM"
+    );
+
+    let _ = std::fs::remove_dir_all(&autoload);
+    let _ = std::fs::remove_dir_all(&explicit);
+}
+
+#[test]
+fn gles_request_falls_back_to_software_under_the_dummy_driver() {
+    let rom = rom();
+    let gles_png = temp("gles.png");
+    let software_png = temp("gles-software.png");
+    let software = run(&[
+        "--frames",
+        "12",
+        "--screenshot",
+        software_png.to_str().unwrap(),
+        rom.to_str().unwrap(),
+    ]);
+    assert!(
+        software.status.success(),
+        "software run failed: {software:?}"
+    );
+
+    let output = run(&[
+        "--gles",
+        "--frames",
+        "12",
+        "--screenshot",
+        gles_png.to_str().unwrap(),
+        rom.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "the ES request must fall back, not fail: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("using software"),
+        "the fallback was not reported: {stderr}"
+    );
+    assert_eq!(
+        differing_pixels(&gles_png, &software_png),
+        0,
+        "the software fallback must produce the software frame"
+    );
+    let _ = std::fs::remove_file(gles_png);
+    let _ = std::fs::remove_file(software_png);
 }
 
 #[test]

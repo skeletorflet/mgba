@@ -9,6 +9,7 @@
 //! * `--screenshot PATH` — write the visible frame at exit (after `--frames`, or on quit).
 //! * `--save-state PATH` — write a savestate at exit.
 //! * `--cheat CODE` — add one cheat code (repeatable), in addition to `-c FILE`.
+//! * `--gl` / `--gles` — select the OpenGL path; `--gles` also asks SDL for an ES 2 profile.
 
 use core_config::CoreConfig;
 use feature_cli::commandline::{
@@ -20,6 +21,7 @@ pub const EXTRA_USAGE: &str = "Frontend options:\n  \
     --frames N                 Run N frames, then exit (deterministic test seam)\n  \
     --rewind N                 After --frames, hold rewind for N frames (test seam)\n  \
     --gl                       Use the OpenGL renderer when a context can be created\n  \
+    --gles                     Request an OpenGL ES 2 profile with --gl (also MGBA_SDL_GLES)\n  \
     --screenshot PATH          Write the final frame as a PNG\n  \
     --save-state PATH          Write a savestate when the run ends\n  \
     --cheat CODE               Add a cheat code (repeatable)";
@@ -36,6 +38,8 @@ pub struct Parsed {
     pub rewind: Option<u64>,
     /// `--gl`: select the OpenGL renderer when a context can be created.
     pub gl: bool,
+    /// `--gles`: ask SDL for an OpenGL ES 2 context (implies `--gl`).
+    pub gles: bool,
     /// `--screenshot PATH`.
     pub screenshot: Option<String>,
     /// `--save-state PATH`.
@@ -119,6 +123,11 @@ fn peel_extras(argv: &[String]) -> Result<(Vec<String>, ParsedExtras), String> {
             index += 1;
             continue;
         }
+        if name == "--gles" && inline.is_none() {
+            extras.gles = true;
+            index += 1;
+            continue;
+        }
         let value = match name {
             "--frames" | "--rewind" | "--screenshot" | "--save-state" | "--cheat" => {
                 if let Some(value) = inline {
@@ -165,6 +174,7 @@ struct ParsedExtras {
     frames: Option<u64>,
     rewind: Option<u64>,
     gl: bool,
+    gles: bool,
     screenshot: Option<String>,
     save_state: Option<String>,
     cheats: Vec<String>,
@@ -194,7 +204,8 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         graphics: graphics.opts,
         frames: extras.frames,
         rewind: extras.rewind,
-        gl: extras.gl,
+        gl: extras.gl || extras.gles,
+        gles: extras.gles,
         screenshot: extras.screenshot,
         save_state: extras.save_state,
         cheats: extras.cheats,
@@ -283,10 +294,13 @@ mod tests {
             "run.ss",
             "--cheat",
             "82000000 0001",
+            "--gles",
             "game.gba",
         ])
         .expect("parsed");
         assert_eq!(parsed.frames, Some(12));
+        assert!(parsed.gles);
+        assert!(parsed.gl, "--gles selects the GL path");
         assert_eq!(parsed.screenshot.as_deref(), Some("out.png"));
         assert_eq!(parsed.save_state.as_deref(), Some("run.ss"));
         assert_eq!(parsed.cheats, vec!["82000000 0001".to_owned()]);

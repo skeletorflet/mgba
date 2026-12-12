@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 arm-core = { path = "../ports/arm-core" }
+arm-decoder = { path = "../ports/arm-decoder" }
 arm-isa = { path = "../ports/arm-isa" }
 cli-debugger = { path = "../ports/cli-debugger" }
 core-config = { path = "../ports/core-config" }
@@ -38,6 +39,7 @@ gb-peripherals = { path = "../ports/gb-peripherals" }
 gb-software-renderer = { path = "../ports/gb-software-renderer" }
 gb-video = { path = "../ports/gb-video" }
 rewind = { path = "../ports/rewind" }
+sm83-decoder = { path = "../ports/sm83-decoder" }
 sdl2 = { version = "0.38", features = ["hidapi", "unsafe_textures"] }
 util-image = { path = "../ports/util-image" }
 

@@ -39,6 +39,7 @@ Frontend additions:
 | `--frames N` | Run exactly `N` frames, then write the requested outputs and exit 0. Frame pacing is disabled, so the run is deterministic. |
 | `--rewind N` | After `--frames`, hold the rewind key for `N` frames (test seam for the backquote path). |
 | `--gl` | Select the OpenGL renderer for the GBA when SDL can create a context; fall back to software otherwise. |
+| `--gles` | With `--gl`, explicitly request an OpenGL ES 2 context profile (`SDL_GL_CONTEXT_PROFILE_ES`); implies `--gl`. The environment variable `MGBA_SDL_GLES=1` does the same. A driver without ES support falls back to software. |
 | `--screenshot PATH` | Write the final visible frame as a PNG (RGB565-quantised, matching the cinema recorder). |
 | `--save-state PATH` | Write a savestate when the run ends. |
 | `--cheat CODE` | Add one cheat code (repeatable); `-c FILE` reads one code per line, `#` comments ignored. |
@@ -62,8 +63,14 @@ the same ±0x4000 dead zone as `sdl-events.c`. Controllers are opened at startup
 `SDL_CONTROLLERDEVICEADDED`; removal drops them (`SDL_CONTROLLERDEVICEREMOVED`).
 
 Tilt/gyro: `mPERIPH_ROTATION` is fed from the first controller's accel/gyro sensors when it has
-them, otherwise from raw axes 2/3 (tilt) and 0/1 (gyro angle), with the `_mSDLRotationSample`
-math. Rumble: `mPERIPH_RUMBLE` drives the first controller through the ported
+them, otherwise from raw joystick axes, with the `_mSDLRotationSample` math. The axis bindings
+come from `mSDLJoystickLoad`: for the first controller's GUID, the `-C` override
+`gba.input-profile.<GUID>.tiltAxisX`, `.tiltAxisY`, `.gyroAxisX`, `.gyroAxisY`, `.gyroAxisZ`
+and `.gyroSensitivity`; unset keys fall back to the same names under `gba.input.SDLB`, and then
+to `_mSDLAttachPlayer`'s defaults (tilt 2/3, gyro angle 0/1, no rate axis, sensitivity
+`2.2e9`). Axis values accept decimal, `0x` hex and leading-zero octal, and are ignored unless
+`0 <= axis < SDL_JoystickNumAxes`. Rumble: `mPERIPH_RUMBLE` drives the first controller through
+the ported
 `RumbleIntegrator` (level threshold `1/128`, 67 ms). Game Boy rumble uses the same sink through
 `gb_machine::Rumble`.
 
@@ -110,10 +117,13 @@ RGB565 quantisation (0 differing pixels):
 * `cinema/gb/acid/dmg-acid2/test.gb`: `skip=15`, so `--frames 16` matches `baseline_0000.png`.
 * `cinema/gba/blend/disabled-bg-semitrans-blend/test.gba`: `skip=10`, so `--frames 11` matches.
 
-`tests/frontend.rs` covers `-p` (patched CRC and changed frame), `--rewind 3` after 11 frames
-(identical to `--frames 9`), `-d` with piped `status`/`next`/`quit`, and `--gl` against the
-software frame (skipped when no GL context exists). `tests/peripherals.rs` attaches SDL's virtual
-game controller and drives the hotplug handlers.
+`tests/frontend.rs` covers an explicit `-p` (patched CRC and changed frame), a sibling `.ips`
+patch autoloading and an explicit `-p` replacing it, `--rewind 3` after 11 frames (identical to
+`--frames 9`), `-d` with piped `status`/`next`/`break`/`watch-range`/`trace`/`quit`, `--gles`
+falling back to software under the dummy driver, and `--gl` against the software frame (skipped
+when no GL context exists). `tests/peripherals.rs` attaches SDL's virtual game controller and
+drives the hotplug handlers. The debugger's breakpoint, watchpoint and trace paths are also
+unit-tested in `src/debugger.rs` against a synthetic ROM.
 
 ## C coverage and gaps
 
@@ -122,22 +132,24 @@ the run loop; `sw-sdl2.c`'s window, streaming texture and `RenderCopy` loop; `sd
 device setup, resampling and high-water behavior (as a queue); `sdl-events.c`'s SDL2 keyboard and
 controller branches, quit/resize handling, pause/step/reset/fullscreen/state keys and screenshot.
 
-Not covered:
+Notes and remaining gaps:
 
 * **`sw-sdl1.c` is SDL 1.2-only and is not part of the SDL2 path.** `src/platform/sdl/CMakeLists.txt`
   selects it only when `SDL_VERSION VERSION_LESS "2"` (line 109–113), and the file uses
   SDL 1.2 APIs (`SDL_SetVideoMode`, `SDL_Surface`/`SDL_LockSurface`, `SDL_Flip`,
   `SDL_WM_SetCaption`). This frontend links SDL 2.32.10 (the same path that selects `sw-sdl2.c`),
   so the 1.2 code has no equivalent branch here.
-* **GLES2** (`gles2-sdl.c`) is exercised through the same ported renderer: `gba-gl-renderer`
-  detects `OpenGL ES` from `GL_VERSION` and selects its ES shaders. No separate frontend file is
-  needed.
-* The CLI debugger has no breakpoint/watchpoint/trace platform: `gba-core`/`gb-core` expose
-  memory, register, step and reset but not the ARM/SM83 debugger hooks, so the CLI rejects those
-  commands. Registers, memory, `next`, `reset`, `status`, `help` and `quit` work.
-* Per-device custom sensor axes (`gba.input-profile.<GUID>.tiltAxisX`/`gyroAxisX`/...) are not
-  read; `_mSDLAttachPlayer`'s defaults are used.
-* `mArgumentsApplyFileLoads`'s automatic `.ips`/`.ups`/`.bps` next to the ROM is not ported;
-  only an explicit `-p` is applied.
+* **GLES2** (`gles2-sdl.c`) uses the same ported renderer: `--gles` requests SDL's ES 2 context
+  profile, `gba-gl-renderer` detects `OpenGL ES` from `GL_VERSION` and selects its ES shaders,
+  and a driver without ES support falls back to software with the reason on stderr.
+* The CLI debugger's breakpoints, watchpoints and tracing are enforced by the frontend, not by
+  core hooks (the ported cores expose stepping and raw memory only): while a point or trace is
+  active the run loop steps one instruction at a time, compares the program counter and diffs
+  the watched bytes, like `mgba-ui`'s debugger. Consequences: read watchpoints are listed but
+  never fire, write/change watchpoints detect a changed byte rather than an access (a write that
+  preserves the value does not fire), and breakpoint/watchpoint condition expressions are
+  accepted but not evaluated. `next`, `step`, `reset`, `status`, `disassemble`, `trace`, `break`,
+  `watch`, `watch-range`, `enable`, `disable`, `delete`, `list`, memory and register commands
+  work.
 * `sdl-events.c`'s gamepad naming helpers (`mSDLButtonName`/`mSDLAxisName`) are UI-only and not
   needed by this frontend.

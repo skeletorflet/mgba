@@ -14,13 +14,14 @@ pub mod audio;
 pub mod cheats;
 pub mod cli;
 pub mod debugger;
+pub mod disasm;
 pub mod gb;
 pub mod gba;
 pub mod input;
 pub mod players;
 pub mod video;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The final composite texture of the GBA OpenGL renderer, for the GL presenter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +137,25 @@ impl Core {
         match self {
             Self::Gba(runner) => runner.run_frame(),
             Self::Gb(runner) => runner.run_frame(),
+        }
+    }
+
+    /// The video frame counter the cores advance at vblank, used by the debugger to stop its
+    /// instruction-stepping loop at the frame boundary.
+    #[must_use]
+    pub fn frame_counter(&self) -> u32 {
+        match self {
+            Self::Gba(runner) => runner.frame_counter(),
+            Self::Gb(runner) => runner.frame_counter(),
+        }
+    }
+
+    /// Applies the cheat codes once for the frame that just finished. The debugger's
+    /// instruction-stepping frame loop calls this where [`Self::run_frame`] would.
+    pub fn apply_cheats(&mut self) {
+        match self {
+            Self::Gba(runner) => runner.apply_cheats(),
+            Self::Gb(runner) => runner.apply_cheats(),
         }
     }
 
@@ -454,6 +474,21 @@ pub fn apply_patch(rom: Vec<u8>, patch_bytes: &[u8]) -> Result<Vec<u8>, patch::P
     patch.apply(&rom, output_size)
 }
 
+/// `mCoreAutoloadPatch`: the patch next to the ROM.
+///
+/// The C core tries `core->dirs.patch` (the ROM's directory) with `dirs.baseName` (the file stem)
+/// and the suffixes `.bps`, `.ups`, `.ips`, in that order, returning the first that opens. An
+/// explicit `-p` replaces this lookup entirely.
+#[must_use]
+pub fn autoload_patch(rom: &str) -> Option<PathBuf> {
+    let path = Path::new(rom);
+    let stem = path.file_stem()?;
+    [".bps", ".ups", ".ips"].into_iter().find_map(|suffix| {
+        let candidate = path.with_file_name(format!("{}{}", stem.to_string_lossy(), suffix));
+        candidate.is_file().then_some(candidate)
+    })
+}
+
 /// Quantises one `0x00BBGGRR` renderer pixel to RGB565 and expands it back to 8-bit channels.
 ///
 /// The cinema baselines are compared after the same 5/6/5 quantisation, so a screenshot written
@@ -558,6 +593,49 @@ mod tests {
             assert_eq!(g, ((color >> 8) & 0xFF) >> 2);
             assert_eq!(b, ((color >> 16) & 0xFF) >> 3);
         }
+    }
+
+    #[test]
+    fn autoload_patch_prefers_bps_then_ups_then_ips() {
+        let directory = std::env::temp_dir().join(format!(
+            "mgba-sdl-autoload-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp directory");
+        let rom = directory.join("game.gba");
+        let ips = directory.join("game.ips");
+        let ups = directory.join("game.ups");
+        let bps = directory.join("game.bps");
+        std::fs::write(&rom, b"rom").expect("write rom");
+        std::fs::write(&ips, b"ips").expect("write ips");
+        assert_eq!(autoload_patch(rom.to_str().unwrap()), Some(ips.clone()));
+        std::fs::write(&ups, b"ups").expect("write ups");
+        assert_eq!(autoload_patch(rom.to_str().unwrap()), Some(ups.clone()));
+        std::fs::write(&bps, b"bps").expect("write bps");
+        assert_eq!(autoload_patch(rom.to_str().unwrap()), Some(bps));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn autoload_patch_ignores_the_rom_extension_and_missing_siblings() {
+        let directory = std::env::temp_dir().join(format!(
+            "mgba-sdl-autoload-none-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp directory");
+        let rom = directory.join("no-patch.gb");
+        std::fs::write(&rom, b"rom").expect("write rom");
+        // `no-patch.gb.ips` is not a sibling: the suffix replaces the extension.
+        std::fs::write(directory.join("no-patch.gb.ips"), b"ips").expect("write decoy");
+        assert_eq!(autoload_patch(rom.to_str().unwrap()), None);
+        std::fs::write(directory.join("no-patch.ips"), b"ips").expect("write ips");
+        assert_eq!(
+            autoload_patch(rom.to_str().unwrap()),
+            Some(directory.join("no-patch.ips"))
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

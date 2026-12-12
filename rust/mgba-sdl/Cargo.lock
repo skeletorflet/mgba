@@ -550,6 +550,7 @@ name = "mgba-sdl"
 version = "0.1.0"
 dependencies = [
  "arm-core",
+ "arm-decoder",
  "arm-isa",
  "cli-debugger",
  "core-config",
@@ -575,6 +576,7 @@ dependencies = [
  "png 0.17.16",
  "rewind",
  "sdl2",
+ "sm83-decoder",
  "util-image",
 ]
 
@@ -771,6 +773,13 @@ dependencies = [
 
 [[package]]
 name = "sm83"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "sm83-decoder"
 version = "0.1.0"
 dependencies = [
  "cc",
