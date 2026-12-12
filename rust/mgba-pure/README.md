@@ -55,7 +55,10 @@ Each test prints `pass`, `fail`, `xfail`, `xpass`, `error` or `skip`, followed b
 frames differ, and the run ends with a totals line. `fail=1` tests compare `xbaseline_NNNN.png`
 when the primary baseline differs: a matching or missing xbaseline is `xfail` (success), while a
 differing xbaseline is a real `fail`. `fail` and `error` exit nonzero; `xfail`, `xpass` and
-`skip` do not. `test.mvl` video logs are reported as skipped because playback is not implemented.
+`skip` do not. GBA `test.mvl` video logs are replayed through `feature-video-log` and the
+embedded savestate seeds the software renderer; a log ends at its footer, so the number of
+compared frames is the number of frames the recording holds. Game Boy video logs are still
+reported as skipped.
 
 ## Verification
 

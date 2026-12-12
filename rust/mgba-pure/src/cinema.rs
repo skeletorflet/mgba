@@ -35,8 +35,12 @@
 //!
 //! # Video logs
 //!
-//! `test.mvl` files are mVideoLog recordings. Their playback needs the video-log player, its
-//! decoder and the embedded initial state; this runner reports them as skipped instead.
+//! `test.mvl` files are mVideoLog recordings. GBA logs are replayed by [`crate::video_log`]:
+//! the embedded savestate seeds the renderer's memory and registers, then one frame's packet
+//! run is consumed per [`CinemaCore::run_frame`]. The log ends at its footer; the C player
+//! rewinds there and its restored frame counter stops the comparison loop, which this runner
+//! mirrors with the boolean return of `run_frame`. Game Boy logs still need the Game Boy
+//! player's renderer proxy and are reported as skipped.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,17 +48,20 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::cell::RefCell;
 
+use feature_video_log::Platform;
 use gb_core::{CoreCallbacks, CoreOptions, GbCore};
 use gb_machine::RendererHandle;
 use gb_software_renderer as sw;
 
-use crate::{MemoryPlatform, NullRumble, NullStream, RenderStats, SoftwareRenderer, VecFile};
 use crate::gba::CinemaMachine;
+use crate::video_log::VideoLogCinema;
+use crate::{MemoryPlatform, NullRumble, NullStream, RenderStats, SoftwareRenderer, VecFile};
 use crate::LocalSync;
 
 /// The frame source the comparison loop drives.
 trait CinemaCore {
-    fn run_frame(&mut self);
+    /// Runs one frame; `false` when the source has no more frames to replay.
+    fn run_frame(&mut self) -> bool;
     fn set_keys(&mut self, keys: u32);
     fn frame_counter(&self) -> u32;
     /// The visible frame size, in pixels, after the last frame.
@@ -134,8 +141,9 @@ impl GbCinema {
 }
 
 impl CinemaCore for GbCinema {
-    fn run_frame(&mut self) {
+    fn run_frame(&mut self) -> bool {
         self.core.run_frame();
+        true
     }
 
     fn set_keys(&mut self, keys: u32) {
@@ -160,8 +168,9 @@ impl CinemaCore for GbCinema {
 }
 
 impl CinemaCore for CinemaMachine {
-    fn run_frame(&mut self) {
+    fn run_frame(&mut self) -> bool {
         CinemaMachine::run_frame(self);
+        true
     }
 
     fn set_keys(&mut self, keys: u32) {
@@ -181,6 +190,28 @@ impl CinemaCore for CinemaMachine {
 
     fn capture(&self) -> Result<Vec<u32>, String> {
         Ok(CinemaMachine::capture(self))
+    }
+}
+
+impl CinemaCore for VideoLogCinema {
+    fn run_frame(&mut self) -> bool {
+        VideoLogCinema::run_frame(self)
+    }
+
+    fn set_keys(&mut self, _keys: u32) {
+        // A video log replays recorded renderer traffic; the recording has no CPU to drive.
+    }
+
+    fn frame_counter(&self) -> u32 {
+        VideoLogCinema::frame_counter(self)
+    }
+
+    fn frame_size(&self) -> (usize, usize) {
+        VideoLogCinema::frame_size(self)
+    }
+
+    fn capture(&self) -> Result<Vec<u32>, String> {
+        Ok(VideoLogCinema::capture(self))
     }
 }
 
@@ -288,7 +319,7 @@ struct Test {
 enum TestKind {
     GameBoy,
     GameBoyAdvance,
-    VideoLog,
+    VideoLog(Platform),
 }
 
 struct Outcome {
@@ -432,25 +463,25 @@ fn run_test(base: &Path, test: &Test) -> Result<Outcome, String> {
     if config.uint("ignore")?.unwrap_or(0) != 0 {
         return Ok(Outcome::new(Status::Skip, Some("ignored".to_owned())));
     }
-    if test.kind == TestKind::VideoLog {
-        return Ok(Outcome::new(
-            Status::Skip,
-            Some("video log playback not implemented".to_owned()),
-        ));
-    }
-
-    let rom = std::fs::read(&test.rom)
+    let data = std::fs::read(&test.rom)
         .map_err(|error| format!("cannot read {}: {error}", test.rom.display()))?;
     match test.kind {
         TestKind::GameBoy => {
-            let mut core = GbCinema::new(rom, &config)?;
+            let mut core = GbCinema::new(data, &config)?;
             run_frames(&mut core, &test.directory, &config)
         }
         TestKind::GameBoyAdvance => {
-            let mut core = CinemaMachine::new(rom)?;
+            let mut core = CinemaMachine::new(data)?;
             run_frames(&mut core, &test.directory, &config)
         }
-        TestKind::VideoLog => unreachable!("video logs return before loading"),
+        TestKind::VideoLog(Platform::Gba) => {
+            let mut core = VideoLogCinema::new(&data)?;
+            run_frames(&mut core, &test.directory, &config)
+        }
+        TestKind::VideoLog(_) => Ok(Outcome::new(
+            Status::Skip,
+            Some("Game Boy video log playback not implemented".to_owned()),
+        )),
     }
 }
 
@@ -551,7 +582,13 @@ fn classify(path: &Path) -> Result<Option<TestKind>, String> {
     let data = std::fs::read(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if data.starts_with(b"mVL\0") {
-        return Ok(Some(TestKind::VideoLog));
+        let platform = match data.get(8..12) {
+            Some(raw) => Platform::from_raw(
+                u32::from_le_bytes(raw.try_into().expect("four bytes")) as i32,
+            ),
+            None => Platform::None,
+        };
+        return Ok(Some(TestKind::VideoLog(platform)));
     }
     if crate::gba::is_gba_rom(&data) {
         return Ok(Some(TestKind::GameBoyAdvance));
@@ -707,7 +744,9 @@ fn run_frames<C: CinemaCore>(
     };
 
     for _ in 0..skip {
-        core.run_frame();
+        if !core.run_frame() {
+            break;
+        }
     }
 
     let mut status = Status::Pass;
@@ -724,7 +763,9 @@ fn run_frames<C: CinemaCore>(
             core.set_keys(keys);
         }
         let before = core.frame_counter();
-        core.run_frame();
+        if !core.run_frame() {
+            break;
+        }
         total_frames += 1;
         if core.frame_counter() <= before {
             status = Status::Fail;

@@ -50,6 +50,7 @@ mod gba;
 mod present;
 mod rewind;
 mod script;
+mod video_log;
 
 use gb_core::{
     AvStream, CoreCallbacks, CoreOptions, File, GbCore, Platform, Rumble, SeekWhence, Sync,
