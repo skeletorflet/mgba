@@ -1,0 +1,525 @@
+//! One emulator type over the two machines, shaped for the GUI and the Lua bridge.
+
+use std::path::Path;
+
+use gba_core::GbaCore;
+use scripting::{
+    Checksum, ChecksumType, GameInfo, MemoryBlock, MemoryBlockFlags, Platform as ScriptPlatform,
+};
+
+use crate::gb::GbSession;
+use crate::gba::{GbaSession, is_gba_rom};
+
+/// Whether the loaded cartridge runs on the GBA or the Game Boy core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformKind {
+    /// Game Boy / Game Boy Color.
+    Gb,
+    /// Game Boy Advance.
+    Gba,
+}
+
+impl PlatformKind {
+    /// Label for the status bar and the About dialog.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gb => "Game Boy",
+            Self::Gba => "Game Boy Advance",
+        }
+    }
+}
+
+/// A loaded machine.
+pub enum Emulator {
+    /// Game Boy / Game Boy Color.
+    Gb(Box<GbSession>),
+    /// Game Boy Advance.
+    Gba(Box<GbaSession>),
+}
+
+impl Emulator {
+    /// Loads a ROM from disk, picking the core from the cartridge header.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_model(path, None)
+    }
+
+    /// Loads a ROM from disk and optionally forces the Game Boy model.
+    pub fn open_with_model(path: &Path, model: Option<&str>) -> Result<Self, String> {
+        let rom = std::fs::read(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if rom.is_empty() {
+            return Err(format!("{} is empty", path.display()));
+        }
+        Self::from_rom_with_model(rom, model)
+    }
+
+    /// Creates the machine that matches `rom`, optionally forcing the Game Boy model.
+    pub fn from_rom_with_model(rom: Vec<u8>, model: Option<&str>) -> Result<Self, String> {
+        if is_gba_rom(&rom) {
+            if model.is_some() {
+                return Err("--model is a Game Boy option".to_owned());
+            }
+            GbaSession::new(rom).map(|session| Self::Gba(Box::new(session)))
+        } else {
+            GbSession::new(rom, model).map(|session| Self::Gb(Box::new(session)))
+        }
+    }
+
+    /// Which core is running.
+    #[must_use]
+    pub const fn kind(&self) -> PlatformKind {
+        match self {
+            Self::Gb(_) => PlatformKind::Gb,
+            Self::Gba(_) => PlatformKind::Gba,
+        }
+    }
+
+    /// The scripting platform constant.
+    #[must_use]
+    pub const fn script_platform(&self) -> ScriptPlatform {
+        match self {
+            Self::Gb(_) => ScriptPlatform::Gb,
+            Self::Gba(_) => ScriptPlatform::Gba,
+        }
+    }
+
+    /// The model shown in the status bar (`GBA`, `DMG`, `CGB`, `SGB`, ...).
+    #[must_use]
+    pub fn model_label(&self) -> String {
+        match self {
+            Self::Gb(session) => session.model_name().to_owned(),
+            Self::Gba(_) => "GBA".to_owned(),
+        }
+    }
+
+    /// The cartridge title.
+    #[must_use]
+    pub fn title(&self) -> String {
+        match self {
+            Self::Gb(session) => session.title(),
+            Self::Gba(session) => session.title(),
+        }
+    }
+
+    /// Advances one frame.
+    pub fn run_frame(&mut self) {
+        match self {
+            Self::Gb(session) => session.run_frame(),
+            Self::Gba(session) => session.run_frame(),
+        }
+    }
+
+    /// Resets the machine.
+    pub fn reset(&mut self) {
+        match self {
+            Self::Gb(session) => session.reset(),
+            Self::Gba(session) => session.reset(),
+        }
+    }
+
+    /// Executes a single instruction.
+    pub fn step(&mut self) {
+        match self {
+            Self::Gb(session) => session.core.step(),
+            Self::Gba(session) => session.core.step(),
+        }
+    }
+
+    /// Sets the emulated key bitfield.
+    pub fn set_keys(&mut self, keys: u32) {
+        match self {
+            Self::Gb(session) => session.set_keys(keys),
+            Self::Gba(session) => session.set_keys(keys),
+        }
+    }
+
+    /// Adds keys to the emulated key bitfield.
+    pub fn add_keys(&mut self, keys: u32) {
+        match self {
+            Self::Gb(session) => session.core.add_keys(keys),
+            Self::Gba(session) => session.core.add_keys(keys),
+        }
+    }
+
+    /// Clears keys from the emulated key bitfield.
+    pub fn clear_keys(&mut self, keys: u32) {
+        match self {
+            Self::Gb(session) => session.core.clear_keys(keys),
+            Self::Gba(session) => session.core.clear_keys(keys),
+        }
+    }
+
+    /// The current key bitfield.
+    #[must_use]
+    pub fn keys(&self) -> u32 {
+        match self {
+            Self::Gb(session) => session.keys(),
+            Self::Gba(session) => session.keys(),
+        }
+    }
+
+    /// Frames executed since reset.
+    #[must_use]
+    pub fn frame_counter(&self) -> u32 {
+        match self {
+            Self::Gb(session) => session.frame_counter(),
+            Self::Gba(session) => session.frame_counter(),
+        }
+    }
+
+    /// Cycles in the current frame.
+    #[must_use]
+    pub fn frame_cycles(&self) -> i32 {
+        match self {
+            Self::Gb(session) => session.core.frame_cycles(),
+            Self::Gba(session) => session.core.frame_cycles(),
+        }
+    }
+
+    /// Clock frequency.
+    #[must_use]
+    pub fn frequency(&self) -> i32 {
+        match self {
+            Self::Gb(session) => session.core.frequency(),
+            Self::Gba(session) => session.core.frequency(),
+        }
+    }
+
+    /// Gloabl cycle counter.
+    #[must_use]
+    pub fn current_cycle(&self) -> u64 {
+        match self {
+            Self::Gb(session) => session
+                .core
+                .system()
+                .map_or(0, |system| system.global_cycles),
+            Self::Gba(session) => session
+                .core
+                .system()
+                .map_or(0, |system| system.host().clock.global_cycles),
+        }
+    }
+
+    /// The ROM size in bytes.
+    #[must_use]
+    pub fn rom_size(&mut self) -> i64 {
+        match self {
+            Self::Gb(session) => session.core.rom_size() as i64,
+            Self::Gba(session) => session.core.rom_size() as i64,
+        }
+    }
+
+    /// Title and product code for the Lua `emu` object.
+    #[must_use]
+    pub fn game_info(&self) -> GameInfo {
+        match self {
+            Self::Gb(session) => {
+                let info = session.core.game_info();
+                GameInfo {
+                    title: text(&info.title),
+                    code: text(&info.code),
+                }
+            }
+            Self::Gba(session) => {
+                let info = session.core.game_info();
+                GameInfo {
+                    title: text(&info.title),
+                    code: text(&info.code),
+                }
+            }
+        }
+    }
+
+    /// Computes a ROM checksum.
+    #[must_use]
+    pub fn checksum(&mut self, kind: ChecksumType) -> Option<Checksum> {
+        match self {
+            Self::Gb(session) => {
+                let bytes = session.core.checksum(match kind {
+                    ChecksumType::Crc32 => gb_core::ChecksumType::Crc32,
+                    ChecksumType::Md5 => gb_core::ChecksumType::Md5,
+                    ChecksumType::Sha1 => gb_core::ChecksumType::Sha1,
+                });
+                checksum(kind, &bytes)
+            }
+            Self::Gba(session) => {
+                let bytes = session.core.checksum(match kind {
+                    ChecksumType::Crc32 => gba_core::ChecksumType::Crc32,
+                    ChecksumType::Md5 => gba_core::ChecksumType::Md5,
+                    ChecksumType::Sha1 => gba_core::ChecksumType::Sha1,
+                });
+                checksum(kind, &bytes)
+            }
+        }
+    }
+
+    /// Serialises the machine.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        match self {
+            Self::Gb(session) => session.save_state(),
+            Self::Gba(session) => session.save_state(),
+        }
+    }
+
+    /// Restores a state (and refreshes the renderer mirrors / display registers).
+    pub fn load_state(&mut self, state: &[u8]) -> bool {
+        match self {
+            Self::Gb(session) => session.load_state(state),
+            Self::Gba(session) => session.load_state(state),
+        }
+    }
+
+    /// The visible framebuffer size.
+    #[must_use]
+    pub fn screen_size(&self) -> (usize, usize) {
+        match self {
+            Self::Gb(session) => session.screen_size(),
+            Self::Gba(session) => session.screen_size(),
+        }
+    }
+
+    /// Whether the SGB border toggle applies to this cartridge.
+    #[must_use]
+    pub fn supports_sgb_border(&self) -> bool {
+        match self {
+            Self::Gb(session) => session.is_sgb(),
+            Self::Gba(_) => false,
+        }
+    }
+
+    /// Turns SGB border composition on or off.
+    pub fn set_sgb_border(&mut self, enable: bool) {
+        if let Self::Gb(session) = self {
+            session.set_sgb_border(enable);
+        }
+    }
+
+    /// Calls `f` with the renderer's `(stride, pixels)`.
+    pub fn with_pixels<R>(&self, f: impl FnOnce(usize, &[u32]) -> R) -> R {
+        match self {
+            Self::Gb(session) => session.with_pixels(f),
+            Self::Gba(session) => session.with_pixels(f),
+        }
+    }
+
+    /// Copies the visible pixels into `output` (`width * height` words).
+    pub fn copy_screen(&self, output: &mut [u32], width: usize, height: usize) -> bool {
+        let mut copied = false;
+        self.with_pixels(|stride, pixels| {
+            if stride < width || pixels.len() < stride * height {
+                return;
+            }
+            for y in 0..height {
+                let source = &pixels[y * stride..y * stride + width];
+                output[y * width..(y + 1) * width].copy_from_slice(source);
+            }
+            copied = true;
+        });
+        copied
+    }
+
+    /// Reads a byte through the bus.
+    pub fn bus_read8(&mut self, address: u32) -> u32 {
+        match self {
+            Self::Gb(session) => session.core.bus_read8(address),
+            Self::Gba(session) => session.core.bus_read8(address),
+        }
+    }
+
+    /// Reads a halfword through the bus.
+    pub fn bus_read16(&mut self, address: u32) -> u32 {
+        match self {
+            Self::Gb(session) => session.core.bus_read16(address),
+            Self::Gba(session) => session.core.bus_read16(address),
+        }
+    }
+
+    /// Reads a word through the bus.
+    pub fn bus_read32(&mut self, address: u32) -> u32 {
+        match self {
+            Self::Gb(session) => session.core.bus_read32(address),
+            Self::Gba(session) => session.core.bus_read32(address),
+        }
+    }
+
+    /// Writes a byte through the bus.
+    pub fn bus_write8(&mut self, address: u32, value: u8) {
+        match self {
+            Self::Gb(session) => session.core.bus_write8(address, value),
+            Self::Gba(session) => session.core.bus_write8(address, value),
+        }
+    }
+
+    /// Writes a halfword through the bus.
+    pub fn bus_write16(&mut self, address: u32, value: u16) {
+        match self {
+            Self::Gb(session) => session.core.bus_write16(address, value),
+            Self::Gba(session) => session.core.bus_write16(address, value),
+        }
+    }
+
+    /// Writes a word through the bus.
+    pub fn bus_write32(&mut self, address: u32, value: u32) {
+        match self {
+            Self::Gb(session) => session.core.bus_write32(address, value),
+            Self::Gba(session) => session.core.bus_write32(address, value),
+        }
+    }
+
+    /// Reads a byte from raw memory.
+    pub fn raw_read8(&mut self, address: u32, segment: i32) -> u32 {
+        match self {
+            Self::Gb(session) => session.core.raw_read8(address, segment),
+            Self::Gba(session) => u32::from(session.core.raw_read8(address, segment)),
+        }
+    }
+
+    /// Reads a halfword from raw memory.
+    pub fn raw_read16(&mut self, address: u32, segment: i32) -> u32 {
+        match self {
+            Self::Gb(session) => session.core.raw_read16(address, segment),
+            Self::Gba(session) => u32::from(session.core.raw_read16(address, segment)),
+        }
+    }
+
+    /// Reads a word from raw memory.
+    pub fn raw_read32(&mut self, address: u32, segment: i32) -> u32 {
+        match self {
+            Self::Gb(session) => session.core.raw_read32(address, segment),
+            Self::Gba(session) => session.core.raw_read32(address, segment),
+        }
+    }
+
+    /// Writes a byte to raw memory.
+    pub fn raw_write8(&mut self, address: u32, segment: i32, value: u8) {
+        match self {
+            Self::Gb(session) => session.core.raw_write8(address, segment, value),
+            Self::Gba(session) => session.core.raw_write8(address, segment, value),
+        }
+    }
+
+    /// Writes a halfword to raw memory.
+    pub fn raw_write16(&mut self, address: u32, segment: i32, value: u16) {
+        match self {
+            Self::Gb(session) => session.core.raw_write16(address, segment, value),
+            Self::Gba(session) => session.core.raw_write16(address, segment, value),
+        }
+    }
+
+    /// Writes a word to raw memory.
+    pub fn raw_write32(&mut self, address: u32, segment: i32, value: u32) {
+        match self {
+            Self::Gb(session) => session.core.raw_write32(address, segment, value),
+            Self::Gba(session) => session.core.raw_write32(address, segment, value),
+        }
+    }
+
+    /// Reads a CPU register by name.
+    pub fn read_register(&mut self, name: &str) -> Option<i32> {
+        match self {
+            Self::Gb(session) => session.core.read_register(name),
+            Self::Gba(session) => session.core.read_register(name),
+        }
+    }
+
+    /// Writes a CPU register by name.
+    pub fn write_register(&mut self, name: &str, value: i32) -> bool {
+        match self {
+            Self::Gb(session) => session.core.write_register(name, value),
+            Self::Gba(session) => session.core.write_register(name, value),
+        }
+    }
+
+    /// The memory map for the Lua `emu.memory` table.
+    #[must_use]
+    pub fn memory_blocks(&mut self) -> Vec<MemoryBlock> {
+        match self {
+            Self::Gb(session) => session
+                .core
+                .list_memory_blocks()
+                .iter()
+                .map(|block| MemoryBlock {
+                    id: block.id as usize,
+                    internal_name: block.internal_name.to_owned(),
+                    short_name: block.short_name.to_owned(),
+                    long_name: block.long_name.to_owned(),
+                    start: block.start,
+                    end: block.end,
+                    size: block.size as u32,
+                    flags: MemoryBlockFlags(block.flags.0),
+                    max_segment: block.max_segment,
+                    segment_start: block.segment_start,
+                })
+                .collect(),
+            Self::Gba(session) => session
+                .core
+                .list_memory_blocks()
+                .iter()
+                .map(|block| MemoryBlock {
+                    id: usize::try_from(block.id).unwrap_or(usize::MAX),
+                    internal_name: block.internal_name.to_owned(),
+                    short_name: block.short_name.to_owned(),
+                    long_name: block.long_name.to_owned(),
+                    start: block.start,
+                    end: block.end,
+                    size: block.size as u32,
+                    flags: MemoryBlockFlags(block.flags.0),
+                    max_segment: block.max_segment,
+                    segment_start: block.segment_start,
+                })
+                .collect(),
+        }
+    }
+
+    /// The machine as the cheat modules see it.
+    pub(crate) fn gba_core_mut(&mut self) -> Option<&mut GbaCore> {
+        match self {
+            Self::Gba(session) => Some(&mut session.core),
+            Self::Gb(_) => None,
+        }
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| char::from(byte))
+        .collect()
+}
+
+fn checksum(kind: ChecksumType, bytes: &[u8]) -> Option<Checksum> {
+    fn fixed<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+        bytes.try_into().ok()
+    }
+    match kind {
+        ChecksumType::Crc32 => {
+            fixed(bytes).map(|digest| Checksum::Crc32(u32::from_le_bytes(digest)))
+        }
+        ChecksumType::Md5 => fixed(bytes).map(Checksum::Md5),
+        ChecksumType::Sha1 => fixed(bytes).map(Checksum::Sha1),
+    }
+}
+
+/// Writes a `width`x`height` frame as a binary PPM (`P6`).
+///
+/// The renderers pack colours as `0x00BBGGRR` (`mColor` in the 32-bit build), so the PPM
+/// channels are taken from the low three bytes in red, green, blue order.
+pub fn write_ppm(path: &Path, frame: &[u32], width: usize, height: usize) -> Result<(), String> {
+    let expected = width * height;
+    if frame.len() < expected {
+        return Err(format!(
+            "framebuffer is {} pixels, expected {width}x{height}",
+            frame.len()
+        ));
+    }
+    let mut data = Vec::with_capacity(expected * 3 + 16);
+    data.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for &pixel in &frame[..expected] {
+        data.push((pixel & 0xFF) as u8);
+        data.push(((pixel >> 8) & 0xFF) as u8);
+        data.push(((pixel >> 16) & 0xFF) as u8);
+    }
+    std::fs::write(path, &data).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}

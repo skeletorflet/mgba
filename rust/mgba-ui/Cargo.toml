@@ -1,0 +1,36 @@
+[package]
+name = "mgba-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "eframe/egui frontend for the pure-Rust Game Boy / Game Boy Color / Game Boy Advance cores"
+
+# Standalone: like mgba-pure, this crate is not part of a Cargo workspace.
+[workspace]
+
+[[bin]]
+name = "mgba-ui"
+path = "src/main.rs"
+
+[dependencies]
+arm-core = { path = "../ports/arm-core" }
+arm-isa = { path = "../ports/arm-isa" }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+frontend-input = { path = "../ports/frontend-input" }
+gb-core = { path = "../ports/gb-core" }
+gb-machine = { path = "../ports/gb-machine" }
+gb-peripherals = { path = "../ports/gb-peripherals" }
+gb-software-renderer = { path = "../ports/gb-software-renderer" }
+gb-video = { path = "../ports/gb-video" }
+gba-bios = { path = "../ports/gba-bios" }
+gba-cheats = { path = "../ports/gba-cheats" }
+gba-core = { path = "../ports/gba-core" }
+gba-memory = { path = "../ports/gba-memory" }
+gba-software-renderer = { path = "../ports/gba-software-renderer" }
+gba-video = { path = "../ports/gba-video" }
+rfd = "0.17"
+scripting = { path = "../ports/scripting" }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
