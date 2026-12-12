@@ -15,7 +15,7 @@ GB/GBC y GBA, píxeles reales, audio, ventana, savestates, rewind, cheats, Lua y
 | --- | --- |
 | `src/util/` | portado (`mgba-util` + crates de utilidades) |
 | `src/core/` | portado (timing, config, log, input, serialize, cheats, thread, sync, rewind, library, scripting) |
-| `src/gba/` + `src/arm/` | portado (CPU ARM/Thumb, bus, IO, DMA, timers, vídeo, audio, SIO, savedata, BIOS, cheats, overrides, serialize, renderer software) |
+| `src/gba/` + `src/arm/` | portado (CPU ARM/Thumb, bus, IO, DMA, timers, vídeo, audio, SIO, savedata, BIOS, cheats, overrides, serialize, renderers software y OpenGL) |
 | `src/gb/` + `src/sm83/` | portado (CPU, memoria, MBCs, IO, audio, vídeo, SGB, overrides, serialize, renderer software) |
 | `src/debugger/` | portado (parser, símbolos, stack traces, access log, GDB stub, CLI debugger) |
 | `src/feature/` | portado (commandline, updater, video-log, proxy, GUI config/runner/cheats/remap, No-Intro) |
@@ -72,9 +72,8 @@ cargo test --manifest-path rust/ports/gba-core/Cargo.toml
 - **FFmpeg** (`src/feature/ffmpeg`): vídeo y audio portados (FFV1/H.264, AAC/FLAC/Vorbis/Opus,
   decode y swresample), con round-trips. Requiere el SDK LGPL en `rust/vendor/ffmpeg`
   (ignorado por git) y `LIBCLANG_PATH` para bindgen.
-- **Diálogos específicos de Qt** (thumbnails de estados, previews OSD avanzados): no portados; la UI
-  cubre OSD, preview de screenshots, shaders GPU/CPU y el resto de menús.
-- **Frontends Qt/SDL/libretro**: UI alternativa; el producto usa el frontend Rust.
+- **Frontends Qt/SDL/libretro**: UI alternativa; el producto usa el frontend Rust. La UI cubre
+  menús, OSD, previews, thumbnails de estados, shaders GPU/CPU, renderer OpenGL y periféricos.
 - Plataformas no-Windows (3DS, Wii, Switch, PSP2, POSIX) y sus archivos de plataforma.
 
 ## Historial
