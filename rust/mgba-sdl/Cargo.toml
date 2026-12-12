@@ -1,0 +1,41 @@
+[package]
+name = "mgba-sdl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+description = "SDL2 frontend for the pure-Rust mGBA ports (GB/GBC/GBA)"
+
+# Standalone: this crate is intentionally not part of any Cargo workspace.
+[workspace]
+
+[[bin]]
+name = "mgba-sdl"
+path = "src/main.rs"
+
+[dependencies]
+arm-core = { path = "../ports/arm-core" }
+arm-isa = { path = "../ports/arm-isa" }
+core-config = { path = "../ports/core-config" }
+core-input = { path = "../ports/core-input" }
+feature-cli = { path = "../ports/feature-cli" }
+gba-bios = { path = "../ports/gba-bios" }
+gba-cheats = { path = "../ports/gba-cheats" }
+gba-core = { path = "../ports/gba-core" }
+gba-input = { path = "../ports/gba-input" }
+gba-memory = { path = "../ports/gba-memory" }
+gba-software-renderer = { path = "../ports/gba-software-renderer" }
+gba-video = { path = "../ports/gba-video" }
+gb-core = { path = "../ports/gb-core" }
+gb-machine = { path = "../ports/gb-machine" }
+gb-peripherals = { path = "../ports/gb-peripherals" }
+gb-software-renderer = { path = "../ports/gb-software-renderer" }
+gb-video = { path = "../ports/gb-video" }
+sdl2 = { version = "0.37", features = ["unsafe_textures"] }
+util-image = { path = "../ports/util-image" }
+
+[dev-dependencies]
+png = "0.17"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
