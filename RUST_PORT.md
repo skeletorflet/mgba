@@ -22,8 +22,8 @@ GB/GBC y GBA, píxeles reales, audio, ventana, savestates, rewind, cheats, Lua y
 | `src/platform/windows/` | portado (VFS Win32, memoria) |
 | `src/platform/sdl/` | portado (`rust/mgba-sdl`: SDL2, GL/GLES, patch, rewind, debugger, sensores) |
 | `src/platform/libretro/` | portado (`rust/mgba-libretro`: 25 exports, core options) |
-| Frontend | Rust: `rust/mgba-ui` (egui: menús, turbo, debugger, link, periféricos), `rust/mgba-pure` (CLI) y `rust/mgba-sdl` |
-| Qt | **no portado**: UI alternativa, sustituida funcionalmente por `mgba-ui` |
+| Frontend | Rust: `rust/mgba-ui` (egui, paridad funcional con Qt), `rust/mgba-pure` (CLI), `rust/mgba-sdl` y `rust/mgba-libretro` |
+| Qt | **paridad funcional portada** a `mgba-ui`: settings, overrides, memoria/IO/paleta/tiles/map, debugger console, GDB, scripting, library, GIF, frame viewer, undo/redo; el C++ original no se traduce (sería una segunda UI) |
 
 ## Uso
 
@@ -74,9 +74,8 @@ cargo test --manifest-path rust/ports/gba-core/Cargo.toml
 - **FFmpeg** (`src/feature/ffmpeg`): vídeo y audio portados (FFV1/H.264, AAC/FLAC/Vorbis/Opus,
   decode y swresample), con round-trips. Requiere el SDK LGPL en `rust/vendor/ffmpeg`
   (ignorado por git) y `LIBCLANG_PATH` para bindgen.
-- **Frontend Qt** (C++): UI alternativa; el producto usa `mgba-ui`, que cubre menús, OSD,
-  previews, thumbnails, shaders, renderer OpenGL y periféricos. SDL2 y libretro sí están
-  portados y verificados.
+- **Qt-only**: updater, Discord RPC, i18n de la UI, plugins de input y generación de forwarders.
+  No afectan al emulador; el resto de funciones de usuario de Qt está en `mgba-ui`.
 - Plataformas no-Windows (3DS, Wii, Switch, PSP2) y sus archivos de plataforma; requieren sus SDKs.
 
 ## Historial
