@@ -20,10 +20,23 @@ GB/GBC y GBA, píxeles reales, audio, ventana, savestates, rewind, cheats, Lua y
 | `src/debugger/` | portado (parser, símbolos, stack traces, access log, GDB stub, CLI debugger) |
 | `src/feature/` | portado (commandline, updater, video-log, proxy, GUI config/runner/cheats/remap, No-Intro) |
 | `src/platform/windows/` | portado (VFS Win32, memoria) |
-| Frontend | Rust: `rust/mgba-pure` (minifb + cpal) |
+| Frontend | Rust: `rust/mgba-ui` (egui: menús, debugger, link, periféricos) y `rust/mgba-pure` (CLI) |
 | Qt / SDL / libretro | **no portados**: frontends alternativos, sustituidos por el frontend Rust |
 
 ## Uso
+
+GUI (recomendado):
+
+```powershell
+cargo build --release --manifest-path rust/mgba-ui/Cargo.toml
+rust/mgba-ui/target/release/mgba-ui.exe <rom>
+```
+
+Menús: File (ROM/parche/BIOS), Emulation (pausa, estados, rewind, grabación, audio),
+View (escala/SGB), Tools (debugger, cheats, remap, link, Dolphin, e-Reader). Detalle en
+[`rust/mgba-ui/README.md`](rust/mgba-ui/README.md).
+
+CLI/headless:
 
 ```powershell
 cargo build --release --manifest-path rust/mgba-pure/Cargo.toml
@@ -56,9 +69,10 @@ cargo test --manifest-path rust/ports/gba-core/Cargo.toml
 
 ## Fuera de alcance
 
-- **FFmpeg** (`src/feature/ffmpeg`): encoder de vídeo, decoder y scaler portados y verificados
-  (FFV1/H.264, round-trips). Requiere el SDK LGPL en `rust/vendor/ffmpeg` (ignorado por git) y
-  `LIBCLANG_PATH` para bindgen. Las rutas de audio (AAC/FLAC/Vorbis, resampling) no están portadas.
+- **FFmpeg** (`src/feature/ffmpeg`): vídeo y audio portados (FFV1/H.264, AAC/FLAC/Vorbis/Opus,
+  decode y swresample), con round-trips. Requiere el SDK LGPL en `rust/vendor/ffmpeg`
+  (ignorado por git) y `LIBCLANG_PATH` para bindgen.
+- **Shaders GPU y diálogos OSD** del frontend Qt: no portados; la UI usa el renderer software.
 - **Frontends Qt/SDL/libretro**: UI alternativa; el producto usa el frontend Rust.
 - Plataformas no-Windows (3DS, Wii, Switch, PSP2, POSIX) y sus archivos de plataforma.
 
