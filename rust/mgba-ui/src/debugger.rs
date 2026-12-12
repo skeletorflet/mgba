@@ -5,10 +5,19 @@
 //! execution breakpoints and write watchpoints are enforced here by stepping one instruction at
 //! a time and comparing the program counter and the watched bytes. Read watchpoints use the
 //! [`gdb_stub`] models but cannot fire: nothing in the ports reports a bus read.
+//!
+//! The same point store backs the command console ([`CLIDebugger`] from `cli-debugger`), so
+//! `b`/`watch` typed in the console appear in the F11 window's panels and are honoured by the
+//! frame loop's stepping hooks.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
+
+use cli_debugger::{
+    Backend as CliBackend, CLIDebugger, Core as CliCore, Platform as CliPlatform,
+    System as CliSystem,
+};
 
 use arm_decoder::{
     ACCESS_BYTE, ACCESS_HALFWORD, ACCESS_SIGNED_BYTE, ACCESS_SIGNED_HALFWORD,
@@ -60,13 +69,126 @@ pub enum Request {
     Reset,
 }
 
+/// The points both the window and the command console edit.
+#[derive(Debug)]
+struct Points {
+    breakpoints: Vec<Breakpoint>,
+    watchpoints: Vec<Watchpoint>,
+    next_id: i64,
+}
+
+impl Default for Points {
+    fn default() -> Self {
+        Self {
+            breakpoints: Vec::new(),
+            watchpoints: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl Points {
+    fn clear(&mut self) {
+        self.breakpoints.clear();
+        self.watchpoints.clear();
+        self.next_id = 1;
+    }
+
+    fn add_breakpoint(&mut self, address: u32) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.breakpoints.push(Breakpoint {
+            id,
+            address,
+            segment: -1,
+            break_type: BreakpointType::Hardware,
+            condition: None,
+            disabled: false,
+            is_temporary: false,
+        });
+        id
+    }
+
+    fn add_watchpoint(&mut self, address: u32, length: u32, watch_type: WatchpointType) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.watchpoints.push(Watchpoint {
+            id,
+            segment: -1,
+            min_address: address,
+            max_address: address.saturating_add(length.max(1)),
+            watch_type,
+            condition: None,
+            disabled: false,
+        });
+        id
+    }
+
+    fn set_breakpoint(&mut self, breakpoint: &Breakpoint) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut breakpoint = breakpoint.clone();
+        breakpoint.id = id;
+        self.breakpoints.push(breakpoint);
+        id
+    }
+
+    fn set_watchpoint(&mut self, watchpoint: &Watchpoint) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut watchpoint = watchpoint.clone();
+        watchpoint.id = id;
+        self.watchpoints.push(watchpoint);
+        id
+    }
+
+    fn toggle(&mut self, id: i64, enabled: bool) -> bool {
+        if let Some(point) = self.breakpoints.iter_mut().find(|point| point.id == id) {
+            point.disabled = !enabled;
+            return true;
+        }
+        if let Some(point) = self.watchpoints.iter_mut().find(|point| point.id == id) {
+            point.disabled = !enabled;
+            return true;
+        }
+        false
+    }
+
+    fn remove(&mut self, id: i64) -> bool {
+        let before = self.breakpoints.len();
+        self.breakpoints.retain(|point| point.id != id);
+        if self.breakpoints.len() != before {
+            return true;
+        }
+        let before = self.watchpoints.len();
+        self.watchpoints.retain(|point| point.id != id);
+        self.watchpoints.len() != before
+    }
+
+    fn has_run_hooks(&self) -> bool {
+        self.breakpoints.iter().any(|point| !point.disabled)
+            || self
+                .watchpoints
+                .iter()
+                .any(|point| !point.disabled && point.watch_type != WatchpointType::Read)
+    }
+}
+
+/// An edit a list widget asked for, applied after its immutable render pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct PointAction {
+    toggle: Option<(i64, bool)>,
+    remove: Option<i64>,
+}
+
 /// The debugger window state.
 pub struct Debugger {
     /// Whether the window is open.
     pub open: bool,
-    breakpoints: Vec<Breakpoint>,
-    watchpoints: Vec<Watchpoint>,
-    next_id: i64,
+    /// Whether the command console window is open.
+    pub console_open: bool,
+    points: Rc<RefCell<Points>>,
+    console: Console,
     last_hit: Option<Hit>,
     memory_address: u32,
     address_input: String,
@@ -86,11 +208,16 @@ pub struct Debugger {
 
 impl Default for Debugger {
     fn default() -> Self {
+        let points = Rc::new(RefCell::new(Points::default()));
+        let console = Console {
+            points: Some(Rc::clone(&points)),
+            ..Console::default()
+        };
         Self {
             open: false,
-            breakpoints: Vec::new(),
-            watchpoints: Vec::new(),
-            next_id: 1,
+            console_open: false,
+            points,
+            console,
             last_hit: None,
             memory_address: 0xC000,
             address_input: "C000".to_owned(),
@@ -119,10 +246,9 @@ impl Debugger {
 
     /// Clears the points and the view state for a freshly installed machine.
     pub fn reset(&mut self, kind: PlatformKind) {
-        self.breakpoints.clear();
-        self.watchpoints.clear();
+        self.points.borrow_mut().clear();
+        self.console.detach();
         self.last_hit = None;
-        self.next_id = 1;
         self.expression_result = None;
         self.expression_error = None;
         self.follow_pc = true;
@@ -147,43 +273,19 @@ impl Debugger {
     /// Whether running must go through the instruction-stepping loop.
     #[must_use]
     pub fn has_run_hooks(&self) -> bool {
-        self.breakpoints.iter().any(|point| !point.disabled)
-            || self
-                .watchpoints
-                .iter()
-                .any(|point| !point.disabled && point.watch_type != WatchpointType::Read)
+        self.points.borrow().has_run_hooks()
     }
 
     /// Adds an execution breakpoint and returns its identifier.
     pub fn add_breakpoint(&mut self, address: u32) -> i64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.breakpoints.push(Breakpoint {
-            id,
-            address,
-            segment: -1,
-            break_type: BreakpointType::Hardware,
-            condition: None,
-            disabled: false,
-            is_temporary: false,
-        });
-        id
+        self.points.borrow_mut().add_breakpoint(address)
     }
 
     /// Adds a watchpoint over `[address, address + length)` and returns its identifier.
     pub fn add_watchpoint(&mut self, address: u32, length: u32, watch_type: WatchpointType) -> i64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.watchpoints.push(Watchpoint {
-            id,
-            segment: -1,
-            min_address: address,
-            max_address: address.saturating_add(length.max(1)),
-            watch_type,
-            condition: None,
-            disabled: false,
-        });
-        id
+        self.points
+            .borrow_mut()
+            .add_watchpoint(address, length, watch_type)
     }
 
     /// Runs one frame, stopping at a breakpoint or write watchpoint.
@@ -223,38 +325,34 @@ impl Debugger {
 
     fn check_breakpoints(&mut self, emulator: &mut Emulator) -> Option<Hit> {
         let address = emulator.pc_address();
-        let mut hit = None;
-        let mut remove = None;
-        for (index, point) in self.breakpoints.iter().enumerate() {
-            if point.disabled || point.address != address {
-                continue;
-            }
-            hit = Some(Hit {
-                address,
-                message: format!("breakpoint {} at 0x{address:08X}", point.id),
-            });
-            if point.is_temporary {
-                remove = Some(index);
-            }
-            break;
+        let mut points = self.points.borrow_mut();
+        let index = points
+            .breakpoints
+            .iter()
+            .position(|point| !point.disabled && point.address == address)?;
+        let point = &points.breakpoints[index];
+        let hit = Hit {
+            address,
+            message: format!("breakpoint {} at 0x{address:08X}", point.id),
+        };
+        if point.is_temporary {
+            points.breakpoints.remove(index);
         }
-        if let Some(index) = remove {
-            self.breakpoints.remove(index);
-        }
-        hit
+        Some(hit)
     }
 
     fn watch_snapshot(&mut self, emulator: &mut Emulator) -> Vec<(i64, u32, Vec<u8>)> {
-        self.watchpoints
+        let watched: Vec<(i64, u32, u32)> = self
+            .points
+            .borrow()
+            .watchpoints
             .iter()
             .filter(|point| !point.disabled && point.watch_type != WatchpointType::Read)
-            .map(|point| {
-                (
-                    point.id,
-                    point.min_address,
-                    read_range(emulator, point.min_address, point.max_address),
-                )
-            })
+            .map(|point| (point.id, point.min_address, point.max_address))
+            .collect();
+        watched
+            .into_iter()
+            .map(|(id, start, end)| (id, start, read_range(emulator, start, end)))
             .collect()
     }
 
@@ -278,7 +376,8 @@ impl Debugger {
                 .position(|(new, old)| new != old)
                 .unwrap_or(0);
             let address = start.wrapping_add(offset as u32);
-            let point = self.watchpoints.iter().find(|point| point.id == *id)?;
+            let points = self.points.borrow();
+            let point = points.watchpoints.iter().find(|point| point.id == *id)?;
             let message = format!(
                 "watchpoint {} ({:?}) at 0x{address:08X}",
                 point.id, point.watch_type
@@ -348,6 +447,9 @@ impl Debugger {
                     }
                     if ui.button("Reset").clicked() {
                         request = Request::Reset;
+                    }
+                    if ui.button("Console…").clicked() {
+                        self.console_open = true;
                     }
                 });
                 if let Some(hit) = self.last_hit.as_ref() {
@@ -560,55 +662,34 @@ impl Debugger {
         egui::CollapsingHeader::new("Breakpoints")
             .default_open(true)
             .show(ui, |ui| {
+                let mut add = None;
+                let mut typed = None;
+                let mut add_pc = false;
                 ui.horizontal(|ui| {
                     ui.label("Address:");
                     ui.add(egui::TextEdit::singleline(&mut self.break_address).desired_width(90.0));
-                    if ui.button("Add").clicked()
-                        && let Some(address) = parse_hex(&self.break_address)
-                        && !self
-                            .breakpoints
-                            .iter()
-                            .any(|point| point.address == address)
-                    {
-                        self.add_breakpoint(address);
+                    if ui.button("Add").clicked() {
+                        typed = parse_hex(&self.break_address);
                     }
-                    if ui.button("Add PC").clicked() {
-                        let address = core.borrow_mut().pc_address();
-                        if !self
-                            .breakpoints
-                            .iter()
-                            .any(|point| point.address == address)
-                        {
-                            self.add_breakpoint(address);
-                        }
-                    }
+                    add_pc = ui.button("Add PC").clicked();
                 });
-                let mut remove = None;
-                let mut toggle = None;
-                for (index, point) in self.breakpoints.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let mut enabled = !point.disabled;
-                        if ui.checkbox(&mut enabled, "").changed() {
-                            toggle = Some((index, enabled));
-                        }
-                        ui.monospace(format!("0x{:08X}", point.address));
-                        ui.small(format!("#{}", point.id));
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(index);
-                        }
-                    });
+                let candidates = [typed, add_pc.then(|| core.borrow_mut().pc_address())];
+                for address in candidates.into_iter().flatten() {
+                    let known = self
+                        .points
+                        .borrow()
+                        .breakpoints
+                        .iter()
+                        .any(|point| point.address == address);
+                    if !known {
+                        add = Some(address);
+                    }
                 }
-                if let Some((index, enabled)) = toggle
-                    && let Some(point) = self.breakpoints.get_mut(index)
-                {
-                    point.disabled = !enabled;
+                if let Some(address) = add {
+                    self.add_breakpoint(address);
                 }
-                if let Some(index) = remove {
-                    self.breakpoints.remove(index);
-                }
-                if self.breakpoints.is_empty() {
-                    ui.small("No breakpoints.");
-                }
+                let action = self.breakpoint_list_ui(ui);
+                self.apply_point_action(action);
             });
     }
 
@@ -616,6 +697,7 @@ impl Debugger {
         egui::CollapsingHeader::new("Watchpoints")
             .default_open(true)
             .show(ui, |ui| {
+                let mut add = None;
                 ui.horizontal(|ui| {
                     ui.label("Address:");
                     ui.add(egui::TextEdit::singleline(&mut self.watch_address).desired_width(90.0));
@@ -640,43 +722,223 @@ impl Debugger {
                     if ui.button("Add").clicked()
                         && let Some(address) = parse_hex(&self.watch_address)
                     {
-                        self.add_watchpoint(address, self.watch_length, self.watch_type);
+                        add = Some(address);
                     }
                 });
-                let mut remove = None;
-                let mut toggle = None;
-                for (index, point) in self.watchpoints.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let mut enabled = !point.disabled;
-                        if ui.checkbox(&mut enabled, "").changed() {
-                            toggle = Some((index, enabled));
-                        }
-                        ui.monospace(format!(
-                            "0x{:08X}..0x{:08X} {}",
-                            point.min_address,
-                            point.max_address,
-                            watch_type_label(point.watch_type)
-                        ));
-                        if point.watch_type == WatchpointType::Read {
-                            ui.small("(read-only: not observable)");
-                        }
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(index);
-                        }
-                    });
+                if let Some(address) = add {
+                    self.add_watchpoint(address, self.watch_length, self.watch_type);
                 }
-                if let Some((index, enabled)) = toggle
-                    && let Some(point) = self.watchpoints.get_mut(index)
-                {
-                    point.disabled = !enabled;
+                let action = self.watchpoint_list_ui(ui);
+                self.apply_point_action(action);
+            });
+    }
+
+    /// Draws the shared breakpoint list and returns the edit the buttons asked for.
+    fn breakpoint_list_ui(&self, ui: &mut egui::Ui) -> PointAction {
+        let mut action = PointAction::default();
+        let points = self.points.borrow();
+        if points.breakpoints.is_empty() {
+            ui.small("No breakpoints.");
+        }
+        for point in &points.breakpoints {
+            ui.horizontal(|ui| {
+                let mut enabled = !point.disabled;
+                if ui.checkbox(&mut enabled, "").changed() {
+                    action.toggle = Some((point.id, enabled));
                 }
-                if let Some(index) = remove {
-                    self.watchpoints.remove(index);
-                }
-                if self.watchpoints.is_empty() {
-                    ui.small("No watchpoints. Write and change watchpoints pause execution.");
+                ui.monospace(format!("0x{:08X}", point.address));
+                ui.small(format!("#{}", point.id));
+                if ui.small_button("Remove").clicked() {
+                    action.remove = Some(point.id);
                 }
             });
+        }
+        action
+    }
+
+    /// Draws the shared watchpoint list and returns the edit the buttons asked for.
+    fn watchpoint_list_ui(&self, ui: &mut egui::Ui) -> PointAction {
+        let mut action = PointAction::default();
+        let points = self.points.borrow();
+        if points.watchpoints.is_empty() {
+            ui.small("No watchpoints. Write and change watchpoints pause execution.");
+        }
+        for point in &points.watchpoints {
+            ui.horizontal(|ui| {
+                let mut enabled = !point.disabled;
+                if ui.checkbox(&mut enabled, "").changed() {
+                    action.toggle = Some((point.id, enabled));
+                }
+                ui.monospace(format!(
+                    "0x{:08X}..0x{:08X} {}",
+                    point.min_address,
+                    point.max_address,
+                    watch_type_label(point.watch_type)
+                ));
+                if point.watch_type == WatchpointType::Read {
+                    ui.small("(read-only: not observable)");
+                }
+                if ui.small_button("Remove").clicked() {
+                    action.remove = Some(point.id);
+                }
+            });
+        }
+        action
+    }
+
+    fn apply_point_action(&self, action: PointAction) {
+        let mut points = self.points.borrow_mut();
+        if let Some((id, enabled)) = action.toggle {
+            points.toggle(id, enabled);
+        }
+        if let Some(id) = action.remove {
+            points.remove(id);
+        }
+    }
+
+    /// The command console window, driving the ported CLI debugger against the live machine.
+    pub fn console_window(
+        &mut self,
+        ctx: &egui::Context,
+        emulator: Option<&Rc<RefCell<Emulator>>>,
+        paused: &mut bool,
+    ) -> Request {
+        if !self.console_open {
+            return Request::None;
+        }
+        let mut open = self.console_open;
+        let mut request = Request::None;
+        egui::Window::new("Debugger console")
+            .open(&mut open)
+            .default_size([760.0, 560.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                let Some(core) = emulator else {
+                    ui.label("Open a ROM to use the debugger console.");
+                    return;
+                };
+                self.console.ensure(core);
+                let mut queued = None;
+                ui.horizontal(|ui| {
+                    if ui.button("Help").clicked() {
+                        queued = Some("help".to_owned());
+                    }
+                    ui.label("Topic:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.console.help_topic)
+                            .desired_width(110.0)
+                            .hint_text("break, watch, print"),
+                    );
+                    if ui.button("Explain").clicked() {
+                        let topic = self.console.help_topic.trim();
+                        if !topic.is_empty() {
+                            queued = Some(format!("help {topic}"));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Status").clicked() {
+                        queued = Some("status".to_owned());
+                    }
+                    if ui.button("Dump PC").clicked() {
+                        let pc = core.borrow_mut().pc_address();
+                        queued = Some(format!("x/4 0x{pc:08X}"));
+                    }
+                    if ui.button("Dump SP").clicked() {
+                        let (kind, sp) = {
+                            let mut emulator = core.borrow_mut();
+                            (
+                                emulator.kind(),
+                                emulator.read_register("sp").unwrap_or(0) as u32,
+                            )
+                        };
+                        queued = Some(format!("x/4 0x{:0width$X}", normalize(kind, sp), width = 4));
+                    }
+                    ui.checkbox(&mut self.follow_pc, "Follow PC");
+                });
+                ui.horizontal(|ui| {
+                    let (breakpoints, watchpoints) = {
+                        let points = self.points.borrow();
+                        (points.breakpoints.len(), points.watchpoints.len())
+                    };
+                    ui.label(format!("Breakpoints: {breakpoints}"));
+                    ui.separator();
+                    ui.label(format!("Watchpoints: {watchpoints}"));
+                    if let Some(hit) = self.last_hit.as_ref() {
+                        ui.separator();
+                        ui.colored_label(
+                            egui::Color32::from_rgb(0xE0, 0x90, 0x30),
+                            format!("{} at 0x{:08X}", hit.message, hit.address),
+                        );
+                    }
+                });
+                if self.follow_pc {
+                    let mut emulator = core.borrow_mut();
+                    let pc = emulator.pc_address();
+                    if let Some(line) = disassemble(&mut emulator, pc, 1).first() {
+                        let bytes = line
+                            .bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02X}"))
+                            .collect::<Vec<_>>()
+                            .join("");
+                        ui.monospace(format!("{:08X}  {bytes:<10}  {}", line.address, line.text));
+                    }
+                }
+                egui::CollapsingHeader::new("Breakpoints")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let action = self.breakpoint_list_ui(ui);
+                        self.apply_point_action(action);
+                    });
+                egui::CollapsingHeader::new("Watchpoints")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let action = self.watchpoint_list_ui(ui);
+                        self.apply_point_action(action);
+                    });
+                ui.separator();
+                let output = self.console.output();
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .stick_to_bottom(true)
+                    .id_salt("debugger_console_output")
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(output).monospace())
+                                .selectable(true),
+                        );
+                    });
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.console.input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("help, b 0x08000000, x/4 0x02000000, print r0 + 4"),
+                );
+                if response.has_focus() {
+                    if ui.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
+                        self.console.history_prev();
+                    }
+                    if ui.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
+                        self.console.history_next();
+                    }
+                }
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let submit = ui.button("Run").clicked()
+                    || (enter && response.has_focus())
+                    || (response.lost_focus() && enter);
+                if submit {
+                    let line = queued
+                        .take()
+                        .unwrap_or_else(|| std::mem::take(&mut self.console.input));
+                    request = self.console.run_line(&line, paused);
+                } else if let Some(line) = queued.take() {
+                    request = self.console.run_line(&line, paused);
+                }
+                if let Some(error) = self.console.last_error.as_ref() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+            });
+        self.console_open = open;
+        request
     }
 
     fn expression_ui(&mut self, ui: &mut egui::Ui, core: &Rc<RefCell<Emulator>>) {
@@ -741,6 +1003,451 @@ pub struct InstructionLine {
     pub bytes: Vec<u8>,
     /// Disassembly text.
     pub text: String,
+}
+
+/// `cli-debugger`'s live-machine seam over the shared emulator.
+struct LiveCore {
+    core: Rc<RefCell<Emulator>>,
+}
+
+impl CliCore for LiveCore {
+    fn bus_read8(&mut self, address: u32) -> u8 {
+        Emulator::bus_read8(&mut self.core.borrow_mut(), address) as u8
+    }
+
+    fn bus_read16(&mut self, address: u32) -> u16 {
+        Emulator::bus_read16(&mut self.core.borrow_mut(), address) as u16
+    }
+
+    fn bus_read32(&mut self, address: u32) -> u32 {
+        Emulator::bus_read32(&mut self.core.borrow_mut(), address)
+    }
+
+    fn raw_read8(&mut self, address: u32, segment: i32) -> u8 {
+        Emulator::raw_read8(&mut self.core.borrow_mut(), address, segment) as u8
+    }
+
+    fn raw_read16(&mut self, address: u32, segment: i32) -> u16 {
+        Emulator::raw_read16(&mut self.core.borrow_mut(), address, segment) as u16
+    }
+
+    fn raw_read32(&mut self, address: u32, segment: i32) -> u32 {
+        Emulator::raw_read32(&mut self.core.borrow_mut(), address, segment)
+    }
+
+    fn bus_write8(&mut self, address: u32, value: u32) {
+        Emulator::bus_write8(&mut self.core.borrow_mut(), address, value as u8);
+    }
+
+    fn bus_write16(&mut self, address: u32, value: u32) {
+        Emulator::bus_write16(&mut self.core.borrow_mut(), address, value as u16);
+    }
+
+    fn bus_write32(&mut self, address: u32, value: u32) {
+        Emulator::bus_write32(&mut self.core.borrow_mut(), address, value);
+    }
+
+    fn raw_write8(&mut self, address: u32, segment: i32, value: u32) {
+        Emulator::raw_write8(&mut self.core.borrow_mut(), address, segment, value as u8);
+    }
+
+    fn raw_write16(&mut self, address: u32, segment: i32, value: u32) {
+        Emulator::raw_write16(&mut self.core.borrow_mut(), address, segment, value as u16);
+    }
+
+    fn raw_write32(&mut self, address: u32, segment: i32, value: u32) {
+        Emulator::raw_write32(&mut self.core.borrow_mut(), address, segment, value);
+    }
+
+    fn step(&mut self) {
+        Emulator::step(&mut self.core.borrow_mut());
+    }
+
+    fn reset(&mut self) {
+        Emulator::reset(&mut self.core.borrow_mut());
+    }
+
+    fn write_register(&mut self, name: &str, value: i32) -> bool {
+        Emulator::write_register(&mut self.core.borrow_mut(), name, value)
+    }
+
+    fn read_register(&self, name: &str) -> Option<i32> {
+        Emulator::read_register(&mut self.core.borrow_mut(), name)
+    }
+
+    fn lookup_identifier(&mut self, name: &str) -> Option<(i32, i32)> {
+        Emulator::read_register(&mut self.core.borrow_mut(), name).map(|value| (value, -1))
+    }
+
+    fn timing_events(&self) -> Vec<(String, i32)> {
+        Vec::new()
+    }
+}
+
+/// `mDebuggerPlatform` for the console: the same points the F11 window edits.
+struct ConsolePlatform {
+    points: Rc<RefCell<Points>>,
+    core: Rc<RefCell<Emulator>>,
+}
+
+impl CliPlatform for ConsolePlatform {
+    fn set_breakpoint(&mut self, _owner: Option<usize>, breakpoint: &Breakpoint) -> i64 {
+        self.points.borrow_mut().set_breakpoint(breakpoint)
+    }
+
+    fn toggle_breakpoint(&mut self, id: i64, enabled: bool) -> bool {
+        self.points.borrow_mut().toggle(id, enabled)
+    }
+
+    fn clear_breakpoint(&mut self, id: i64) -> bool {
+        self.points.borrow_mut().remove(id)
+    }
+
+    fn list_breakpoints(&self) -> Vec<Breakpoint> {
+        self.points.borrow().breakpoints.clone()
+    }
+
+    fn supports_watchpoints(&self) -> bool {
+        true
+    }
+
+    fn set_watchpoint(&mut self, _owner: Option<usize>, watchpoint: &Watchpoint) -> i64 {
+        self.points.borrow_mut().set_watchpoint(watchpoint)
+    }
+
+    fn list_watchpoints(&self) -> Vec<Watchpoint> {
+        self.points.borrow().watchpoints.clone()
+    }
+
+    fn trace(&mut self, _core: &mut dyn CliCore) -> String {
+        let mut text = register_status(&self.core);
+        let mut emulator = self.core.borrow_mut();
+        let pc = emulator.pc_address();
+        let line = disassemble(&mut emulator, pc, 1);
+        if let Some(line) = line.first() {
+            let bytes = line
+                .bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join("");
+            let _ = write!(text, " | {bytes}: {}", line.text);
+        }
+        text
+    }
+}
+
+/// The console's status and disassembly commands (`ARMCLIDebuggerCreate`'s system hooks).
+struct ConsoleSystem {
+    core: Rc<RefCell<Emulator>>,
+}
+
+impl CliSystem for ConsoleSystem {
+    fn name(&self) -> &'static str {
+        if self.core.borrow().kind() == PlatformKind::Gba {
+            "Game Boy Advance"
+        } else {
+            "Game Boy"
+        }
+    }
+
+    fn platform_name(&self) -> &'static str {
+        if self.core.borrow().kind() == PlatformKind::Gba {
+            "ARM"
+        } else {
+            "SM83"
+        }
+    }
+
+    fn print_status(&mut self, debugger: &mut CLIDebugger) {
+        debugger.backend_mut().write(&register_status(&self.core));
+    }
+
+    fn disassemble(&mut self, debugger: &mut CLIDebugger, args: &[cli_debugger::Argument]) {
+        let count = args
+            .get(1)
+            .and_then(cli_debugger::Argument::as_int)
+            .map_or(1, |(value, _)| value.max(1) as usize)
+            .min(256);
+        let mut emulator = self.core.borrow_mut();
+        let start = args
+            .first()
+            .and_then(cli_debugger::Argument::as_int)
+            .map_or_else(|| emulator.pc_address(), |(value, _)| value as u32);
+        let mut text = String::new();
+        for line in disassemble(&mut emulator, start, count) {
+            let bytes = line
+                .bytes
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(text, "{:08X}:  {bytes:<12} {}", line.address, line.text);
+        }
+        debugger.backend_mut().write(&text);
+    }
+}
+
+/// The register dump shared by `status`, `next` and the console's trace line.
+fn register_status(core: &Rc<RefCell<Emulator>>) -> String {
+    let mut emulator = core.borrow_mut();
+    let kind = emulator.kind();
+    let mut text = String::with_capacity(256);
+    match kind {
+        PlatformKind::Gba => {
+            for row in 0..4 {
+                for column in 0..4 {
+                    let index = row * 4 + column;
+                    let value = emulator
+                        .read_register(&format!("r{index}"))
+                        .map_or(0, |value| value as u32);
+                    let _ = write!(text, "r{index}: {value:08X}  ");
+                }
+                text.push('\n');
+            }
+            if let Some(cpsr) = emulator.read_register("cpsr") {
+                let _ = writeln!(text, "cpsr: {:08X}", cpsr as u32);
+            }
+            if let Some(pc) = emulator.read_register("pc") {
+                let _ = writeln!(text, "pc:   {:08X}", pc as u32);
+            }
+        }
+        PlatformKind::Gb => {
+            for name in ["b", "c", "d", "e", "h", "l", "a", "f"] {
+                let value = emulator.read_register(name).map_or(0, |value| value as u32);
+                let _ = write!(text, "{name}: {value:02X}  ");
+                if name == "e" || name == "f" {
+                    text.push('\n');
+                }
+            }
+            for name in ["pc", "sp"] {
+                let value = emulator.read_register(name).map_or(0, |value| value as u32);
+                let _ = write!(text, "{name}: {value:04X}  ");
+            }
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The in-memory console backend: an output buffer and the history the backend trait wants.
+#[derive(Default)]
+struct BackendState {
+    output: String,
+    history: Vec<String>,
+    line: String,
+}
+
+#[derive(Clone, Default)]
+struct ConsoleBackend {
+    state: Rc<RefCell<BackendState>>,
+}
+
+impl ConsoleBackend {
+    fn push(&self, text: &str) {
+        let mut state = self.state.borrow_mut();
+        state.output.push_str(text);
+        if state.output.len() > 24_000 {
+            let mut cut = state.output.len() - 20_000;
+            while !state.output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            state.output.drain(..cut);
+        }
+    }
+
+    fn output(&self) -> String {
+        self.state.borrow().output.clone()
+    }
+
+    fn output_len(&self) -> usize {
+        self.state.borrow().output.len()
+    }
+
+    fn output_from(&self, start: usize) -> String {
+        self.state
+            .borrow()
+            .output
+            .get(start..)
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+impl CliBackend for ConsoleBackend {
+    fn write(&mut self, text: &str) {
+        self.push(text);
+    }
+
+    fn poll(&mut self, _timeout_ms: i32) -> i32 {
+        0
+    }
+
+    fn readline(&mut self) -> Option<String> {
+        None
+    }
+
+    fn line_append(&mut self, text: &str) {
+        self.state.borrow_mut().line.push_str(text);
+    }
+
+    fn history_last(&mut self) -> Option<String> {
+        self.state.borrow_mut().history.pop()
+    }
+
+    fn history_append(&mut self, line: &str) {
+        self.state.borrow_mut().history.push(line.to_owned());
+    }
+
+    fn interrupt(&mut self) {}
+}
+
+/// Lines the CLI debugger prints for failed commands, used to flag the console's last error.
+const CONSOLE_ERROR_MARKERS: [&str; 6] = [
+    "Command not found",
+    "Parse error",
+    "Invalid arguments",
+    "Arguments missing",
+    "Wrong number of arguments",
+    "not supported",
+];
+
+/// The command console over the ported `cli-debugger`.
+#[derive(Default)]
+struct Console {
+    backend: ConsoleBackend,
+    cli: Option<CLIDebugger>,
+    points: Option<Rc<RefCell<Points>>>,
+    core: Option<Rc<RefCell<Emulator>>>,
+    input: String,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    help_topic: String,
+    last_error: Option<String>,
+}
+
+impl Console {
+    /// Rebuilds the debugger when the window is showing a different machine.
+    fn ensure(&mut self, core: &Rc<RefCell<Emulator>>) {
+        if self
+            .core
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, core))
+        {
+            return;
+        }
+        self.cli = None;
+        self.core = Some(Rc::clone(core));
+        self.last_error = None;
+        let Some(points) = self.points.as_ref() else {
+            return;
+        };
+        let mut cli = CLIDebugger::new(
+            Box::new(LiveCore {
+                core: Rc::clone(core),
+            }),
+            Box::new(ConsolePlatform {
+                points: Rc::clone(points),
+                core: Rc::clone(core),
+            }),
+            Box::new(self.backend.clone()),
+        );
+        cli.attach_system(Box::new(ConsoleSystem {
+            core: Rc::clone(core),
+        }));
+        cli.init();
+        self.cli = Some(cli);
+    }
+
+    /// Forgets the machine; the next window pass rebuilds against the installed core.
+    fn detach(&mut self) {
+        self.cli = None;
+        self.core = None;
+        self.last_error = None;
+    }
+
+    fn output(&self) -> String {
+        self.backend.output()
+    }
+
+    fn push_history(&mut self, line: &str) {
+        if self.history.last().map(String::as_str) != Some(line) {
+            self.history.push(line.to_owned());
+            if self.history.len() > 100 {
+                self.history.remove(0);
+            }
+        }
+        self.history_index = None;
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let index = match self.history_index {
+            Some(0) => 0,
+            Some(index) => index - 1,
+            None => self.history.len() - 1,
+        };
+        self.history_index = Some(index);
+        self.input = self.history[index].clone();
+    }
+
+    fn history_next(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.history.len() {
+            self.history_index = Some(index + 1);
+            self.input = self.history[index + 1].clone();
+        } else {
+            self.history_index = None;
+            self.input.clear();
+        }
+    }
+
+    /// Runs one command line, returning the action the window should carry out.
+    fn run_line(&mut self, line: &str, paused: &mut bool) -> Request {
+        let line = line.trim();
+        if line.is_empty() {
+            return Request::None;
+        }
+        self.push_history(line);
+        self.backend.push(&format!("> {line}\n"));
+        let command = line.split_whitespace().next().unwrap_or("");
+        if matches!(command, "quit" | "q" | "exit") {
+            self.backend
+                .push("quit is disabled in the debugger console; stop the machine from File\n");
+            self.last_error = Some("quit is disabled here".to_owned());
+            return Request::None;
+        }
+        let Some(cli) = self.cli.as_mut() else {
+            self.last_error = Some("no machine is attached to the console".to_owned());
+            return Request::None;
+        };
+        cli.set_paused(*paused);
+        let before = self.backend.output_len();
+        let ok = cli.run_command(line);
+        let appended = self.backend.output_from(before);
+        let failed = !ok
+            || appended.lines().any(|line| {
+                CONSOLE_ERROR_MARKERS
+                    .iter()
+                    .any(|marker| line.contains(marker))
+            });
+        self.last_error = failed.then(|| appended.trim().to_owned());
+        let mut request = Request::None;
+        if !cli.is_paused() && *paused {
+            *paused = false;
+            request = Request::Pause(false);
+        }
+        if matches!(command, "reset") {
+            // The CLI already reset the core; the application repeats it to also restart the
+            // rewind history and the audio frame counters.
+            request = Request::Reset;
+        }
+        request
+    }
 }
 
 fn default_address(kind: PlatformKind) -> u32 {
@@ -1288,7 +1995,7 @@ pub fn smoke(emulator: &mut Emulator) -> Result<String, String> {
     debugger.write_byte(emulator, address, changed);
     let watch_hit = debugger.check_watchpoints(emulator, &snapshot);
     debugger.write_byte(emulator, address, original);
-    debugger.watchpoints.clear();
+    debugger.points.borrow_mut().clear();
     if watch_hit.is_none() {
         return Err(format!(
             "debugger watchpoint {watchpoint} did not fire for a write to 0x{address:08X}"
@@ -1306,13 +2013,13 @@ pub fn smoke(emulator: &mut Emulator) -> Result<String, String> {
             "debugger step at 0x{pc_before:08X} left the CPU state unchanged"
         ));
     }
-    debugger.breakpoints.clear();
+    debugger.points.borrow_mut().clear();
 
     // The run loop matches breakpoints against the post-step PC. Check the model directly:
     // a breakpoint at the PC the CPU just reached must match.
     debugger.add_breakpoint(pc_after);
     let matched = debugger.check_breakpoints(emulator);
-    debugger.breakpoints.clear();
+    debugger.points.borrow_mut().clear();
     if matched.is_none() {
         return Err(format!(
             "debugger breakpoint at the current PC 0x{pc_after:08X} did not match"
@@ -1330,4 +2037,114 @@ fn register_snapshot(emulator: &mut Emulator) -> Vec<i32> {
         .iter()
         .filter_map(|name| emulator.read_register(name))
         .collect()
+}
+
+/// Runs the command console against a live machine: `help`, `help <topic>`, `print`, a memory
+/// dump, breakpoint/watchpoint creation through the command path and an unknown command.
+pub fn console_smoke(core: &Rc<RefCell<Emulator>>) -> Result<String, String> {
+    let kind = core.borrow().kind();
+    let mut debugger = Debugger::new();
+    debugger.reset(kind);
+    debugger.console.ensure(core);
+    let mut paused = true;
+    let address = default_address(kind);
+
+    let mut run = |debugger: &mut Debugger, line: &str| {
+        let before = debugger.console.output().len();
+        let request = debugger.console.run_line(line, &mut paused);
+        let output = debugger.console.output();
+        (request, output.get(before..).unwrap_or_default().to_owned())
+    };
+
+    let (_, help) = run(&mut debugger, "help");
+    if !help.contains("Generic commands:") || !help.contains("break") {
+        return Err(format!("console help listing is incomplete: {help:?}"));
+    }
+    let (_, topic) = run(&mut debugger, "help print");
+    if !topic.contains("Print a value") {
+        return Err(format!("console help topic is missing: {topic:?}"));
+    }
+    let (_, printed) = run(&mut debugger, "print 1 + 2");
+    if !printed.contains('3') {
+        return Err(format!("console expression evaluation failed: {printed:?}"));
+    }
+    let (_, dump) = run(&mut debugger, &format!("x/1 0x{address:08X}"));
+    if !dump.contains(&format!("0x{address:08X}:")) {
+        return Err(format!("console memory dump failed: {dump:?}"));
+    }
+    let (_, added) = run(&mut debugger, &format!("b 0x{address:08X}"));
+    if !added.contains("Added breakpoint #1") {
+        return Err(format!("console breakpoint command failed: {added:?}"));
+    }
+    let (_, listed) = run(&mut debugger, "listb");
+    if !listed.contains("E 1:") {
+        return Err(format!("console breakpoint list failed: {listed:?}"));
+    }
+    if debugger.points.borrow().breakpoints.len() != 1 {
+        return Err("console breakpoint did not reach the shared list".to_owned());
+    }
+    let (_, watched) = run(&mut debugger, &format!("watch 0x{address:08X}"));
+    if !watched.contains("Added watchpoint #") {
+        return Err(format!("console watchpoint command failed: {watched:?}"));
+    }
+    if debugger.points.borrow().watchpoints.len() != 1 {
+        return Err("console watchpoint did not reach the shared list".to_owned());
+    }
+    let (_, unknown) = run(&mut debugger, "frobnicate");
+    if !unknown.contains("Command not found") {
+        return Err(format!(
+            "console did not report an unknown command: {unknown:?}"
+        ));
+    }
+    if debugger.console.last_error.is_none() {
+        return Err("console did not record the command error".to_owned());
+    }
+    run(&mut debugger, "delete 1");
+    if !debugger.points.borrow().breakpoints.is_empty() {
+        return Err("console delete did not remove the breakpoint".to_owned());
+    }
+    let (_, stepped) = run(&mut debugger, "next");
+    if stepped.is_empty() {
+        return Err("console next printed no status".to_owned());
+    }
+    debugger.points.borrow_mut().clear();
+    Ok(format!(
+        "debugger console: help/topic ok, print 1+2, dump 0x{address:08X}, break/watch \
+         commands share the F11 lists, unknown command reported"
+    ))
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    fn gba_emulator() -> Rc<RefCell<Emulator>> {
+        let mut rom = vec![0u8; 0x8000];
+        rom[0..4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+        rom[0xAC..0xB0].copy_from_slice(b"AGFE");
+        rom[0xB2] = 0x96;
+        Rc::new(RefCell::new(
+            Emulator::from_rom_with_model(rom, None, None).expect("synthetic GBA"),
+        ))
+    }
+
+    #[test]
+    fn debugger_and_gdb_windows_render_headlessly() {
+        let emulator = gba_emulator();
+        emulator.borrow_mut().run_frame();
+        let ctx = egui::Context::default();
+        let mut debugger = Debugger::new();
+        debugger.open = true;
+        debugger.console_open = true;
+        let mut paused = true;
+        let mut gdb = crate::gdb::Window::new();
+        gdb.open = true;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            let _ = debugger.window(&ctx, Some(&emulator), &mut paused);
+            let _ = debugger.console_window(&ctx, Some(&emulator), &mut paused);
+            gdb.window(&ctx, Some(&emulator));
+        });
+        output.textures_delta.clear();
+    }
 }

@@ -15,7 +15,8 @@ use crate::debugger::{Debugger, Request as DebugRequest};
 use crate::effects::{self, Effect};
 use crate::emulator::{Emulator, PlatformKind, RomInfo, write_image};
 use crate::gamepad::Gamepad;
-use crate::input::{Input, map_key};
+use crate::gdb;
+use crate::input::{Autofire, Input, map_key};
 use crate::link::{LinkSession, player2_keys};
 use crate::log_view::LogViewer;
 use crate::lua::{Error as ScriptError, Runtime, Screenshot};
@@ -288,6 +289,22 @@ fn state_slot_card(
     });
 }
 
+/// Builds the screenshot callback a Lua runtime hands to `emu:screenshot`.
+fn script_screenshot(core: &Rc<RefCell<Emulator>>) -> Screenshot {
+    let core = Rc::clone(core);
+    Rc::new(move |path| {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        let (width, height) = core.borrow().screen_size();
+        let mut frame = vec![0u32; width * height];
+        if !core.borrow().copy_screen(&mut frame, width, height) {
+            return Err("the renderer produced no framebuffer".to_owned());
+        }
+        write_image(Path::new(path), &frame, width, height)
+    })
+}
+
 /// The main window state.
 pub struct App {
     emulator: Option<Rc<RefCell<Emulator>>>,
@@ -296,6 +313,16 @@ pub struct App {
     debugger: Debugger,
     script: Option<Runtime>,
     script_errors: Rc<RefCell<Vec<String>>>,
+    script_output: Rc<RefCell<Vec<String>>>,
+    script_path: Option<PathBuf>,
+    script_console_open: bool,
+    script_input: String,
+    script_history: Vec<String>,
+    script_history_index: Option<usize>,
+    gdb: gdb::Window,
+    autofire: Autofire,
+    auto_paused: bool,
+    dialog_was_open: bool,
     input: Input,
     gamepad: Option<Gamepad>,
     pad_keys: u32,
@@ -423,6 +450,7 @@ impl App {
         if let Some(gamepad) = gamepad.as_mut() {
             gamepad.apply_bindings(&settings.keyboard_bindings, &settings.controller_bindings);
         }
+        let autofire = Autofire::new(settings.autofire, settings.autofire_period);
         let mut app = Self {
             emulator: None,
             rom_path: None,
@@ -430,6 +458,16 @@ impl App {
             debugger: Debugger::new(),
             script: None,
             script_errors: Rc::new(RefCell::new(Vec::new())),
+            script_output: Rc::new(RefCell::new(Vec::new())),
+            script_path: None,
+            script_console_open: false,
+            script_input: String::new(),
+            script_history: Vec::new(),
+            script_history_index: None,
+            gdb: gdb::Window::new(),
+            autofire,
+            auto_paused: false,
+            dialog_was_open: false,
             input,
             gamepad,
             pad_keys: 0,
@@ -588,6 +626,11 @@ impl App {
         self.frameskip_counter = 0;
         self.start_audio();
         self.load_save_file();
+        self.gdb.stop();
+        self.autofire = Autofire::new(self.settings.autofire, self.settings.autofire_period);
+        if let Some(script) = self.settings.autorun_script.clone() {
+            self.run_script(Path::new(&script));
+        }
         if overridden {
             self.notice = format!("{} (cartridge overrides applied)", self.notice);
         }
@@ -695,6 +738,11 @@ impl App {
         }
         self.stop_link();
         self.stop_recording();
+        self.gdb.stop();
+        self.script = None;
+        self.script_path = None;
+        self.script_errors.borrow_mut().clear();
+        self.script_output.borrow_mut().clear();
         self.persist_save();
         self.emulator = None;
         self.cheats = None;
@@ -1040,6 +1088,7 @@ impl App {
                 audio.pause();
             }
         } else {
+            self.auto_paused = false;
             self.last_update = Instant::now();
             if let Some(audio) = self.audio.as_mut() {
                 audio.resume();
@@ -1685,30 +1734,21 @@ impl App {
         };
         let core = Rc::clone(emulator);
         let (width, height) = core.borrow().screen_size();
-        let screenshot: Screenshot = {
-            let core = Rc::clone(&core);
-            Rc::new(move |path| {
-                let Some(path) = path else {
-                    return Ok(());
-                };
-                let (width, height) = core.borrow().screen_size();
-                let mut frame = vec![0u32; width * height];
-                if !core.borrow().copy_screen(&mut frame, width, height) {
-                    return Err("the renderer produced no framebuffer".to_owned());
-                }
-                write_image(Path::new(path), &frame, width, height)
-            })
-        };
+        let screenshot = script_screenshot(&core);
         let errors = Rc::clone(&self.script_errors);
+        let output = Rc::new(RefCell::new(Vec::new()));
+        self.script_output = Rc::clone(&output);
         match Runtime::start(
             core,
             path_text,
             screenshot,
             (width as u32, height as u32),
             Rc::clone(&errors),
+            Rc::clone(&output),
         ) {
             Ok(runtime) => {
                 self.script = Some(runtime);
+                self.script_path = Some(path.to_path_buf());
                 self.notice = format!("script: {}", path.display());
                 self.frame_dirty = true;
                 self.error = None;
@@ -1720,13 +1760,150 @@ impl App {
                     .last()
                     .cloned()
                     .unwrap_or_else(|| format!("the Lua script {} failed", path.display()));
-                self.error = Some(message);
+                self.error = Some(message.clone());
+                self.script_error(message);
             }
             Err(ScriptError::Message(message)) => {
                 self.script = None;
-                self.error = Some(message);
+                self.error = Some(message.clone());
+                self.script_error(message);
             }
         }
+    }
+
+    /// Creates an empty Lua console for the open machine, if none is running.
+    fn ensure_script(&mut self) -> bool {
+        if self.script.is_some() {
+            return true;
+        }
+        let Some(emulator) = self.emulator.as_ref() else {
+            self.error = Some("open a ROM before using the scripting console".to_owned());
+            return false;
+        };
+        let core = Rc::clone(emulator);
+        let (width, height) = core.borrow().screen_size();
+        let screenshot = script_screenshot(emulator);
+        let output = Rc::new(RefCell::new(self.script_output.borrow().clone()));
+        match Runtime::console(
+            core,
+            screenshot,
+            (width as u32, height as u32),
+            Rc::clone(&self.script_errors),
+            Rc::clone(&output),
+        ) {
+            Ok(runtime) => {
+                self.script = Some(runtime);
+                self.script_output = output;
+                true
+            }
+            Err(ScriptError::Message(message)) => {
+                self.script_error(message);
+                false
+            }
+            Err(ScriptError::Reported) => false,
+        }
+    }
+
+    /// Reports a script failure inline, in the status bar and as an error OSD.
+    fn script_error(&mut self, message: String) {
+        self.notice = message.clone();
+        self.osd
+            .push(message.clone(), OsdKind::Error, Instant::now());
+        let line = format!("error: {message}");
+        let mut output = self.script_output.borrow_mut();
+        if output.last() == Some(&line) {
+            return;
+        }
+        if output.len() >= 400 {
+            output.remove(0);
+        }
+        output.push(line);
+    }
+
+    /// Stops the running script, keeping the console output for inspection.
+    fn stop_script(&mut self) {
+        let Some(script) = self.script.take() else {
+            self.notice = "no script is running".to_owned();
+            return;
+        };
+        script.stop();
+        self.notice = "script stopped".to_owned();
+        self.frame_dirty = true;
+    }
+
+    /// Stops and starts the current script (or the autorun script) again.
+    fn restart_script(&mut self) {
+        let path = self
+            .script_path
+            .clone()
+            .or_else(|| self.settings.autorun_script.clone().map(PathBuf::from));
+        let Some(path) = path else {
+            self.notice = "no script path to restart".to_owned();
+            return;
+        };
+        self.stop_script();
+        self.run_script(&path);
+    }
+
+    /// Evaluates one Lua console line and shows the result or error.
+    fn eval_script(&mut self, line: &str) {
+        if !self.ensure_script() {
+            return;
+        }
+        let Some(script) = self.script.as_ref() else {
+            return;
+        };
+        let output = Rc::clone(&self.script_output);
+        match script.eval(line) {
+            Ok(()) => self.script_errors.borrow_mut().clear(),
+            Err(message) => {
+                if output.borrow().last().map(String::as_str) != Some(message.as_str()) {
+                    let mut output = output.borrow_mut();
+                    if output.len() >= 400 {
+                        output.remove(0);
+                    }
+                    output.push(format!("error: {message}"));
+                }
+                self.notice = message.clone();
+                self.osd.push(message, OsdKind::Error, Instant::now());
+            }
+        }
+    }
+
+    fn script_history_prev(&mut self) {
+        if self.script_history.is_empty() {
+            return;
+        }
+        let index = match self.script_history_index {
+            Some(0) => 0,
+            Some(index) => index - 1,
+            None => self.script_history.len() - 1,
+        };
+        self.script_history_index = Some(index);
+        self.script_input = self.script_history[index].clone();
+    }
+
+    fn script_history_next(&mut self) {
+        let Some(index) = self.script_history_index else {
+            return;
+        };
+        if index + 1 < self.script_history.len() {
+            self.script_history_index = Some(index + 1);
+            self.script_input = self.script_history[index + 1].clone();
+        } else {
+            self.script_history_index = None;
+            self.script_input.clear();
+        }
+    }
+
+    fn script_history_push(&mut self, line: &str) {
+        if self.script_history.last().map(String::as_str) != Some(line) {
+            self.script_history.push(line.to_owned());
+            if self.script_history.len() > 100 {
+                self.script_history.remove(0);
+            }
+        }
+        self.script_history_index = None;
     }
 
     /// Opens the slot browser in `mode`, listing whatever is next to the current cartridge.
@@ -1983,7 +2160,7 @@ impl App {
         let Some(emulator) = self.emulator.clone() else {
             return;
         };
-        let keys = self.input.keys() | self.pad_keys;
+        let keys = self.input.keys() | self.pad_keys | self.autofire.advance();
         emulator.borrow_mut().set_keys(keys);
         let before = emulator.borrow().frame_counter();
         let hooked = self.debugger.has_run_hooks();
@@ -2680,6 +2857,14 @@ impl App {
                         {
                             self.set_pause_on_focus_loss(pause);
                         }
+                        let mut pause_menu = self.settings.pause_on_menu_open;
+                        if ui
+                            .checkbox(&mut pause_menu, "Pause when a menu or dialog opens")
+                            .changed()
+                        {
+                            self.settings.pause_on_menu_open = pause_menu;
+                            self.settings_dirty = true;
+                        }
                         ui.small("Pauses when the window is unfocused or minimized.");
                     });
                     ui.menu_button("Shader", |ui| {
@@ -2822,6 +3007,22 @@ impl App {
                         self.debugger.open = true;
                     }
                     if ui
+                        .add_enabled(loaded, egui::Button::new("Debugger console…"))
+                        .on_disabled_hover_text("open a ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.debugger.console_open = true;
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("GDB stub…"))
+                        .on_disabled_hover_text("open a Game Boy Advance ROM first")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.gdb.open = true;
+                    }
+                    if ui
                         .add_enabled(loaded, egui::Button::new("Cheats…"))
                         .clicked()
                     {
@@ -2909,6 +3110,52 @@ impl App {
                         ui.close();
                         self.save_tools.open = true;
                     }
+                    ui.menu_button("Autofire", |ui| {
+                        let mut mask = self.settings.autofire;
+                        let mut changed = false;
+                        egui::Grid::new("autofire_buttons")
+                            .num_columns(2)
+                            .spacing([12.0, 2.0])
+                            .show(ui, |ui| {
+                                for (slot, name) in frontend_input::gba::NAMES.iter().enumerate() {
+                                    let mut enabled = mask & (1 << slot) != 0;
+                                    if ui.checkbox(&mut enabled, *name).changed() {
+                                        if enabled {
+                                            mask |= 1 << slot;
+                                        } else {
+                                            mask &= !(1 << slot);
+                                        }
+                                        changed = true;
+                                    }
+                                    if slot % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        if changed {
+                            self.settings.autofire = mask;
+                            self.autofire.set_mask(mask);
+                            self.settings_dirty = true;
+                        }
+                        ui.separator();
+                        let mut period = self.settings.autofire_period;
+                        ui.horizontal(|ui| {
+                            ui.label("Period:");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut period)
+                                        .range(1..=60)
+                                        .suffix(" frames"),
+                                )
+                                .changed()
+                            {
+                                self.settings.autofire_period = period;
+                                self.autofire.set_period(period);
+                                self.settings_dirty = true;
+                            }
+                        });
+                        ui.small("Each enabled button pulses for one period, then rests.");
+                    });
                     ui.separator();
                     if ui
                         .add_enabled(loaded, egui::Button::new("Run Lua script…"))
@@ -2916,6 +3163,13 @@ impl App {
                     {
                         ui.close();
                         self.script_dialog();
+                    }
+                    if ui
+                        .add_enabled(loaded, egui::Button::new("Scripting console…"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.script_console_open = true;
                     }
                     if ui
                         .add_enabled(loaded, egui::Button::new("Screenshot"))
@@ -3257,6 +3511,12 @@ impl App {
         if scale_changed && let Some(scale) = self.settings.scale {
             self.set_scale(ctx, scale);
         }
+        self.autofire.set_mask(self.settings.autofire);
+        self.autofire.set_period(self.settings.autofire_period);
+        if !self.settings.pause_on_menu_open && self.auto_paused {
+            self.auto_paused = false;
+            self.set_paused(false);
+        }
         if reload {
             self.reload_current();
         }
@@ -3289,10 +3549,75 @@ impl App {
             .window(ctx, self.emulator.as_ref(), &mut self.cheats);
     }
 
+    /// Whether a menu, popup or one of the tool dialogs is open.
+    fn dialog_open(&self, ctx: &egui::Context) -> bool {
+        egui::Popup::is_any_open(ctx)
+            || self.debugger.open
+            || self.debugger.console_open
+            || self.script_console_open
+            || self.gdb.open
+            || self.show_cheats
+            || self.show_remap
+            || self.show_dolphin
+            || self.show_about
+            || self.settings_dialog.open
+            || self.overrides_dialog.open
+            || self.memory_viewer.open
+            || self.palette_viewer.open
+            || self.tile_viewer.open
+            || self.map_viewer.open
+            || self.log_viewer.open
+            || self.save_tools.open
+            || self.state_browser.is_some()
+            || self.preview.is_some()
+            || self.show_printer
+            || self.rom_info.is_some()
+            || self.remap_capture.is_some()
+    }
+
+    /// Saves the window size and position, skipping fullscreen and maximized states.
+    fn capture_geometry(&mut self, ctx: &egui::Context) {
+        let geometry = ctx.input(|input| {
+            let viewport = input.viewport();
+            if viewport.fullscreen.unwrap_or(false)
+                || viewport.maximized.unwrap_or(false)
+                || viewport.minimized.unwrap_or(false)
+            {
+                return (None, None);
+            }
+            (
+                viewport
+                    .inner_rect
+                    .map(|rect| (rect.width().round(), rect.height().round())),
+                viewport
+                    .outer_rect
+                    .map(|rect| (rect.min.x.round(), rect.min.y.round())),
+            )
+        });
+        if let Some(size) = geometry.0
+            && self.settings.window_size != Some(size)
+        {
+            self.settings.window_size = Some(size);
+            self.settings_dirty = true;
+        }
+        if let Some(position) = geometry.1
+            && self.settings.window_position != Some(position)
+        {
+            self.settings.window_position = Some(position);
+            self.settings_dirty = true;
+        }
+    }
+
     fn debugger_window(&mut self, ctx: &egui::Context) {
-        let request = self
+        let mut request = self
             .debugger
             .window(ctx, self.emulator.as_ref(), &mut self.paused);
+        let console = self
+            .debugger
+            .console_window(ctx, self.emulator.as_ref(), &mut self.paused);
+        if request == DebugRequest::None {
+            request = console;
+        }
         match request {
             DebugRequest::None => {}
             DebugRequest::Pause(paused) => {
@@ -3310,6 +3635,144 @@ impl App {
                 self.debugger.clear_hit();
             }
         }
+    }
+
+    /// The Lua console: per-line evaluation, script picker/run, restart/stop and autorun.
+    fn scripting_window(&mut self, ctx: &egui::Context) {
+        if !self.script_console_open {
+            return;
+        }
+        let mut open = self.script_console_open;
+        egui::Window::new("Scripting console")
+            .open(&mut open)
+            .default_size([720.0, 520.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Run script…").clicked() {
+                        self.script_dialog();
+                    }
+                    let running = self.script.is_some();
+                    if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                        self.stop_script();
+                    }
+                    let restartable =
+                        self.script_path.is_some() || self.settings.autorun_script.is_some();
+                    if ui
+                        .add_enabled(restartable, egui::Button::new("Restart"))
+                        .clicked()
+                    {
+                        self.restart_script();
+                    }
+                    ui.separator();
+                    let mut autorun = self.settings.autorun_script.is_some();
+                    if ui
+                        .checkbox(&mut autorun, "Run on ROM load")
+                        .on_hover_text(
+                            "Executes the autorun script whenever a cartridge is installed",
+                        )
+                        .changed()
+                    {
+                        if autorun {
+                            let path = self
+                                .script_path
+                                .clone()
+                                .or_else(|| self.settings.autorun_script.clone().map(PathBuf::from))
+                                .or_else(|| {
+                                    rfd::FileDialog::new()
+                                        .add_filter("Lua script", &["lua"])
+                                        .pick_file()
+                                });
+                            if let Some(path) = path {
+                                self.settings.autorun_script =
+                                    Some(path.to_string_lossy().into_owned());
+                                self.settings_dirty = true;
+                            }
+                        } else {
+                            self.settings.autorun_script = None;
+                            self.settings_dirty = true;
+                        }
+                    }
+                    if ui.button("Set autorun file…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Lua script", &["lua"])
+                            .pick_file()
+                    {
+                        self.settings.autorun_script = Some(path.to_string_lossy().into_owned());
+                        self.settings_dirty = true;
+                    }
+                });
+                let running = self
+                    .script
+                    .as_ref()
+                    .and_then(Runtime::loaded_name)
+                    .or_else(|| {
+                        self.script_path
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                    });
+                ui.horizontal(|ui| {
+                    match running.as_deref() {
+                        Some(name) => {
+                            ui.label(format!("script: {name}"));
+                        }
+                        None => {
+                            ui.small("no script loaded; enter Lua below to evaluate it");
+                        }
+                    }
+                    if let Some(autorun) = self.settings.autorun_script.as_deref() {
+                        ui.separator();
+                        ui.small(format!("autorun: {autorun}"));
+                    }
+                });
+                ui.separator();
+                let output = self.script_output.borrow().join("\n");
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .stick_to_bottom(true)
+                    .id_salt("script_console_output")
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(output).monospace())
+                                .selectable(true),
+                        );
+                    });
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.script_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("=2 + 2, print(\"hi\"), emu:read8(0x02000000)"),
+                );
+                if response.has_focus() {
+                    if ui.input(|input| input.key_pressed(egui::Key::ArrowUp)) {
+                        self.script_history_prev();
+                    }
+                    if ui.input(|input| input.key_pressed(egui::Key::ArrowDown)) {
+                        self.script_history_next();
+                    }
+                }
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let submit = ui.button("Evaluate").clicked()
+                    || (enter && response.has_focus())
+                    || (response.lost_focus() && enter);
+                if submit {
+                    let line = std::mem::take(&mut self.script_input);
+                    if !line.trim().is_empty() {
+                        self.script_history_push(line.trim());
+                        {
+                            let mut output = self.script_output.borrow_mut();
+                            if output.len() >= 400 {
+                                output.remove(0);
+                            }
+                            output.push(format!("> {}", line.trim()));
+                        }
+                        self.eval_script(&line);
+                    }
+                }
+                if let Some(message) = self.script_errors.borrow().last() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, message);
+                }
+            });
+        self.script_console_open = open;
     }
 
     fn cheats_window(&mut self, ctx: &egui::Context) {
@@ -4005,6 +4468,12 @@ impl App {
                 ui.monospace(
                     "Video > Renderer: GBA OpenGL (RGBA readback) or software; GB always software",
                 );
+                ui.monospace(
+                    "Tools > Debugger console: CLI debugger commands with history and help",
+                );
+                ui.monospace("Tools > GDB stub: GDB remote protocol on a host and port");
+                ui.monospace("Tools > Scripting console: Lua evaluation, script files and autorun");
+                ui.monospace("Tools > Autofire: per-button pulses with a configurable period");
                 ui.monospace("Tools > Input remapping: rebind keyboard/controller actions");
                 ui.monospace(
                     "Tools > Scan e-Reader dotcodes: decode a card image onto the e-Reader",
@@ -4033,6 +4502,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        self.capture_geometry(&ctx);
         let capturing = self.remap_capture.is_some();
         if !ctx.input(|input| input.focused) {
             // Keyboards release through `Input::events`; the pad has to do it itself.
@@ -4094,6 +4564,20 @@ impl eframe::App for App {
         {
             self.set_paused(true);
         }
+        if self.settings.pause_on_menu_open && self.emulator.is_some() {
+            let open = self.dialog_open(&ctx);
+            if open && !self.dialog_was_open && !self.paused {
+                self.set_paused(true);
+                self.auto_paused = true;
+            } else if !open && self.dialog_was_open && self.auto_paused {
+                self.auto_paused = false;
+                self.set_paused(false);
+            }
+            self.dialog_was_open = open;
+        } else {
+            self.dialog_was_open = false;
+        }
+        self.gdb.pump(self.emulator.as_ref());
         let shark_down = self.game_shark || shark_held;
         if shark_down != self.game_shark_down {
             if let Some(cheats) = self.cheats.as_mut() {
@@ -4207,6 +4691,8 @@ impl eframe::App for App {
         self.remap_window(&ctx);
         self.dolphin_window(&ctx);
         self.debugger_window(&ctx);
+        self.scripting_window(&ctx);
+        self.gdb.window(&ctx, self.emulator.as_ref());
         self.preview_window(&ctx);
         self.printer_window(&ctx);
         self.rom_info_window(&ctx);
@@ -4226,6 +4712,8 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop_recording();
+        self.gdb.stop();
+        self.script = None;
         self.persist_save();
         if self.settings_dirty {
             let _ = self.settings.save_to(&self.settings_path);

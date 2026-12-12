@@ -33,6 +33,7 @@ mod gamepad;
 mod gb;
 mod gba;
 mod gba_gl;
+mod gdb;
 mod gpu;
 mod input;
 mod link;
@@ -264,12 +265,19 @@ fn run_window(args: Args) -> ExitCode {
         }
         None => (320, 288, settings.scale.unwrap_or(2)),
     };
-    let window_size = egui_window_size(width, height, scale);
+    let window_size = settings.window_size.unwrap_or_else(|| {
+        let [width, height] = egui_window_size(width, height, scale);
+        (width, height)
+    });
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("mgba-ui")
+        .with_inner_size([window_size.0, window_size.1])
+        .with_min_inner_size([400.0, 300.0]);
+    if let Some((x, y)) = settings.window_position {
+        viewport = viewport.with_position(eframe::egui::pos2(x, y));
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("mgba-ui")
-            .with_inner_size(window_size)
-            .with_min_inner_size([400.0, 300.0]),
+        viewport,
         ..Default::default()
     };
     let rom_path = args.rom;
@@ -363,12 +371,14 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             emulator::write_image(Path::new(path), &frame, width, height)
         });
         let before = core.borrow().frame_counter();
+        let script_output = Rc::new(RefCell::new(Vec::new()));
         match Runtime::start(
             Rc::clone(&core),
             path_text,
             screenshot,
             (width as u32, height as u32),
             Rc::clone(&script_errors),
+            script_output,
         ) {
             Ok(runtime) => {
                 let after = core.borrow().frame_counter();
@@ -476,6 +486,14 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
     }
 
     debugger_check(rom, args)?;
+    // GDB stub: bind, reject a second bind on the same port, log a client and stop.
+    println!("{}", gdb::smoke()?);
+    // Lua: the console evaluates lines, errors are returned, and an autorun path round trips
+    // through the settings file and executes like a ROM-load script.
+    script_check(rom, args)?;
+    // Per-button autofire: the pulse pattern matches Qt's `updateAutofire`.
+    input::smoke()?;
+    println!("autofire: period 1 alternates, period 2 is two on/two off, mask changes restart");
     // Serial peripherals: Dolphin over a local mock TCP server, the Game Boy Player host and
     // the printer's PNG consumer. These use synthetic machines, so they run for either platform.
     peripherals::smoke()?;
@@ -576,6 +594,12 @@ fn smoke(rom: &Path, frames: u32, args: &Args) -> Result<(), String> {
             audio_channels_gba: vec![3],
             audio_channels_gb: vec![0],
             save_directory: None,
+            autofire: 0b1010_0101,
+            autofire_period: 4,
+            pause_on_menu_open: true,
+            autorun_script: Some("C:/scripts/boot.lua".to_owned()),
+            window_size: Some((1280.0, 960.5)),
+            window_position: Some((-40.0, 120.0)),
             overrides: Default::default(),
         };
         expected.save_to(&path)?;
@@ -782,6 +806,115 @@ fn debugger_check(rom: &Path, args: &Args) -> Result<(), String> {
         emulator.run_frame();
     }
     println!("{}", debugger::smoke(&mut emulator)?);
+    let core = Rc::new(RefCell::new(emulator));
+    println!("{}", debugger::console_smoke(&core)?);
+    println!("{}", gdb::window_smoke(Some(&core))?);
+    Ok(())
+}
+
+/// Builds the screenshot callback the Lua runtime expects from a live machine.
+fn screenshot_callback(core: &Rc<RefCell<Emulator>>) -> Screenshot {
+    let core = Rc::clone(core);
+    Rc::new(move |path| {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        let (width, height) = core.borrow().screen_size();
+        let mut frame = vec![0u32; width * height];
+        if !core.borrow().copy_screen(&mut frame, width, height) {
+            return Err("the renderer produced no framebuffer".to_owned());
+        }
+        emulator::write_image(Path::new(path), &frame, width, height)
+    })
+}
+
+/// Evaluates Lua console lines, checks error reporting, then persists and runs an autorun path.
+fn script_check(rom: &Path, args: &Args) -> Result<(), String> {
+    let mut emulator = smoke_emulator(rom, args)?;
+    for _ in 0..2 {
+        emulator.run_frame();
+    }
+    let core = Rc::new(RefCell::new(emulator));
+    let (width, height) = core.borrow().screen_size();
+    let errors = Rc::new(RefCell::new(Vec::new()));
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let runtime = Runtime::console(
+        Rc::clone(&core),
+        screenshot_callback(&core),
+        (width as u32, height as u32),
+        Rc::clone(&errors),
+        Rc::clone(&output),
+    )
+    .map_err(|error| match error {
+        ScriptError::Message(message) => message,
+        ScriptError::Reported => errors
+            .borrow()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "the Lua console failed to start".to_owned()),
+    })?;
+    runtime
+        .eval("= 1 + 2")
+        .map_err(|message| format!("Lua console =1+2 failed: {message}"))?;
+    runtime
+        .eval("print('console ok')")
+        .map_err(|message| format!("Lua console print failed: {message}"))?;
+    let text = output.borrow().join("\n");
+    if !text.lines().any(|line| line.trim() == "3") {
+        return Err(format!("the Lua console did not print 1+2: {text:?}"));
+    }
+    if !text.contains("console ok") {
+        return Err(format!("the Lua console swallowed print output: {text:?}"));
+    }
+    if runtime.eval("this is not lua").is_ok() {
+        return Err("the Lua console accepted an invalid line".to_owned());
+    }
+    drop(runtime);
+
+    let path = temp_path("lua");
+    std::fs::write(&path, "print('autorun ' .. (1 + 1))\n")
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let autorun = path.to_string_lossy().into_owned();
+    let settings = Settings {
+        autorun_script: Some(autorun.clone()),
+        ..Settings::default()
+    };
+    let ini = temp_path("ini");
+    settings.save_to(&ini)?;
+    let loaded = Settings::load_from(&ini);
+    let _ = std::fs::remove_file(&ini);
+    if loaded.autorun_script.as_deref() != Some(autorun.as_str()) {
+        return Err(format!(
+            "the autorun path did not persist: {:?}",
+            loaded.autorun_script
+        ));
+    }
+    let errors = Rc::new(RefCell::new(Vec::new()));
+    let output = Rc::new(RefCell::new(Vec::new()));
+    let runtime = Runtime::start(
+        Rc::clone(&core),
+        &autorun,
+        screenshot_callback(&core),
+        (width as u32, height as u32),
+        Rc::clone(&errors),
+        Rc::clone(&output),
+    )
+    .map_err(|error| match error {
+        ScriptError::Message(message) => message,
+        ScriptError::Reported => errors
+            .borrow()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "the autorun script failed".to_owned()),
+    })?;
+    let text = output.borrow().join("\n");
+    if !text.contains("autorun 2") {
+        return Err(format!("the autorun script did not run: {text:?}"));
+    }
+    runtime.stop();
+    drop(runtime);
+    let _ = std::fs::remove_file(&path);
+    println!("script: console eval/print/error ok, autorun path persisted and executed");
     Ok(())
 }
 

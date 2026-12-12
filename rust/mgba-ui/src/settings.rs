@@ -28,6 +28,12 @@
 //! recent=C:\games\one.gba|C:\games\two.gb
 //! videoLayersGba=0,2
 //! audioChannelsGb=3
+//! autofire=1
+//! autofirePeriod=2
+//! pauseOnMenuOpen=0
+//! autorunScript=C:\scripts\boot.lua
+//! windowSize=1280x960
+//! windowPosition=120,80
 //! ```
 //!
 //! The binding lines are `slot:key` pairs for the game input map, stored in the order the
@@ -177,6 +183,18 @@ pub struct Settings {
     pub audio_channels_gb: Vec<u32>,
     /// Directory `.sav` files are written to; `None` keeps them next to the ROM.
     pub save_directory: Option<String>,
+    /// Autofire mask: bit `n` pulses key slot `n` (`Tools > Autofire`).
+    pub autofire: u32,
+    /// Autofire half-period in frames, the Qt `autofireThreshold`.
+    pub autofire_period: u32,
+    /// Whether a menu, popup or tool dialog pauses the machine while it is open.
+    pub pause_on_menu_open: bool,
+    /// Lua script executed whenever a cartridge is installed (`Tools > Scripting console`).
+    pub autorun_script: Option<String>,
+    /// Last inner window size in points, restored on launch.
+    pub window_size: Option<(f32, f32)>,
+    /// Last window position in monitor points, restored on launch.
+    pub window_position: Option<(f32, f32)>,
     /// Per-cartridge overrides, keyed by the override database key.
     pub overrides: BTreeMap<String, RomOverride>,
 }
@@ -217,6 +235,12 @@ impl Default for Settings {
             audio_channels_gba: Vec::new(),
             audio_channels_gb: Vec::new(),
             save_directory: None,
+            autofire: 0,
+            autofire_period: 1,
+            pause_on_menu_open: false,
+            autorun_script: None,
+            window_size: None,
+            window_position: None,
             overrides: BTreeMap::new(),
         }
     }
@@ -337,6 +361,23 @@ impl Settings {
                     let value = value.trim();
                     settings.save_directory = (!value.is_empty()).then(|| value.to_owned());
                 }
+                "autofire" => {
+                    if let Ok(mask) = value.parse::<u32>() {
+                        settings.autofire = mask & 0x3FF;
+                    }
+                }
+                "autofirePeriod" => {
+                    if let Ok(period) = value.parse::<u32>() {
+                        settings.autofire_period = period.clamp(1, 60);
+                    }
+                }
+                "pauseOnMenuOpen" => settings.pause_on_menu_open = truthy(value),
+                "autorunScript" => {
+                    let value = value.trim();
+                    settings.autorun_script = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "windowSize" => settings.window_size = parse_size(value),
+                "windowPosition" => settings.window_position = parse_position(value),
                 key if key.starts_with("override.") => {
                     let Some((cartridge, field)) = key["override.".len()..].rsplit_once('.') else {
                         continue;
@@ -420,6 +461,21 @@ impl Settings {
         }
         if let Some(directory) = self.save_directory.as_deref() {
             text.push_str(&format!("saveDirectory={directory}\n"));
+        }
+        text.push_str(&format!("autofire={}\n", self.autofire));
+        text.push_str(&format!("autofirePeriod={}\n", self.autofire_period));
+        text.push_str(&format!(
+            "pauseOnMenuOpen={}\n",
+            u8::from(self.pause_on_menu_open)
+        ));
+        if let Some(script) = self.autorun_script.as_deref() {
+            text.push_str(&format!("autorunScript={script}\n"));
+        }
+        if let Some((width, height)) = self.window_size {
+            text.push_str(&format!("windowSize={width}x{height}\n"));
+        }
+        if let Some((x, y)) = self.window_position {
+            text.push_str(&format!("windowPosition={x},{y}\n"));
         }
         for (cartridge, entry) in &self.overrides {
             if let Some(save_type) = entry.save_type.as_deref() {
@@ -569,6 +625,24 @@ fn parse_unsigned(value: &str) -> Option<u64> {
     u64::from_str_radix(digits, radix).ok()
 }
 
+/// Parses a `WIDTHxHEIGHT` window size in points.
+fn parse_size(value: &str) -> Option<(f32, f32)> {
+    let value = value.trim().to_ascii_lowercase();
+    let (width, height) = value.split_once('x')?;
+    let width: f32 = width.trim().parse().ok()?;
+    let height: f32 = height.trim().parse().ok()?;
+    (width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0)
+        .then_some((width, height))
+}
+
+/// Parses an `X,Y` window position in points.
+fn parse_position(value: &str) -> Option<(f32, f32)> {
+    let (x, y) = value.trim().split_once(',')?;
+    let x: f32 = x.trim().parse().ok()?;
+    let y: f32 = y.trim().parse().ok()?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 /// Parses a `|`-separated list of cartridge paths, dropping empty entries.
 fn parse_paths(value: &str) -> Vec<String> {
     value
@@ -649,6 +723,12 @@ mod tests {
             audio_channels_gba: vec![3],
             audio_channels_gb: vec![0],
             save_directory: Some("C:/saves".to_owned()),
+            autofire: 0b1010_0101,
+            autofire_period: 4,
+            pause_on_menu_open: true,
+            autorun_script: Some("C:/scripts/boot.lua".to_owned()),
+            window_size: Some((1280.0, 960.5)),
+            window_position: Some((-40.0, 120.0)),
             overrides: BTreeMap::from([(
                 "gba:AGFE".to_owned(),
                 RomOverride {

@@ -128,6 +128,118 @@ impl Default for Input {
     }
 }
 
+/// Per-button autofire, mirroring `CoreController::setAutofire`/`updateAutofire`.
+///
+/// Qt advances a per-key frame counter while the toggle is on, wraps it at `2 * period`
+/// and reports the key pressed while the counter is at or past `period`, so every enabled
+/// button pulses for `period` frames and rests for `period` frames.
+#[derive(Clone, Debug)]
+pub struct Autofire {
+    mask: u32,
+    period: u32,
+    status: [u32; 32],
+    active: u32,
+}
+
+impl Autofire {
+    /// Creates the model; `period` is clamped to `1..=60` frames and only the ten game
+    /// keys are addressable.
+    #[must_use]
+    pub fn new(mask: u32, period: u32) -> Self {
+        Self {
+            mask: mask & 0x3FF,
+            period: period.clamp(1, 60),
+            status: [0; 32],
+            active: 0,
+        }
+    }
+
+    /// The enabled key mask.
+    #[must_use]
+    pub const fn mask(&self) -> u32 {
+        self.mask
+    }
+
+    /// Replaces the key mask, restarting the counters of the keys that changed.
+    pub fn set_mask(&mut self, mask: u32) {
+        let mask = mask & 0x3FF;
+        let changed = self.mask ^ mask;
+        for (key, status) in self.status.iter_mut().enumerate() {
+            if changed & (1 << key) != 0 {
+                *status = 0;
+            }
+        }
+        self.mask = mask;
+    }
+
+    /// Changes the half-period, restarting every counter.
+    pub fn set_period(&mut self, period: u32) {
+        let period = period.clamp(1, 60);
+        if period != self.period {
+            self.period = period;
+            self.status = [0; 32];
+            self.active = 0;
+        }
+    }
+
+    /// Advances one emulated frame and returns the keys currently pulsing.
+    pub fn advance(&mut self) -> u32 {
+        let mut active = 0u32;
+        let wrap = 2 * self.period;
+        for (key, status) in self.status.iter_mut().enumerate() {
+            if self.mask & (1 << key) == 0 {
+                continue;
+            }
+            *status += 1;
+            if *status >= wrap {
+                *status = 0;
+            } else if *status >= self.period {
+                active |= 1 << key;
+            }
+        }
+        self.active = active;
+        active
+    }
+
+    /// ORs the pulsing keys into a frame's key mask.
+    #[must_use]
+    pub const fn apply(&self, keys: u32) -> u32 {
+        keys | self.active
+    }
+}
+
+/// Exercises the autofire pulse pattern (period 1 alternates, period 2 is two on/two off).
+pub fn smoke() -> Result<(), String> {
+    let mut autofire = Autofire::new(1 << frontend_input::gba::A, 1);
+    if autofire.advance() & 1 == 0 {
+        return Err("autofire period 1 started inactive".to_owned());
+    }
+    if autofire.advance() & 1 != 0 {
+        return Err("autofire period 1 did not alternate off".to_owned());
+    }
+    if autofire.apply(0b10) != 0b10 {
+        return Err("autofire overrode a held key while inactive".to_owned());
+    }
+    autofire.set_period(2);
+    let observed: Vec<bool> = (0..4).map(|_| autofire.advance() & 1 != 0).collect();
+    if observed != [false, true, true, false] {
+        return Err(format!(
+            "autofire period 2 pulsed {observed:?}, expected [false, true, true, false]"
+        ));
+    }
+    autofire.set_mask(1 << frontend_input::gba::B);
+    if autofire.advance() & (1 << frontend_input::gba::B) != 0 {
+        return Err("autofire did not restart the counter for a newly enabled key".to_owned());
+    }
+    if autofire.advance() & (1 << frontend_input::gba::B) == 0 {
+        return Err("autofire never pulsed the newly enabled key".to_owned());
+    }
+    if autofire.mask() != 1 << frontend_input::gba::B {
+        return Err("autofire kept the old key mask".to_owned());
+    }
+    Ok(())
+}
+
 /// Applies persisted keyboard and controller bindings over a mapper's defaults.
 pub fn apply_settings(mapper: &mut Mapper, settings: &Settings) {
     for &(slot, key) in &settings.keyboard_bindings {

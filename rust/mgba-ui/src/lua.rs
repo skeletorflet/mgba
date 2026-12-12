@@ -387,15 +387,47 @@ impl<E: Emu> ScriptCore for Host<E> {
     }
 }
 
+/// Most console lines kept in the scripting window before the oldest are dropped.
+const MAX_OUTPUT_LINES: usize = 400;
+
 /// A started script: the Lua state plus the host the frame loop drives.
 pub struct Runtime {
     // Kept alive for the whole run so callbacks and `emu` stay usable.
     _context: ScriptContext,
     host: Rc<Host<Emulator>>,
+    output: Rc<RefCell<Vec<String>>>,
 }
 
 impl Runtime {
-    /// Creates the context, attaches the core, then loads and runs `path`.
+    /// Creates an empty scripting console attached to `core`.
+    ///
+    /// `console`/`print` output is appended to `output`, and Lua errors are reported through
+    /// both `errors` and `output` so the window can show them inline.
+    pub fn console(
+        core: Rc<RefCell<Emulator>>,
+        screenshot: Screenshot,
+        video_size: (u32, u32),
+        errors: Rc<RefCell<Vec<String>>>,
+        output: Rc<RefCell<Vec<String>>>,
+    ) -> Result<Self, Error> {
+        let context = ScriptContext::with_logger(Rc::new(ConsoleLogger {
+            errors,
+            output: Rc::clone(&output),
+        }));
+        let host = Rc::new(Host::new(core, screenshot, video_size));
+        context
+            .attach_core(host.clone())
+            .map_err(|error| Error::Message(format!("script bridge: {error}")))?;
+        install_frame_advance(&context)
+            .map_err(|error| Error::Message(format!("script bridge: {error}")))?;
+        Ok(Self {
+            _context: context,
+            host,
+            output,
+        })
+    }
+
+    /// Creates the console, then loads and runs `path`.
     ///
     /// The chunk runs to completion here. Scripts that call `emu:runFrame()` advance frames
     /// during this call; the returned runtime then lets the GUI continue with any `frame`
@@ -406,26 +438,81 @@ impl Runtime {
         screenshot: Screenshot,
         video_size: (u32, u32),
         errors: Rc<RefCell<Vec<String>>>,
+        output: Rc<RefCell<Vec<String>>>,
     ) -> Result<Self, Error> {
-        let context = ScriptContext::with_logger(Rc::new(ConsoleLogger { errors }));
-        let host = Rc::new(Host::new(core, screenshot, video_size));
-        context
-            .attach_core(host.clone())
-            .map_err(|error| Error::Message(format!("script bridge: {error}")))?;
-        install_frame_advance(&context)
-            .map_err(|error| Error::Message(format!("script bridge: {error}")))?;
-        context.load_file(path).map_err(|_| Error::Reported)?;
-        context.run().map_err(|_| Error::Reported)?;
-        Ok(Self {
-            _context: context,
-            host,
-        })
+        let runtime = Self::console(core, screenshot, video_size, errors, output)?;
+        runtime.load(path)?;
+        Ok(runtime)
+    }
+
+    /// Loads and runs a script file into this context.
+    pub fn load(&self, path: &str) -> Result<(), Error> {
+        self._context.load_file(path).map_err(|_| Error::Reported)?;
+        self._context.run().map_err(|_| Error::Reported)
+    }
+
+    /// Evaluates one console line.
+    ///
+    /// A line starting with `=` is an expression whose value is printed; anything else runs
+    /// as a Lua chunk. `console`/`print` output lands in [`Runtime::output`], and the error
+    /// text is returned so the window can show it inline.
+    pub fn eval(&self, line: &str) -> Result<(), String> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Ok(());
+        }
+        let lua = self._context.lua();
+        if let Some(expression) = line.strip_prefix('=') {
+            let value: Value = lua
+                .load(format!("return {expression}"))
+                .set_name("=console")
+                .eval()
+                .map_err(|error| error.to_string())?;
+            push_output(&self.output, format_value(&value));
+            return Ok(());
+        }
+        lua.load(line)
+            .set_name("=console")
+            .exec()
+            .map_err(|error| error.to_string())
     }
 
     /// Runs one frame through the host so `frame` callbacks fire.
     pub fn run_frame(&self) {
         self.host.advance_frame();
     }
+
+    /// Stops the loaded script, dropping its callbacks and breakpoints.
+    pub fn stop(&self) {
+        self._context.stop();
+    }
+
+    /// The name of the loaded script, if any.
+    #[must_use]
+    pub fn loaded_name(&self) -> Option<String> {
+        self._context.loaded_name()
+    }
+}
+
+/// Formats a Lua value the way the console prints an `=expression` result.
+fn format_value(value: &Value) -> String {
+    match value {
+        Value::Nil => "nil".to_owned(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Integer(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::String(value) => value.to_string_lossy().to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Appends one line to a console buffer, dropping the oldest past the cap.
+fn push_output(output: &Rc<RefCell<Vec<String>>>, line: impl Into<String>) {
+    let mut output = output.borrow_mut();
+    if output.len() >= MAX_OUTPUT_LINES {
+        output.remove(0);
+    }
+    output.push(line.into());
 }
 
 /// Adds `emu:frameAdvance([count])` as a convenience over repeated `emu:runFrame()` calls.
@@ -463,9 +550,10 @@ fn install_frame_advance(context: &ScriptContext) -> scripting::mlua::Result<()>
         .exec()
 }
 
-/// Sends script console output to stdout, Lua errors to stderr and to the GUI sink.
+/// Sends script console output to stdout, Lua errors to stderr and to the GUI sinks.
 struct ConsoleLogger {
     errors: Rc<RefCell<Vec<String>>>,
+    output: Rc<RefCell<Vec<String>>>,
 }
 
 impl Logger for ConsoleLogger {
@@ -474,8 +562,12 @@ impl Logger for ConsoleLogger {
             LogLevel::Error => {
                 eprintln!("{message}");
                 self.errors.borrow_mut().push(message.to_owned());
+                push_output(&self.output, format!("error: {message}"));
             }
-            LogLevel::Info | LogLevel::Warn => println!("{message}"),
+            LogLevel::Info | LogLevel::Warn => {
+                println!("{message}");
+                push_output(&self.output, message);
+            }
         }
     }
 }

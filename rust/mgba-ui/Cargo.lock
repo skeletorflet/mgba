@@ -320,6 +320,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cli-debugger"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "debugger-tools",
+ "gdb-stub",
+]
+
+[[package]]
 name = "color"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1580,6 +1589,7 @@ dependencies = [
  "arm-core",
  "arm-decoder",
  "arm-isa",
+ "cli-debugger",
  "core-log",
  "cpal",
  "debugger-tools",
